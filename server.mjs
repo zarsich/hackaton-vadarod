@@ -8,6 +8,8 @@ import {fixtures,bank,event,requireThat} from './bank.mjs';
 import {runAgent,interpretIntent} from './agent.mjs';
 import {modelStatus} from './src/chat-model.mjs';
 import {compareDraftRisk} from './src/saldo-analysis.mjs';
+import {fetchSource} from './src/business-connectors.mjs';
+import {syncSource} from './src/business-sources.mjs';
 import {newState,snapshot,changeView} from './workspace.mjs';
 
 const base=dirname(fileURLToPath(import.meta.url)),publicDir=resolve(base,'public');
@@ -55,15 +57,19 @@ export function makeServer(dbPath=process.env.SALDO_DB||resolve(base,'.runtime/s
       }
       requireThat(req.method==='POST' && req.headers['content-type']?.startsWith('application/json'),'Требуется JSON-запрос.',415);
       if(req.headers.origin)requireThat(new URL(req.headers.origin).host===req.headers.host,'Источник запроса недоступен.',403);
-      let raw='';for await(const chunk of req){raw+=chunk;requireThat(Buffer.byteLength(raw)<65000,'Слишком большой запрос.',413);}
+      const chunks=[];let size=0;
+      for await(const chunk of req){size+=chunk.length;requireThat(size<65000,'Слишком большой запрос.',413);chunks.push(chunk);}
+      const raw=Buffer.concat(chunks).toString('utf8');
       let body;try{body=JSON.parse(raw);}catch{requireThat(false,'Проверьте формат запроса.');}
       requireThat(body && typeof body==='object','Некорректный запрос.');
+      if(url.pathname==='/api/sources/preview'&&body.mode==='api')body.records=await fetchSource(body.source,client.profile.id);
       const chat=url.pathname==='/api/chat';
       if(chat)requireThat(typeof body.text==='string'&&body.text.trim()&&body.text.length<=2000&&typeof body.requestId==='string'&&body.requestId.length<=80,'Введите сообщение длиной до 2000 символов.');
       let model=null;
       let expected=body.expected;
       if(chat){
-        const existing=read(id).sessions.find(s=>body.sessionId?s.id===body.sessionId:s.firstRequest===body.requestId);
+        const workspace=read(id);
+        const existing=workspace.sessions.find(s=>body.sessionId?s.id===body.sessionId:s.firstRequest===body.requestId);
         requireThat(!body.sessionId||existing,'Чат не найден.',404);
         const draft=existing?.pending?.id;
         expected=draft!=null&&(expected==null||String(expected)===String(draft))?draft:'';
@@ -71,7 +77,7 @@ export function makeServer(dbPath=process.env.SALDO_DB||resolve(base,'.runtime/s
           const key=JSON.stringify([id,body.sessionId??null,body.requestId]);
           let request=modelRequests.get(key);
           if(!request){
-            request=interpretIntent(body.text,client,existing);
+            request=interpretIntent(body.text,client,existing,workspace);
             modelRequests.set(key,request);
           }
           try{model=await request;}
@@ -90,7 +96,7 @@ export function makeServer(dbPath=process.env.SALDO_DB||resolve(base,'.runtime/s
           }
           if(!session.messages.some(m=>m.requestId===body.requestId)){
              session.messages.push({role:'user',content:body.text.trim(),requestId:body.requestId});
-             const ctx={client,state,sid:session.id,trace:[]};
+             const ctx={client,state,sid:session.id,trace:[],confirmationTarget:body.expected};
              if(model){
                const request={method:'POST',path:'DeepSeek /chat/completions',status:model.status};
                 event(state,session.id,'model.request',{...request,intent:model.intent,outcome:model.outcome,chatRequestId:body.requestId});
@@ -108,6 +114,8 @@ export function makeServer(dbPath=process.env.SALDO_DB||resolve(base,'.runtime/s
             session.messages.push({...reply,time:new Date().toISOString()});
           }
           result=session;
+         }else if(url.pathname==='/api/sources/preview'||url.pathname==='/api/sources/confirm'){
+           result=syncSource(state,body,url.pathname.endsWith('/confirm'));
          }else if(url.pathname==='/api/views')result=changeView(state,body);
          else if(url.pathname==='/api/payment-risk'){
            try{result=compareDraftRisk(client,state,body);}

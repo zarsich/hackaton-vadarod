@@ -295,3 +295,113 @@ test('Financial tools run from chat, keep a scenario, and never write payment do
   assert.deepEqual(after.accounts,initial.accounts);
   assert.deepEqual(after.documents,initial.documents);
 });
+
+test('A small business builds a calendar, confirms rows, asks about them and saves a live selection',async t=>{
+  const {chat,api}=await setup(t);
+  let s=await chat('Хочу вести платёжный календарь');
+  assert.equal(s.pending.layout.type,'agenda');
+  assert.equal((await api('workspace')).views.length,0);
+  s=await chat('Да',s.id);const calendar=last(s).card.id;
+  s=await chat('Добавь запись в «Платёжный календарь»',s.id);
+  assert.match(last(s).content,/Введите через/);
+  s=await chat('Аренда | 2026-02-31 | 1200 | К оплате',s.id);
+  assert.equal(s.pending,null);
+  s=await chat('Аренда | 2026-12-03 | 1200 | К оплате',s.id);assert.equal(s.pending.kind,'entry');
+  const draft=s.pending.id;
+  s=await chat('Да',s.id,{expected:'outdated'});assert.equal(s.pending.id,draft);
+  assert.equal((await api('workspace')).views[0].rows.length,0);
+  s=await chat('Да',s.id,{expected:draft});
+  s=await chat('Покажи таблицу «Платёжный календарь» где Статус = К оплате',s.id);
+  assert.equal(last(s).card.rows.length,1);
+  s=await chat('Сохрани выборку как «Ближайшие оплаты»',s.id);assert.equal(s.pending.kind,'linked');
+  s=await chat('Да',s.id);const linked=last(s).card.id;
+  s=await chat('Сводка бизнеса',s.id);let result=last(s);
+  assert.match(result.card.metrics[2][1],/43\D580,00/);
+  assert.ok(result.trace.some(x=>x.path.includes('/balance')));
+  assert.ok(result.trace.some(x=>x.path.includes('/workspace/views/')));
+  s=await chat('Почему?',s.id);assert.match(last(s).content,/Аренда/);
+  const ws=await api('workspace'),row=ws.views.find(v=>v.id===calendar).rows[0];
+  await api('views',{action:'row',id:calendar,rowId:row.id,cells:['Аренда','2026-12-03','1200','Оплачен']});
+  assert.equal((await api('workspace')).views.find(v=>v.id===linked).rows.length,0);
+  assert.equal((await api('views',{action:'row',id:linked,cells:row.cells})).code,409);
+  assert.equal(ws.documents.length,6);
+});
+
+test('Company brief combines bank, supplier invoices, pipeline and BI without treating sales as cash',async t=>{
+  const {chat,api}=await setup(t);
+  for(const name of ['Bitrix24','1С','BI']){
+    let s=await chat('Подключи '+name);assert.equal(s.pending.kind,'source');
+    s=await chat('Да',s.id);assert.equal(last(s).card.kind,'openView');
+  }
+  let s=await chat('Хватит ли денег по счетам из 1С?');
+  const {metrics,sources}=last(s).card;
+  assert.equal(sources.length,3);
+  assert.match(metrics[1][1],/4\D650,00/);
+  assert.match(metrics[2][1],/40\D130,00/);
+  assert.match(metrics[3][1],/7\D150,00/);
+  assert.match(metrics[4][1],/7\D250,00.*52\D000,00/);
+  s=await chat('Почему?',s.id);assert.match(last(s).content,/СЧ-001/);
+  const other=await api('chat',{text:'Сводка бизнеса',requestId:randomUUID()},'2000000024');
+  assert.equal(last(other).card.sources.length,0);
+  assert.equal(last(other).card.metrics[0][1],'Нет данных');
+  assert.deepEqual((await api('workspace')).accounts.map(a=>a.balance),[24950,19830]);
+});
+
+test('External snapshots preview before replacement, reject obsolete revisions and isolate tenants',async t=>{
+  const {api,chat}=await setup(t);
+  const preview=records=>api('sources/preview',{source:'onec',mode:'file',records});
+  const confirm=(p,client)=>api('sources/confirm',{source:'onec',id:p.id},client);
+  const invoice={id:'a',number:'Д-1',party:'Поставщик',amount:'111.11',due:'2026-12-07',status:'К оплате'};
+  assert.equal((await preview([invoice,invoice])).code,400);
+  assert.equal((await preview([{...invoice,currency:'EUR'}])).code,400);
+  const p1=await preview([invoice]),p2=await preview([invoice]);
+  assert.equal((await confirm(p1)).code,409);
+  assert.equal((await confirm(p2,'2000000030')).code,409);
+  assert.equal((await api('workspace')).views.length,0);
+  const v=await confirm(p2);assert.equal(v.origin,'file');assert.equal(v.revision,1);
+  assert.equal((await confirm(p2)).revision,1);
+  let s=await chat('Покажи таблицу «Счета из 1С» где Статус = К оплате');assert.equal(last(s).card.rows.length,1);
+  s=await chat('Сохрани выборку как «Счета к оплате»',s.id);s=await chat('Да',s.id);const id=last(s).card.id;
+  const p3=await preview([{...invoice,status:'Оплачен'}]);assert.equal((await confirm(p3)).id,v.id);
+  assert.equal((await api('workspace')).views.find(x=>x.id===id).rows.length,0);
+  assert.equal((await api('sources/preview',{mode:'api',source:'onec',url:'http://example.invalid'})).code,409);
+});
+
+test('Workspace questions leave bank payment confirmation bound to its own displayed proposal',async t=>{
+  const {chat,api}=await setup(t);
+  let s=await chat('Повтори платёж Альфе');const payment=s.pending.id;
+  s=await chat('Сводка бизнеса',s.id);assert.equal(s.pending.id,payment);
+  s=await chat('Да',s.id);assert.equal(s.pending.id,payment);
+  assert.equal((await api('workspace')).audit.filter(x=>x.path?.endsWith('/sign')).length,0);
+  s=await chat('Да',s.id,{expected:payment});assert.equal(last(s).card.kind,'receipt');
+});
+
+test('Extending an existing schema keeps its rows, rejects stale proposals and updates linked views',async t=>{
+  const {chat,api}=await setup(t);
+  const v=await api('views',{action:'create',title:'Проекты',columns:['Название','Статус'],layout:{type:'board',column:'Статус'}});
+  await api('views',{action:'row',id:v.id,cells:['Сайт','Активен']});
+  let s=await chat('Покажи таблицу «Проекты» где Статус = Активен');
+  s=await chat('Сохрани выборку как «В работе»',s.id);s=await chat('Да',s.id);const link=last(s).card.id;
+  const a=await chat('Добавь поле «Ответственный» в таблицу «Проекты»');
+  const b=await chat('Добавь колонку «Срок» в таблицу «Проекты»');
+  assert.equal(a.pending.field,'Ответственный');
+  assert.deepEqual((await api('workspace')).views[0].columns,['Название','Статус']);
+  await chat('Да',a.id);
+  const stale=await chat('Да',b.id);assert.match(last(stale).content,/Схема изменилась/);
+  const ws=await api('workspace');
+  for(const id of [v.id,link]){
+    const view=ws.views.find(x=>x.id===id);
+    assert.deepEqual(view.columns,['Название','Статус','Ответственный']);assert.deepEqual(view.rows[0].cells,['Сайт','Активен','']);
+  }
+});
+
+test('Open deal selection applies its stage filter to saved views and follows later API snapshots',async t=>{
+  const {chat,api}=await setup(t);
+  await api('views',{action:'import',source:'bitrix'});
+  let s=await chat('Сколько открытых сделок в Bitrix24?');
+  assert.equal(last(s).card.metrics[0][1],'2');
+  s=await chat('Сохрани выборку как «Воронка»',s.id);s=await chat('Да',s.id);
+  const view=(await api('workspace')).views.find(v=>v.title==='Воронка');
+  assert.equal(view.rows.length,2);
+  assert.equal((await api('workspace')).views.find(v=>v.source==='bitrix').rows.length,3);
+});

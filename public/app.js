@@ -12,7 +12,7 @@ const titleNames={home:'Ассистент',chat:'Ассистент',views:'П�
 let ws,session=null,page='home',activeView='',busy=false,client=localStorage.getItem('saldo-client')||'2000000020',filter='',draftInput='',failedSend=null;
 let menuOpen=false,lastFocus=null;
 let voice=null;
-const analysisPrompts=['Дневной прогноз на неделю','Покажи регулярные платежи','Сравни сценарии','Покажи анализ расходов'];
+const analysisPrompts=['Сводка бизнеса','Дневной прогноз на неделю','Покажи регулярные платежи','Сравни сценарии','Покажи анализ расходов'];
 const phoneLayout=matchMedia('(max-width:800px), (pointer:coarse) and (max-width:950px)');
 const drafts=new Map();
 let lastChat='',routeVersion=0;
@@ -143,7 +143,16 @@ function card(c){
  if(!c)return '';
  if(c.kind==='openView')return button('view','Открыть представление','grid','btn',c.id);
  const pending=session?.pending?.id===c.id;
- if(c.kind==='view')return `<div class="result"><div class="resultTitle">${badge('grid')}<b>${e(c.title)}</b></div><div class="chips">${c.columns.map(x=>'<span>'+e(x)+'</span>').join('')}</div>${decision(c,pending)}</div>`;
+ if(c.kind==='businessReport'||c.kind==='businessQuery'){
+   const report=c.kind==='businessReport';
+   const current=!report&&!session.pending&&session.messages.findLast(m=>m.role==='assistant')?.card===c;
+   return `<div class="result businessResult"><div class="resultTitle">${badge(report?'layers':'grid','mint')}<b>${e(report?'Банк и реестры':c.title)}</b></div>
+     <dl>${c.metrics.map(([label,value])=>detailRow(label,value)).join('')}</dl>
+     ${report?(c.sources.length?'<div class="sourceLinks">'+c.sources.map(x=>button('view',x.title+(x.origin==='demo'?' · демо':'')+(x.stamp?' · '+new Date(x.stamp).toLocaleDateString('ru-RU'):''),'link','btn',x.id)).join('')+'</div>':'')+(c.missing.length?button('integrations','Источники: '+c.missing.join(', '),'plug','textBtn'):''):
+     table(c.columns,c.rows.map(row=>row.map(e)))+'<div class="actions">'+button('view','Открыть источник','grid','btn',c.viewId)+(current?button('saveQuery','Сохранить выборку','plus','btn'):'')+'</div>'}</div>`;
+ }
+ if(c.kind==='entry')return `<div class="result"><b>${e(c.title)}</b><dl>${c.columns.map((k,i)=>detailRow(k,c.cells[i])).join('')}</dl>${decision(c,pending)}</div>`;
+ if(['view','source','linked','extend'].includes(c.kind))return `<div class="result"><div class="resultTitle">${badge('grid')}<b>${e(c.title)}</b></div><div class="chips">${c.columns.map(x=>'<span>'+e(x)+'</span>').join('')}</div>${c.layout&&c.layout.type!=='table'?'<small>'+e((c.layout.type==='board'?'Доска':'Календарь')+' · '+c.layout.column)+'</small>':''}${decision(c,pending)}</div>`;
   if(c.kind==='forecast')return `<div class="result"><div class="resultTitle">${badge('trend','mint')}<b>Прогноз на декабрь</b></div><dl>${detailRow('Доступно сейчас',money(c.total)+' BYN')}${detailRow('Расходы по сценарию',money(c.spend)+' BYN')}${detailRow('Расчётный остаток',money(c.left)+' BYN')}</dl><small>Допущение · расходы как в ноябре, без новых поступлений.</small></div>`;
   if(c.kind==='analysis')return `<div class="result"><div class="resultTitle">${badge('trend','mint')}<b>${e(c.title)}</b></div><dl>${c.rows.map(([label,value])=>detailRow(label,value)).join('')}</dl>${c.daily?.length?`<details><summary>Остатки по дням</summary><dl>${c.daily.map(point=>detailRow(date(point.date),money(point.balance)+' BYN')).join('')}</dl></details>`:''}<p class="analysisNote">${e(c.explanation)}</p></div>`;
  if(c.kind==='balance')return `<div class="result"><dl>${c.balances.map(a=>detailRow('Счёт •• '+a.accountNumber.slice(-4),money(a.balance)+' BYN')).join('')}</dl></div>`;
@@ -153,7 +162,7 @@ function card(c){
 }
 function decision(c,pending){
  if(!pending)return '<small class="muted">Запрос закрыт</small>';
- return `<div class="actions">${button('approve',c.kind==='view'?'Создать представление':'Подтвердить отправку','check','primary',c.id)}${button('cancel','Отменить','','btn',c.id)}</div>`;
+ return `<div class="actions">${button('approve',({view:'Создать представление',linked:'Сохранить выборку',entry:'Добавить запись',extend:'Добавить поле',source:'Подключить источник'})[c.kind]||'Подтвердить отправку','check','primary',c.id)}${button('cancel','Отменить','','btn',c.id)}</div>`;
 }
 function chat(){
  const list=session.messages.map(m=>`<article class="msg ${m.role}">${m.role==='assistant'?'<div class="agentMini"><img src="/icon.svg" alt="">Saldo</div>':''}<p>${e(m.content)}</p>${card(m.card)}${m.reason?`<details><summary>${I('layers',15)} Основание ответа</summary><p>${e(m.reason)}</p>${(m.trace||[]).map(t=>`<code>${e(t.method)} ${e(t.path)} · ${e(t.status)}</code>`).join('')}</details>`:''}</article>`).join('');
@@ -162,10 +171,14 @@ function chat(){
 function pageTitle(name,desc,action=''){return `<div class="pageTitle"><div><h1>${e(name)}</h1><p>${e(desc)}</p></div>${action}</div>`;}
 function viewList(){
  const built=allViews().slice(0,3),custom=allViews().slice(3);
- const tiles=vs=>`<div class="cards">${vs.map(v=>`<button class="listCard" data-action="view" data-value="${e(v.id)}">${badge(v.icon,v.tone)}<strong>${e(v.title)}</strong><small>${e(v.sub)}</small></button>`).join('')}</div>`;
- return pageTitle('Представления','Финансы и рабочие таблицы вашей компании.',button('createView','Создать','plus','primary'))+
- '<h2>Встроенные</h2>'+tiles(built)+'<div class="sectionHead spaced"><h2>Мои представления</h2></div>'+(custom.length?tiles(custom):`<div class="emptyLine">${badge('grid')}<div><b>Ваша первая таблица</b><p>Выберите поля вручную или попросите ассистента собрать представление.</p></div>${button('createView','Создать','','btn')}</div>`)+
- '<div class="sectionHead spaced"><h2>Ассистент предлагает</h2></div>'+button('prompt','Создать представление для сотрудников','users','btn',2);
+ const tiles=vs=>`<div class="cards">${vs.map(v=>`<button class="listCard" data-action="view" data-value="${e(v.id)}">${badge(v.icon,v.tone)}<strong>${e(v.title)}</strong><small>${e(v.sourceTitle?'Выборка · '+v.sourceTitle:v.sub)}</small></button>`).join('')}</div>`;
+ const starters=ws.templates.map(t=>`<button class="listCard" data-action="analyze" data-value="${e('Создай представление «'+t.title+'»')}">${badge(t.icon,'peach')}<strong>${e(t.title)}</strong><small>${e(t.description)}</small></button>`).join('');
+ return pageTitle('Бизнес','Ваши реестры, банковские данные и сохранённые выборки.',button('createView','Своя таблица','plus','btn'))+
+   `<div class="briefBanner"><div>${badge('layers','rose')}<h2>Платёжная неделя</h2><p>Остатки банка, ближайшие счета и показатели продаж.</p></div>${button('analyze','Получить сводку','sparkle','primary','Сводка бизнеса')}</div>`+
+   (custom.length?'<div class="sectionHead"><h2>Мои представления</h2></div>'+tiles(custom):'')+
+   '<div class="sectionHead spaced"><h2>Создать с ассистентом</h2></div><div class="cards">'+starters+'</div>'+
+   '<div class="sectionHead spaced"><h2>Банк</h2></div>'+tiles(built)+
+   '<div class="sectionHead spaced"><h2>Данные компании</h2></div>'+button('integrations','Подключения CRM, ERP и BI','plug','btn');
 }
 function table(headers,rows,empty='Записей пока нет'){
  const heading=headers.map(h=>'<th scope="col">'+e(h)+'</th>').join('');
@@ -176,15 +189,37 @@ function table(headers,rows,empty='Записей пока нет'){
 }
 function detailView(){
  const v=allViews().find(x=>x.id===activeView);
- return button('views','Все представления','grid','textBtn backLink')+pageTitle(v.title,v.sub,v.rows?button('addRow','Добавить запись','plus','primary'):'')+
+ return button('views','Все представления','grid','textBtn backLink')+pageTitle(v.title,v.sub,v.rows&&!v.readOnly?button('addRow','Добавить запись','plus','primary'):'')+
+   (v.rows?`<div class="viewTools">${button('analyze','Спросить о данных','sparkle','btn','Покажи таблицу «'+v.title+'»')}${button('chooseFilter','Выборка','options','btn',v.id)}${v.source==='custom'?button('extendView','Добавить поле','plus','btn',v.id):''}${v.updatedAt?'<small>'+e((({demo:'Демо',file:'Файл',api:'API'})[v.origin]||'Реестр')+' · '+new Date(v.updatedAt).toLocaleString('ru-RU'))+'</small>':''}</div>`:'')+
    `<label class="searchBox">${I('search',17)}<input type="search" id="filter" value="${e(filter)}" aria-label="Поиск по таблице" placeholder="Поиск по таблице"></label><div id="records">${viewRecords(v)}</div>`;
 }
+function groupedRecords(v){
+ const index=v.columns.indexOf(v.layout.column), groups=new Map();
+ for(const r of v.rows){
+   if(!r.cells.some(x=>x.toLowerCase().includes(filter.trim().toLowerCase())))continue;
+   const key=r.cells[index]||'Без группы';
+   if(!groups.has(key))groups.set(key,[]);
+   groups.get(key).push(r);
+ }
+ if(!groups.size)return '<p class="emptyTable">'+(filter?'По вашему запросу ничего не найдено':'Записей пока нет')+'</p>';
+ const agenda=v.layout.type==='agenda';
+ return `<div class="recordGroups ${agenda?'agenda':'board'}">${[...groups.keys()].sort((a,b)=>a.localeCompare(b,'ru')).map(k=>
+   `<section class="recordGroup"><header><h2>${e(agenda&&/^\d{4}-\d{2}-\d{2}$/.test(k)?date(k):k)}</h2><span>${groups.get(k).length}</span></header>
+   ${groups.get(k).map(r=>`<article><b>${e(r.cells[0]||'Запись')}</b><dl>${v.columns.map((c,i)=>i===0||i===index?'':detailRow(c,r.cells[i]||'—')).join('')}</dl>
+   ${v.readOnly?'':iconBtn('editRow','Изменить строку','edit',r.id)+iconBtn('deleteRow','Удалить строку','trash',r.id)}</article>`).join('')}</section>`).join('')}</div>`;
+}
 function viewRecords(v){
+ if(v.layout?.type==='board'||v.layout?.type==='agenda')return groupedRecords(v);
  let headers,rows;
  if(v.id==='accounts'){headers=['Счёт','Доступный остаток'];rows=ws.accounts.map(a=>[e(a.account),a.balance===null?'Нет данных':money(a.balance)+' BYN']);}
  else if(v.id==='documents'){headers=['Получатель','Сумма','Дата','Статус','Назначение'];rows=ws.documents.map(d=>[e(d.name),money(d.amount)+' BYN',e(date(d.date)),'<span class="status">'+e(d.status)+'</span>',e(d.purpose)]);}
  else if(v.id==='parties'){headers=['Контрагент','УНП','Счёт','БИК'];rows=ws.parties.map(p=>[p.name,p.unp,p.account,p.bic].map(e));}
- else{headers=[...v.columns,'Действия'];rows=v.rows.map(r=>[...r.cells.map(e),iconBtn('editRow','Изменить строку','edit',r.id)+iconBtn('deleteRow','Удалить строку','trash',r.id)]);}
+ else{
+   const editable=!v.readOnly;
+   headers=editable?[...v.columns,'Действия']:v.columns;
+   const records=v.template==='calendar'?[...v.rows].sort((a,b)=>a.cells[1].localeCompare(b.cells[1])):v.rows;
+   rows=records.map(r=>[...r.cells.map(e),...(editable?[iconBtn('editRow','Изменить строку','edit',r.id)+iconBtn('deleteRow','Удалить строку','trash',r.id)]:[])]);
+ }
  const matches=rows.filter(row=>row.some(cell=>cell.replace(/<[^>]+>/g,'').toLowerCase().includes(e(filter.trim().toLowerCase()))));
  return table(headers,matches,filter?'По вашему запросу ничего не найдено':'Записей пока нет');
 }
@@ -233,8 +268,20 @@ window.visualViewport?.addEventListener('scroll',syncViewport);
 document.addEventListener('focusin',syncViewport);
 document.addEventListener('focusout',()=>requestAnimationFrame(syncViewport));
 function integrations(){
- return pageTitle('Интеграции','Подключите демо-источник, чтобы открыть его данные в представлениях.')+`<div class="integrationGrid">${[['bitrix','Bitrix24','CRM','Сделки, стадии и суммы из примера CRM.'],['onec','1С','ERP','Счета и контрагенты из примера учётной системы.']].map(([id,name,kind,desc])=>{
- const v=ws.views.find(x=>x.source===id);return `<article class="integration"><div class="integrationTop"><span class="service ${id}">${id==='bitrix'?'b24':'1C'}</span><span class="tag">${kind}</span></div><h2>${name}</h2><p>${desc}</p>${button(v?'view':'import',v?'Открыть представление':'Импортировать демо',v?'grid':'plug','btn',v?v.id:id)}</article>`;}).join('')}</div>`;
+ return pageTitle('Интеграции','Выберите демо-набор, JSON-выгрузку или настроенное API компании.')+
+   '<div class="integrationGrid">'+ws.sources.map(src=>{
+     const v=ws.views.find(x=>x.source===src.id);
+     return `<article class="integration"><div class="integrationTop"><span class="service ${src.id}">${e(({bitrix:'b24',onec:'1С',bi:'BI'})[src.id])}</span><span class="tag">${src.type}</span></div><h2>${src.label}</h2><p>${src.description}</p>
+       ${v?'<p>'+e((({file:'Файл',api:'API'})[v.origin]||'Демо')+' · Записей: '+v.rows.length)+'</p>':''}
+       <div class="actions">${v?button('view','Открыть данные','grid','btn',v.id):button('sourceDemo','Подключить демо','plug','btn',src.id)}
+       ${src.configured?button('sourceAPI','Обновить из API','link','primary',src.id):''}
+       ${button('sourceFile',v?'Обновить из файла':'Загрузить файл','doc','btn',src.id)}</div></article>`;
+   }).join('')+'</div>';
+}
+async function previewSource(source,mode,records){
+ const result=await api('sources/preview',{source,mode,records});
+ modal('Подтвердите снимок',`<p>Полный снимок заменит записи этого источника в текущей компании. Сейчас записей: ${result.previous}. После обновления: ${result.count}.</p>
+   ${table(result.columns,result.preview.map(r=>r.cells.map(e)))}<div class="actions"><button class="primary" data-action="commitSource" data-value="${e(source)}" data-preview="${e(result.id)}">Сохранить снимок</button>${button('close','Отменить')}</div>`);
 }
 function audit(){
  return pageTitle('Журнал действий','Вызовы банковского API, подтверждения и изменения в рабочем пространстве.',button('demo','Настройки демо','options','btn'))+
@@ -268,12 +315,18 @@ async function send(text,expected){
  }catch(err){failedSend={text,sessionId:prevId,id:requestId};toast(err.message);if($('#ask')){$('#ask').value=text;drafts.set(key,text);resizeComposer();}}
  finally{busy=false;document.body.classList.remove('sending');if($('.send'))$('.send').disabled=false;if($('#voiceButton'))$('#voiceButton').disabled=false;if($('.thinking'))$('.thinking').remove();}
 }
-function viewForm(){modal('Новое представление',`<form id="viewForm"><label>Название<input name="title" maxlength="70" required placeholder="Например, закупки"></label><label>Колонки через запятую<textarea name="columns" required placeholder="Поставщик, Сумма, Статус"></textarea></label><div class="actions"><button class="primary">Создать представление</button></div></form>`);}
+function viewForm(){modal('Новое представление',`<form id="viewForm"><label>Название<input name="title" maxlength="70" required placeholder="Например, закупки"></label><label>Колонки через запятую<textarea name="columns" required placeholder="Поставщик, Сумма, Статус"></textarea></label><label>Вид<select name="layout"><option value="table">Таблица</option><option value="board">Доска</option><option value="agenda">Календарь</option></select></label><label hidden>Колонка группировки<input name="group" maxlength="48" placeholder="Например, Статус или Срок"></label><div class="actions"><button class="primary">Создать представление</button></div></form>`);}
 function rowForm(rowId=''){
  const v=ws.views.find(x=>x.id===activeView),row=v.rows.find(r=>r.id===rowId);
- modal(row?'Изменить запись':'Новая запись',`<form id="rowForm" data-row="${e(rowId)}">${v.columns.map((c,i)=>`<label>${e(c)}<input name="cell" maxlength="400" value="${e(row?.cells[i]||'')}"></label>`).join('')}<button class="primary">Сохранить</button></form>`);
+ const fields=v.columns.map((c,i)=>{
+   const value=row?.cells[i]||'';
+   if(v.template==='calendar'&&c==='Статус')return '<label>Статус<select name="cell">'+['К оплате','Оплачен'].map(x=>`<option ${x===value?'selected':''}>${x}</option>`).join('')+'</select></label>';
+   const type=(v.template&&c==='Срок')||(v.layout?.type==='agenda'&&v.layout.column===c)?'date':v.template&&c==='Сумма, BYN'?'number':'text';
+   return `<label>${e(c)}<input name="cell" type="${type}" ${type==='number'?'min="0" step="0.01"':''} maxlength="400" value="${e(value)}"></label>`;
+ }).join('');
+ modal(row?'Изменить запись':'Новая запись',`<form id="rowForm" data-row="${e(rowId)}">${fields}<button class="primary">Сохранить</button></form>`);
 }
-async function action(a,v){
+async function action(a,v,el){
  if(busy)return;
  if(a==='assistantTab'){nav(lastChat?'chat':'home',lastChat);return;}
  if(a==='more'){modal('Рабочее пространство','<div class="choices">'+button('company',cleanName(ws.client.name),'building','choice')+button('integrations','Интеграции','plug','choice')+button('audit','Журнал действий','clock','choice')+button('demo','Демо-среда','shield','choice')+'</div>');return;}
@@ -298,12 +351,31 @@ async function action(a,v){
  if(a==='addRow'||a==='editRow')rowForm(v);
  if(a==='deleteRow')modal('Удалить запись?',`<p>Строка будет удалена из этой таблицы.</p><div class="actions">${button('close','Оставить')}${button('confirmDelete','Удалить','trash','primary',v)}</div>`);
  if(a==='confirmDelete'){await api('views',{action:'removeRow',id:activeView,rowId:v});await reload();closeModal();render();}
- if(a==='import')modal('Импорт демо-данных',`<p>Будет создано представление с тремя синтетическими ${v==='bitrix'?'сделками Bitrix24':'счетами из 1С'}. Подключение к внешней системе не требуется.</p>${button('confirmImport','Импортировать','check','primary',v)}`);
- if(a==='confirmImport'){const view=await api('views',{action:'import',source:v});await reload();nav('view',view.id);}
+ if(a==='sourceAPI')await previewSource(v,'api');
+ if(a==='sourceDemo')await previewSource(v,'demo');
+ if(a==='sourceFile'){
+   const src=ws.sources.find(x=>x.id===v);
+   modal('Выгрузка '+src.label,`<form id="sourceFile" data-source="${e(v)}"><p>JSON-массив до 300 строк и 60 КБ. Суммы в BYN. Используйте синтетические данные.</p><details><summary>Посмотреть формат</summary><pre>${e(JSON.stringify(src.sample[0],null,2))}</pre></details>${button('downloadSample','Скачать пример','doc','textBtn',v)}<label>Файл JSON<input name="file" type="file" accept=".json,application/json" required></label><button class="primary">Предпросмотр</button><p class="formIssue" role="alert"></p></form>`);
+ }
+ if(a==='downloadSample'){
+   const src=ws.sources.find(x=>x.id===v),url=URL.createObjectURL(new Blob([JSON.stringify(src.sample,null,2)],{type:'application/json'}));
+   const link=document.createElement('a');link.href=url;link.download=v+'-example.json';link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+ }
+ if(a==='commitSource'){const view=await api('sources/confirm',{source:v,id:el.dataset.preview});await reload();nav('view',view.id);}
+ if(a==='extendView'){
+   const view=ws.views.find(x=>x.id===v);
+   modal('Новое поле в «'+view.title+'»',`<form id="extendView" data-view="${e(v)}"><label>Название колонки<input name="field" maxlength="48" required></label><button class="primary">Предпросмотр в чате</button></form>`);
+ }
+ if(a==='chooseFilter'){
+   const view=ws.views.find(x=>x.id===v);
+   modal('Выборка из «'+view.title+'»',`<form id="chooseFilter" data-view="${e(v)}"><label>Колонка<select name="column">${view.columns.map(c=>'<option>'+e(c)+'</option>').join('')}</select></label><label>Точное значение<input name="value" maxlength="160" required></label><button class="primary">Показать в чате</button></form>`);
+ }
+ if(a==='saveQuery')modal('Сохранить живую выборку','<form id="saveQuery"><label>Название<input name="title" maxlength="70" required placeholder="Например, к оплате"></label><button class="primary">Подготовить представление</button></form>');
+
 }
 document.addEventListener('click',ev=>{
  const el=ev.target.closest('[data-action]');if(!el)return;
- ev.preventDefault();action(el.dataset.action,el.dataset.value).catch(err=>toast(err.message));
+ ev.preventDefault();action(el.dataset.action,el.dataset.value,el).catch(err=>toast(err.message));
 });
 async function compareRisk(form,data){
   const fields=form.querySelector('fieldset');
@@ -321,9 +393,20 @@ async function compareRisk(form,data){
 document.addEventListener('submit',async ev=>{
  ev.preventDefault();const f=ev.target,data=new FormData(f);
  try{
-    if(f.id==='composer'){await send($('#ask').value,session?.pending?.id);return;}
+    if(f.id==='composer'){await send($('#ask').value,session?.confirmFromCard===session?.pending?.id?undefined:session?.pending?.id);return;}
     if(f.matches('.riskCompareForm')){await compareRisk(f,data);return;}
-   if(f.id==='viewForm'){const view=await api('views',{action:'create',title:data.get('title'),columns:data.get('columns').split(',').map(s=>s.trim()).filter(Boolean)});await reload();nav('view',view.id);}
+   if(f.id==='sourceFile'){
+     const file=data.get('file');
+     try{
+       if(file.size>60000)throw Error('Выберите файл меньше 60 КБ.');
+       let records;try{records=JSON.parse(await file.text());}catch{throw Error('Не удалось прочитать JSON. Сверьте файл с примером.');}
+       await previewSource(f.dataset.source,'file',records);
+     }catch(err){f.querySelector('.formIssue').textContent=err.message;}return;
+   }
+   if(f.id==='extendView'){const view=ws.views.find(x=>x.id===f.dataset.view);await send('Добавь поле «'+data.get('field')+'» в таблицу «'+view.title+'»');return;}
+   if(f.id==='chooseFilter'){const view=ws.views.find(x=>x.id===f.dataset.view);await send('Покажи таблицу «'+view.title+'» где '+data.get('column')+' = '+data.get('value'));return;}
+   if(f.id==='saveQuery'){await send('Сохрани выборку как «'+data.get('title')+'»');return;}
+   if(f.id==='viewForm'){const view=await api('views',{action:'create',title:data.get('title'),columns:data.get('columns').split(',').map(s=>s.trim()).filter(Boolean),layout:{type:data.get('layout'),column:data.get('group')?.trim()}});await reload();nav('view',view.id);}
    if(f.id==='rowForm'){await api('views',{action:'row',id:activeView,rowId:f.dataset.row,cells:data.getAll('cell')});await reload();closeModal();render();}
  }catch(err){toast(err.message);}
 });
@@ -339,6 +422,9 @@ document.addEventListener('input',ev=>{
  if(ev.target.id==='filter'){
   filter=ev.target.value;$('#records').innerHTML=viewRecords(allViews().find(v=>v.id===activeView));
  }
+});
+document.addEventListener('change',ev=>{
+ if(ev.target.matches('#viewForm [name=layout]')){const group=ev.target.form.elements.group;group.closest('label').hidden=ev.target.value==='table';group.required=ev.target.value!=='table';}
 });
 async function start(){try{await reload();await loadRoute();}catch(err){$('#content').innerHTML='<p>Рабочее пространство недоступно. Проверьте соединение и обновите страницу.</p>';}}
 start();

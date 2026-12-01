@@ -68,3 +68,17 @@ dialog{color:var(--ink);background:var(--surface);border:1px solid var(--line);b
   .riskFields,.riskCases{grid-template-columns:1fr}
   .riskFields input{min-height:44px}
 }
+
+.briefBanner{display:flex;align-items:center;justify-content:space-between;gap:20px;padding:24px;margin-bottom:26px;border:1px solid var(--edge);border-radius:18px;background:linear-gradient(115deg,var(--tint),var(--surface) 75%)}
+.briefBanner h2{margin-top:8px;font-size:1.55rem}.briefBanner p,.viewTools small{color:var(--muted)}
+.viewTools,.sourceLinks{display:flex;align-items:center;flex-wrap:wrap;gap:8px;margin:12px 0 16px}
+.bi{background:#19362f;color:#9cddc6}.businessResult{max-width:100%}.businessResult .tableScroll{margin:12px 0}
+dialog select{display:block;width:100%;margin-top:5px;padding:10px;font:inherit;border:1px solid var(--line);border-radius:8px;color:var(--ink);background:var(--surface)}
+dialog pre{overflow:auto;padding:12px;background:var(--canvas);font-size:.85rem}.formIssue{color:#ff9dab}
+@media(max-width:650px){.briefBanner{align-items:flex-start;flex-direction:column}.businessResult .tableScroll{max-width:100%}.viewTools{align-items:stretch}}
+.recordGroups{display:grid;gap:12px}.recordGroups.board{grid-template-columns:repeat(auto-fit,minmax(min(210px,100%),1fr));align-items:start}
+.recordGroup{min-width:0;padding:13px;border:1px solid var(--line);border-radius:16px;background:var(--side);overflow-wrap:anywhere}
+.recordGroup header{display:flex;align-items:center;justify-content:space-between;margin-bottom:12px;gap:10px}
+.recordGroup h2{font-size:1rem}.recordGroup header span{font-size:.8rem;color:var(--accent);padding:3px 8px;background:var(--tint);border-radius:20px}
+.recordGroup article{padding:12px;border-radius:12px;background:var(--surface)}.recordGroup article+article{margin-top:8px}.recordGroup dl{margin:6px 0}
+#viewForm label[hidden]{display:none}
