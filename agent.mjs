@@ -1,12 +1,15 @@
+import {businessCommand,runBusiness,confirmBusiness} from './src/business-agent.mjs';
+import {templateFor,templates,ensureNewTitle} from './src/business-sources.mjs';
 import {randomUUID} from 'node:crypto';
 import {bank,unpack,money,event,asOf,amounts} from './bank.mjs';
+import {validateView} from './workspace.mjs';
 import {FinancialError} from './src/analytics/index.mjs';
 import {explainAnalysis,paymentRisk,projectAnalysis,runAnalysis} from './src/saldo-analysis.mjs';
 import {consultModel} from './src/chat-model.mjs';
 import {monthEnd,shiftDay} from './src/analytics/shared.mjs';
 import {parseDateRange} from './src/chat-dates.mjs';
 
-export const staffColumns=['Имя','Должность','Команда','Статус'];
+export const staffColumns=templates.find(t=>t.key==='staff').columns;
 const norm=s=>s.toLowerCase().replace(/ё/g,'е').replace(/[«»"“”]/g,'').trim();
 const templateName=p=>p.name.replace(/^(ооо|оао|зао|руп|ип)\s+/i,'');
 const moneyText=n=>money(n)+' BYN';
@@ -50,14 +53,16 @@ function paymentPurpose(text) {
   return explicit||short||(!date.dateFrom&&!date.dateTo&&!date.error?generic:undefined);
 }
 
-export async function interpretIntent(text,client,session) {
+export async function interpretIntent(text,client,session,state) {
   text=stripModelCommand(text);
   const s=norm(text);
   const parties={};
   const matched=matchParty(s,client.counterparties);
   for(const [index,party] of matched.entries())parties[`PARTY_${index+1}`]=party.unp;
   let message=text;
-  if(purposeAnswer(s,session))message='PURPOSE';
+  const business=businessCommand(text,state,session);
+  if(business)message='WORKSPACE_'+business.toUpperCase();
+  else if(purposeAnswer(s,session))message='PURPOSE';
   else {
     const purpose=paymentPurpose(message);
     if(purpose)message=message.replace(purpose,'PURPOSE');
@@ -100,10 +105,13 @@ function closePending(state,session) {
   session.pending=null;
 }
 function viewProposal(text){
-  const staff=/сотрудник|персонал|команд|staff|employee/i.test(text);
+  const template=templateFor(text);
   const fields=text.match(/(?:колонк\S*|полями|поля|columns)\s*[:—-]?\s*(.+)$/i);
-  const title=text.match(/[«“"]([^»”"]+)[»”"]/)?.[1] || text.split(/\s+(?:с колонк|с полями|поля|columns)/i)[0].replace(/^.*?(?:представление|таблицу|view|управлять)\s*/i,'').replace(/[.!?]+$/,'').trim();
-  return {title:(staff&&!/[«“"]/.test(text)?'Сотрудники':title||'Моя таблица').slice(0,70),columns:fields?[...new Set(fields[1].split(/[,;]/).map(x=>x.trim()).filter(Boolean))].map(c=>c.slice(0,48)).slice(0,10):staff?staffColumns:['Название','Статус','Заметка']};
+  const title=text.match(/[«“"]([^»”"]+)[»”"]/)?.[1] || text.split(/\s+(?:с колонк|с полями|поля|columns)/i)[0].replace(/^.*?(?:представление|таблицу|доску|календарь|view|управлять)\s*/i,'').replace(/[.!?]+$/,'').trim();
+  const columns=fields?[...new Set(fields[1].split(/[,;]/).map(x=>x.trim().slice(0,48)).filter(Boolean))].slice(0,10):template?.columns??['Название','Статус','Заметка'];
+  const layout=!fields&&template?template.layout:/доск|kanban|board/iu.test(text)?{type:'board',column:columns.find(c=>/статус|этап|stage|status/i.test(c))??columns[0]}:
+    /календар|agenda/iu.test(text)&&columns.some(c=>/срок|дата|date/i.test(c))?{type:'agenda',column:columns.find(c=>/срок|дата|date/i.test(c))}:{type:'table'};
+  return {template:!fields?template?.key:undefined,title:(template&&!/[«“"]/.test(text)?template.title:title||'Моя таблица').slice(0,70),columns,layout};
 }
 export function runAgent(ctx,session,input,expected,model) {
   const {client,state,sid}=ctx;
@@ -116,14 +124,23 @@ export function runAgent(ctx,session,input,expected,model) {
     return {role:'assistant',content,reason,card,trace:[...ctx.trace]};
   };
   const pending=session.pending;
+  if(no.test(s)&&session.businessEntry&&!pending){session.businessEntry=null;return answer('Ввод записи отменён.','Строка не была сохранена.');}
   if(yes.test(s)||no.test(s)){
     if(!pending || (expected!=null && String(expected)!==String(pending.id)))return answer('Этот запрос на подтверждение уже закрыт.','Действующего черновика для этого подтверждения нет.');
+    if(yes.test(s)&&session.confirmFromCard===pending.id&&String(ctx.confirmationTarget??'')!==String(pending.id)){
+      return answer('Для отправки подтвердите сумму и получателя на карточке платежа.','После просмотра другого отчёта нужно выбрать конкретный черновик.');
+    }
     if(no.test(s)){
       event(state,sid,'action.cancelled',{target:pending.id});closePending(state,session);
       return answer('Отменено.','Вы отклонили предложение. Отправки или создания представления не было.');
     }
+    if(['entry','source','linked','extend'].includes(pending.kind)){
+      const view=confirmBusiness(state,session,sid,pending);
+      return answer(pending.kind==='entry'?'Запись добавлена.':pending.kind==='extend'?'Поле добавлено.':'Представление готово: '+view.title+'.','Вы подтвердили предложение для «'+view.title+'».',{kind:'openView',id:view.id});
+    }
     if(pending.kind==='view'){
-      state.views.push({id:pending.id,title:pending.title,columns:pending.columns,rows:[],source:'custom'});
+      ensureNewTitle(state,pending.title);
+      state.views.push({id:pending.id,title:pending.title,columns:pending.columns,template:pending.template,layout:pending.layout,rows:[],source:'custom'});
       session.pending=null;event(state,sid,'view.created',{target:pending.id});
       return answer('Представление «'+pending.title+'» создано. Теперь можно добавлять записи.','Вы подтвердили название и набор колонок.',{kind:'openView',id:pending.id});
     }
@@ -136,9 +153,19 @@ export function runAgent(ctx,session,input,expected,model) {
   if(retryRequest.test(s)&&session.retry){
     text=session.retry;s=norm(text);model=session.retryModel;
   }
-  const local=classify(s);
+  const business=businessCommand(text,state,session);
+  if(business && business!=='create'){
+    if(pending?.kind==='payment')session.confirmFromCard=pending.id;
+    session.retry=text;session.retryModel=null;session.slots=null;session.analysisRequest=null;
+    if(business!=='row')session.businessEntry=null;
+    return runBusiness(ctx,session,text,business,answer,()=>{
+      if(session.pending)event(state,sid,'action.superseded',{target:session.pending.id});
+      closePending(state,session);
+    });
+  }
+  const local=business==='create'?'view':classify(s);
   let intent=model?.intent&&!['unknown','followup'].includes(model.intent)?model.intent:local;
-  if(local==='why')intent='why';
+  if(local==='why'||business==='create')intent=local;
   if(purposeAnswer(s,session))intent=session.slots.intent;
   const explicitTask=local!=='unknown'&&local!=='search';
   if(['confirm','cancel'].includes(intent)){
@@ -162,7 +189,7 @@ export function runAgent(ctx,session,input,expected,model) {
     !/(?:анализ|структур|разбивк|сравни|крупнейш|категори)/u.test(s);
   if(historySummary)intent='search';
   if(dateFollowup&&['unknown','search'].includes(intent))intent=session.lastLookup.intent;
-  const analysis=projectAnalysis(s);
+  const analysis=business==='create'?{names:[]}:projectAnalysis(s);
   const followup=session.analysisRequest&&!analysis.names.length&&/\d/u.test(s)&&(
     intent==='unknown'||model?.intent==='followup'||analyticIntents.has(intent)
   );
@@ -225,6 +252,10 @@ export function runAgent(ctx,session,input,expected,model) {
   session.slots=null;
   if(intent==='view'){
     const v=viewProposal(text);
+    session.businessEntry=null;
+    const existing=state.views.find(x=>x.title.toLowerCase()===v.title.toLowerCase());
+    if(existing)return answer('Представление «'+existing.title+'» уже есть. Откройте его или задайте новое название.','Проверил реестры выбранной компании.',{kind:'openView',id:existing.id});
+    try{validateView(v.title,v.columns);}catch(err){return answer(err.message,'Схема ещё не сохранена.');}
     session.pending={kind:'view',id:randomUUID(),...v};
     return answer('Создать представление «'+v.title+'» с такими колонками?', 'Название и поля взяты из запроса или шаблона. Таблица появится только после подтверждения.',{...session.pending});
   }
