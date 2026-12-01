@@ -8,11 +8,15 @@ const cleanName=s=>s.replace('Индивидуальный предприним�
 const button=(action,label,icon='',cls='btn',value='')=>`<button class="${cls}" data-action="${action}" data-value="${e(value)}">${icon?I(icon,18):''}${e(label)}</button>`;
 const iconBtn=(action,label,icon,value='')=>`<button class="iconBtn" aria-label="${e(label)}" title="${e(label)}" data-action="${action}" data-value="${e(value)}">${I(icon)}</button>`;
 const badge=(icon,tone='violet')=>`<span class="badge ${tone}">${I(icon,20)}</span>`;
-const titleNames={home:'Ассистент',chat:'Ассистент',views:'Представления',view:'Представления',integrations:'Интеграции',audit:'Журнал действий'};
+const titleNames={home:'Ассистент',chat:'Ассистент',views:'Представления',view:'Представления',integrations:'Интеграции',audit:'Журнал действий',sessions:'Чаты'};
 let ws,session=null,page='home',activeView='',busy=false,client=localStorage.getItem('saldo-client')||'2000000020',filter='',draftInput='',failedSend=null;
 let menuOpen=false,lastFocus=null;
 let voice=null;
 const analysisPrompts=['Дневной прогноз на неделю','Покажи регулярные платежи','Сравни сценарии','Покажи анализ расходов'];
+const phoneLayout=matchMedia('(max-width:800px), (pointer:coarse) and (max-width:950px)');
+const drafts=new Map();
+let lastChat='',routeVersion=0;
+const draftKey=()=>client+'/'+(page==='chat'?session?.id:'new');
 const uuid=()=>globalThis.crypto?.randomUUID?.()||Date.now().toString(36)+Math.random().toString(36).slice(2);
 async function api(path,body){
   const res=await fetch('/api/'+path,{method:body===undefined?'GET':'POST',headers:{'X-Client-Id':client,...(body===undefined?{}:{'Content-Type':'application/json'})},body:body===undefined?undefined:JSON.stringify(body)});
@@ -32,15 +36,19 @@ function nav(next,value=''){
 async function loadRoute(){
   if(!ws)return;
   const [route,value]=(location.hash.slice(1)||'home').split('/');
-  page=Object.hasOwn(titleNames,route)?route:'home';
+  const version=++routeVersion;
+  const next=Object.hasOwn(titleNames,route)?route:'home';
   try{
-    if(page==='chat'){session=await api('sessions/'+encodeURIComponent(value));}
-    else session=null;
+    const nextSession=next==='chat'?await api('sessions/'+encodeURIComponent(value)):null;
+    if(version!==routeVersion)return;
+    page=next;session=nextSession;
+    if(session)lastChat=session.id;
+    if(page==='home')lastChat='';
     activeView=page==='view'?decodeURIComponent(value||''):'';
     if(page==='view'&&!allViews().some(v=>v.id===activeView)){nav('views');return;}
-    draftInput='';filter='';render();window.scrollTo(0,0);
+    draftInput=drafts.get(draftKey())||'';filter='';render();$('#content').scrollTop=0;window.scrollTo(0,0);
     if(page==='chat')scrollChat();
-  }catch(err){toast(err.message);nav('home');}
+  }catch(err){if(version===routeVersion){toast(err.message);nav('home');}}
 }
 window.addEventListener('hashchange',loadRoute);
 function prompts(){
@@ -74,7 +82,7 @@ function sidebar(){
  <button class="accountButton" data-action="company"><span class="avatar">${e(initials)}</span><span><b>${e(short.startsWith('ИП ')?short.split(' ').slice(0,3).join(' '):short)}</b><small>Демо-компания</small></span>${I('down',15)}</button></div>`;
 }
 function top(){
- $('#top').innerHTML=`<div class="crumb">${iconBtn('menu','Открыть меню','menu')}<span class="crumbBase">${I('layers',17)} Рабочее пространство</span><i>/</i><span class="mobileBrand"><img src="/icon.svg" alt="Saldo"></span><b>${titleNames[page]}</b></div><button class="demo" data-action="demo"><i></i>Демо-среда</button>`;
+ $('#top').innerHTML=`<div class="crumb">${iconBtn('menu','Открыть меню','menu')}<span class="crumbBase">${I('layers',17)} Рабочее пространство</span><i>/</i><span class="mobileBrand"><img src="/icon.svg" alt=""><strong>saldo<span>.</span></strong></span><b>${titleNames[page]}</b></div><button class="demo" data-action="demo"><i></i>Демо-среда</button>`;
 }
 function composer(home=false){
   return `<form class="composer ${home?'homeComposer':''}" id="composer"><label class="sr" for="ask">Сообщение ассистенту</label><textarea rows="2" maxlength="2000" id="ask" placeholder="Спросите о финансах или поручите задачу…">${e(draftInput)}</textarea><div class="composeFoot"><button type="button" class="scope" data-action="context">${I('bank',16)} Бизнес-банк ${I('down',13)}</button><div class="sendGroup"><span id="composeHint">Enter для отправки</span><button id="voiceButton" class="iconBtn" type="button" aria-label="Голосовой ввод" aria-pressed="false" ${busy?'disabled':''}>${I('mic',19)}</button><button class="send" type="submit" aria-label="Отправить сообщение" ${busy?'disabled':''}>${I('send',20)}</button></div></div><p class="voiceStatus" id="voiceStatus" role="status" hidden></p><button class="textBtn" id="voice-setup" type="button" hidden>Подготовить локальный русский пакет</button></form>`;
@@ -85,7 +93,7 @@ function home(){
  const preview=[{id:'accounts',label:'Доступный остаток',value:known?money(sum):'—',unit:'BYN',icon:'wallet',tone:'violet',note:known+' из '+count+' счетов'},
  {id:'documents',label:'Операции',value:String(ws.documents.length),unit:'',icon:'activity',tone:'mint',note:'Исполнено · '+executed.length},{id:'parties',label:'Контрагенты',value:String(ws.parties.length),unit:'',icon:'users',tone:'peach',note:'В справочнике'}];
  return `<div class="homeWrap"><section class="hero"><div class="heroText"><div class="agentLabel">${I('sparkle',15)} Финансовый ассистент</div><h1>Добрый день${name?',<br><em>'+e(name)+'.</em>':'!'}</h1><p>Что сделаем для вашего бизнеса?</p></div><div class="sculpt"><img src="/orbit.webp" alt=""></div></section>
- ${composer(true)}
+ <div class="composerSlot">${composer(true)}</div>
   <section class="homeSection"><div class="sectionHead"><h2>С чего начнём?</h2></div><div class="cards">${prompts().map((p,i)=>`<button class="promptCard" data-action="prompt" data-value="${i}">${badge(p.icon,p.tone)}<strong>${p.title}</strong><small>${p.desc}</small></button>`).join('')}</div><div class="analysisPrompts" aria-label="Финансовая аналитика">${analysisPrompts.map(text=>button('analyze',text,'','btn',text)).join('')}</div></section>
  <section class="homeSection overview"><div class="sectionHead"><h2>Обзор бизнеса</h2>${button('views','Все представления','grid','textBtn')}</div><div class="metrics">${preview.map(p=>`<button data-action="view" data-value="${p.id}" class="metric"><span class="metricName">${I(p.icon,16)}${p.label}</span><strong>${e(p.value)} <small>${p.unit}</small></strong><span class="metricNote">${e(p.note)}</span></button>`).join('')}</div></section></div>`;
 }
@@ -120,7 +128,7 @@ function decision(c,pending){
 }
 function chat(){
  const list=session.messages.map(m=>`<article class="msg ${m.role}">${m.role==='assistant'?'<div class="agentMini"><img src="/icon.svg" alt="">Saldo</div>':''}<p>${e(m.content)}</p>${card(m.card)}${m.reason?`<details><summary>${I('layers',15)} Основание ответа</summary><p>${e(m.reason)}</p>${(m.trace||[]).map(t=>`<code>${e(t.method)} ${e(t.path)} · ${e(t.status)}</code>`).join('')}</details>`:''}</article>`).join('');
- return `<div class="chatWrap"><div class="sectionHead"><h2>${e(session.title)}</h2>${iconBtn('new','Новый чат','plus')}</div><div class="messages" role="log">${list}${busy?'<div class="thinking">Saldo готовит ответ…</div>':''}</div><div class="chatCompose">${composer()}</div></div>`;
+ return `<div class="chatWrap"><div class="sectionHead"><h2>${e(session.title)}</h2>${iconBtn('new','Новый чат','plus')}</div><div class="messages" role="log">${list}${busy?'<div class="thinking">Saldo готовит ответ…</div>':''}</div><div class="chatCompose composerSlot">${composer()}</div></div>`;
 }
 function pageTitle(name,desc,action=''){return `<div class="pageTitle"><div><h1>${e(name)}</h1><p>${e(desc)}</p></div>${action}</div>`;}
 function viewList(){
@@ -130,18 +138,71 @@ function viewList(){
  '<h2>Встроенные</h2>'+tiles(built)+'<div class="sectionHead spaced"><h2>Мои представления</h2></div>'+(custom.length?tiles(custom):`<div class="emptyLine">${badge('grid')}<div><b>Ваша первая таблица</b><p>Выберите поля вручную или попросите ассистента собрать представление.</p></div>${button('createView','Создать','','btn')}</div>`)+
  '<div class="sectionHead spaced"><h2>Ассистент предлагает</h2></div>'+button('prompt','Создать представление для сотрудников','users','btn',2);
 }
-function table(headers,rows){
- return `<div class="tableScroll"><table><thead><tr>${headers.map(h=>'<th>'+e(h)+'</th>').join('')}</tr></thead><tbody>${rows.map(r=>'<tr>'+r.map(c=>'<td>'+c+'</td>').join('')+'</tr>').join('')}</tbody></table>${rows.length?'':'<p class="emptyTable">Записей пока нет</p>'}</div>`;
+function table(headers,rows,empty='Записей пока нет'){
+ const heading=headers.map(h=>'<th scope="col">'+e(h)+'</th>').join('');
+ const body=rows.map(row=>'<tr>'+row.map((cell,i)=>
+   '<td><span class="fieldLabel" aria-hidden="true">'+e(headers[i])+'</span><span class="fieldValue">'+cell+'</span></td>'
+ ).join('')+'</tr>').join('');
+ return `<div class="tableScroll"><table><thead><tr>${heading}</tr></thead><tbody>${body}</tbody></table>${rows.length?'':'<p class="emptyTable">'+e(empty)+'</p>'}</div>`;
 }
 function detailView(){
- const v=allViews().find(x=>x.id===activeView);let headers,rows;
+ const v=allViews().find(x=>x.id===activeView);
+ return button('views','Все представления','grid','textBtn backLink')+pageTitle(v.title,v.sub,v.rows?button('addRow','Добавить запись','plus','primary'):'')+
+   `<label class="searchBox">${I('search',17)}<input type="search" id="filter" value="${e(filter)}" aria-label="Поиск по таблице" placeholder="Поиск по таблице"></label><div id="records">${viewRecords(v)}</div>`;
+}
+function viewRecords(v){
+ let headers,rows;
  if(v.id==='accounts'){headers=['Счёт','Доступный остаток'];rows=ws.accounts.map(a=>[e(a.account),a.balance===null?'Нет данных':money(a.balance)+' BYN']);}
- else if(v.id==='documents'){headers=['Дата','Получатель','Назначение','Сумма','Статус'];rows=ws.documents.map(d=>[e(date(d.date)),e(d.name),e(d.purpose),money(d.amount)+' BYN','<span class="status">'+e(d.status)+'</span>']);}
+ else if(v.id==='documents'){headers=['Получатель','Сумма','Дата','Статус','Назначение'];rows=ws.documents.map(d=>[e(d.name),money(d.amount)+' BYN',e(date(d.date)),'<span class="status">'+e(d.status)+'</span>',e(d.purpose)]);}
  else if(v.id==='parties'){headers=['Контрагент','УНП','Счёт','БИК'];rows=ws.parties.map(p=>[p.name,p.unp,p.account,p.bic].map(e));}
  else{headers=[...v.columns,'Действия'];rows=v.rows.map(r=>[...r.cells.map(e),iconBtn('editRow','Изменить строку','edit',r.id)+iconBtn('deleteRow','Удалить строку','trash',r.id)]);}
- const matches=rows.filter(r=>r.join(' ').toLowerCase().includes(e(filter.toLowerCase())));
- return button('views','Все представления','grid','textBtn backLink')+pageTitle(v.title,v.sub,v.rows?button('addRow','Добавить запись','plus','primary'):'')+`<label class="searchBox">${I('search',17)}<input id="filter" value="${e(filter)}" placeholder="Поиск по таблице"></label>`+table(headers,matches);
+ const matches=rows.filter(row=>row.some(cell=>cell.replace(/<[^>]+>/g,'').toLowerCase().includes(e(filter.trim().toLowerCase()))));
+ return table(headers,matches,filter?'По вашему запросу ничего не найдено':'Записей пока нет');
 }
+function sessionsPage(){
+ const list=ws.sessions.map(s=>button('chat',s.title,'chat','choice',s.id)).join('');
+ return pageTitle('Чаты','Сохранённые диалоги этой компании.',button('new','Новый чат','plus','primary'))+
+   (list?'<div class="choices sessionsList">'+list+'</div>':'<p class="emptyTable">Здесь появится ваш первый диалог.</p>');
+}
+function phoneTabs(){
+ const tabs=[['assistantTab','Ассистент','sparkle'],['sessions','Чаты','chat'],['views','Бизнес','grid'],['more','Ещё','options']];
+ const active=page==='chat'||page==='home'?'assistantTab':page==='view'?'views':['audit','integrations'].includes(page)?'more':page;
+ $('#phoneTabs').innerHTML=tabs.map(([action,label,icon])=>`<button data-action="${action}" ${active===action?'aria-current="page"':''}>${I(icon,20)}<span>${label}</span></button>`).join('');
+}
+function placeComposer(){
+ const form=$('#composer');
+ if(!form)return;
+ const target=phoneLayout.matches?$('#mobileDock'):$('.composerSlot');
+ if(target&&form.parentElement!==target)target.append(form);
+ resizeComposer();
+}
+function resizeComposer(){
+ const input=$('#ask');
+ if(!input)return;
+ input.style.height='';
+ if(phoneLayout.matches){
+   input.style.height='1px';
+   input.style.height=Math.min(input.scrollHeight,96)+'px';
+ }
+}
+function syncViewport(){
+ const viewport=window.visualViewport;
+ if(!phoneLayout.matches||!viewport||viewport.scale!==1){
+   document.documentElement.style.removeProperty('--phone-height');
+   document.documentElement.style.removeProperty('--phone-top');
+   document.body.classList.remove('keyboard-open');
+   return;
+ }
+ document.documentElement.style.setProperty('--phone-height',viewport.height+'px');
+ document.documentElement.style.setProperty('--phone-top',viewport.offsetTop+'px');
+ const editing=document.activeElement?.matches('input,textarea');
+ document.body.classList.toggle('keyboard-open',!!editing && window.innerHeight-viewport.height>90);
+}
+phoneLayout.addEventListener('change',()=>{placeComposer();syncViewport();if(page==='chat')scrollChat();});
+window.visualViewport?.addEventListener('resize',syncViewport);
+window.visualViewport?.addEventListener('scroll',syncViewport);
+document.addEventListener('focusin',syncViewport);
+document.addEventListener('focusout',()=>requestAnimationFrame(syncViewport));
 function integrations(){
  return pageTitle('Интеграции','Подключите демо-источник, чтобы открыть его данные в представлениях.')+`<div class="integrationGrid">${[['bitrix','Bitrix24','CRM','Сделки, стадии и суммы из примера CRM.'],['onec','1С','ERP','Счета и контрагенты из примера учётной системы.']].map(([id,name,kind,desc])=>{
  const v=ws.views.find(x=>x.source===id);return `<article class="integration"><div class="integrationTop"><span class="service ${id}">${id==='bitrix'?'b24':'1C'}</span><span class="tag">${kind}</span></div><h2>${name}</h2><p>${desc}</p>${button(v?'view':'import',v?'Открыть представление':'Импортировать демо',v?'grid':'plug','btn',v?v.id:id)}</article>`;}).join('')}</div>`;
@@ -151,16 +212,21 @@ function audit(){
  table(['Время','Событие','Результат'],ws.audit.map(t=>[e(new Date(t.time).toLocaleTimeString('ru-RU')),e(t.kind),e(t.method?t.method+' '+t.path+' · '+t.status:[t.target,t.source,t.amount].filter(Boolean).join(' · ')||'—')]));
 }
 function render(){
-  voice?.cancel();voice=null;
-  sidebar();top();const content=$('#content');content.className=page==='home'?'home':page==='chat'?'chatPage':'inner';
-  content.innerHTML=page==='home'?home():page==='chat'?chat():page==='views'?viewList():page==='view'?detailView():page==='integrations'?integrations():audit();
-  const input=$('#ask');
-  if(input)voice=bindVoice({button:$('#voiceButton'),input,status:$('#voiceStatus'),hint:$('#composeHint'),onInput:()=>{draftInput=input.value;}});
+ voice?.cancel();voice=null;
+ sidebar();top();phoneTabs();$('#mobileDock').replaceChildren();const content=$('#content');content.className=page==='home'?'home':page==='chat'?'chatPage':'inner';
+ content.innerHTML=page==='home'?home():page==='chat'?chat():page==='views'?viewList():page==='view'?detailView():page==='integrations'?integrations():page==='sessions'?sessionsPage():audit();
+ placeComposer();syncViewport();
+ const input=$('#ask');
+ if(input)voice=bindVoice({button:$('#voiceButton'),input,status:$('#voiceStatus'),hint:$('#composeHint'),onInput:()=>saveDraft(input.value)});
 }
-function scrollChat(){requestAnimationFrame(()=>window.scrollTo({top:document.documentElement.scrollHeight,behavior:'instant'}));}
+function scrollChat(){requestAnimationFrame(()=>{
+ const area=phoneLayout.matches?$('#content'):document.scrollingElement;
+ if(area)area.scrollTop=area.scrollHeight;
+});}
 async function send(text,expected){
  if(busy||!text.trim())return;
  const prevId=page==='chat'?session.id:null;
+ const key=draftKey();
  const requestId=failedSend?.text===text&&failedSend?.sessionId===prevId?failedSend.id:uuid();
   busy=true;draftInput=text;voice?.cancel();closeModal();switchMenu(false);
   const sendButton=$('.send');if(sendButton)sendButton.disabled=true;
@@ -168,10 +234,10 @@ async function send(text,expected){
  document.body.classList.add('sending');
  try{
    const next=await api('chat',{text,sessionId:prevId,requestId,expected});
-   failedSend=null;await reload();session=next;draftInput='';page='chat';history.replaceState(null,'','#chat/'+next.id);
+   await reload();failedSend=null;drafts.delete(key);lastChat=next.id;session=next;draftInput='';page='chat';history.replaceState(null,'','#chat/'+next.id);
    render();scrollChat();
- }catch(err){failedSend={text,sessionId:prevId,id:requestId};toast(err.message);if($('#ask'))$('#ask').value=text;}
-  finally{busy=false;document.body.classList.remove('sending');if($('.send'))$('.send').disabled=false;if($('#voiceButton'))$('#voiceButton').disabled=false;if($('.thinking'))$('.thinking').remove();}
+ }catch(err){failedSend={text,sessionId:prevId,id:requestId};toast(err.message);if($('#ask')){$('#ask').value=text;drafts.set(key,text);resizeComposer();}}
+ finally{busy=false;document.body.classList.remove('sending');if($('.send'))$('.send').disabled=false;if($('#voiceButton'))$('#voiceButton').disabled=false;if($('.thinking'))$('.thinking').remove();}
 }
 function viewForm(){modal('Новое представление',`<form id="viewForm"><label>Название<input name="title" maxlength="70" required placeholder="Например, закупки"></label><label>Колонки через запятую<textarea name="columns" required placeholder="Поставщик, Сумма, Статус"></textarea></label><div class="actions"><button class="primary">Создать представление</button></div></form>`);}
 function rowForm(rowId=''){
@@ -180,7 +246,9 @@ function rowForm(rowId=''){
 }
 async function action(a,v){
  if(busy)return;
- if(['home','chat','views','view','integrations','audit'].includes(a)){nav(a,v);return;}
+ if(a==='assistantTab'){nav(lastChat?'chat':'home',lastChat);return;}
+ if(a==='more'){modal('Рабочее пространство','<div class="choices">'+button('company',cleanName(ws.client.name),'building','choice')+button('integrations','Интеграции','plug','choice')+button('audit','Журнал действий','clock','choice')+button('demo','Демо-среда','shield','choice')+'</div>');return;}
+ if(['home','chat','views','view','integrations','audit','sessions'].includes(a)){nav(a,v);return;}
  if(a==='new'){nav('home');requestAnimationFrame(()=>$('#ask')?.focus());}
  if(a==='menu')switchMenu(true);
  if(a==='closeMenu')switchMenu(false);
@@ -192,7 +260,7 @@ async function action(a,v){
  if(a==='company'){
    modal('Демо-компания',`<p>Чаты, платежи и представления сохраняются отдельно для каждой компании.</p><div class="choices">${ws.companies.map(c=>button('switch',cleanName(c.name),String(c.id)===client?'check':'building','choice',c.id)).join('')}</div>`);
  }
- if(a==='switch'){client=v;localStorage.setItem('saldo-client',v);await reload();nav('home');}
+ if(a==='switch'){lastChat='';client=v;localStorage.setItem('saldo-client',v);await reload();nav('home');}
  if(a==='history')modal('История чатов',`<div class="choices">${ws.sessions.map(s=>button('chat',s.title,'chat','choice',s.id)).join('')}</div>`);
  if(a==='context')modal('Контекст ассистента',`<div class="context"><div>${badge('bank')}<b>${e(cleanName(ws.client.name))}</b></div><p>Ассистент использует синтетические счета, операции и справочник контрагентов выбранной компании.</p>${button('company','Сменить компанию','building','btn')}</div>`);
  if(a==='demo')modal('Демо-среда',`<div class="context"><div>${badge('shield','mint')}<b>Локальный прототип</b></div><p>Синтетические данные банка. Дата сценария — 1 декабря 2026 года. Все платежи симулируются.</p><p>Можно проверить обработку сбоя. Следующий вызов банковского API вернёт ошибку 500.</p>${button('failure',ws.failNext?'Отключить сбой':'Включить сбой на один вызов','options','btn')}</div>`);
@@ -220,10 +288,13 @@ document.addEventListener('keydown',ev=>{
  if(ev.target.id==='ask' && ev.key==='Enter'&&!ev.shiftKey&&!ev.isComposing && matchMedia('(pointer:fine)').matches){ev.preventDefault();$('#composer').requestSubmit();}
  if(ev.key==='Escape')switchMenu(false);
 });
+function saveDraft(text){
+ draftInput=text;drafts.set(draftKey(),text);resizeComposer();
+}
 document.addEventListener('input',ev=>{
- if(ev.target.id==='ask')draftInput=ev.target.value;
+ if(ev.target.id==='ask')saveDraft(ev.target.value);
  if(ev.target.id==='filter'){
-  filter=ev.target.value;const pos=ev.target.selectionStart;$('#content').innerHTML=detailView();$('#filter').focus();$('#filter').setSelectionRange(pos,pos);
+  filter=ev.target.value;$('#records').innerHTML=viewRecords(allViews().find(v=>v.id===activeView));
  }
 });
 async function start(){try{await reload();await loadRoute();}catch(err){$('#content').innerHTML='<p>Рабочее пространство недоступно. Проверьте соединение и обновите страницу.</p>';}}
