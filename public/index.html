@@ -53,9 +53,10 @@
               <textarea id="entry" rows="2" maxlength="2000" placeholder="Напишите или скажите…" disabled></textarea>
               <div class="composer-bottom">
                 <span class="composer-hint" id="composer-hint">Enter — отправить · Shift + Enter — новая строка</span>
-                <span id="voice-status" class="voice-status" role="status" hidden></span>
+                <span id="voice-status" class="voice-status" role="status" aria-live="polite" aria-atomic="true" hidden></span>
+                <button class="voice-setup" type="button" id="voice-setup" aria-describedby="voice-status" hidden>Подготовить локальный русский пакет</button>
                 <div class="composer-actions">
-                  <button class="voice" type="button" id="voice" aria-label="Голосовой ввод" disabled></button>
+                  <button class="voice" type="button" id="voice" aria-label="Голосовой ввод" aria-controls="entry" aria-pressed="false" disabled></button>
                   <button class="send" type="submit" id="send" aria-label="Отправить сообщение" disabled></button>
                 </div>
               </div>
