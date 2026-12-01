@@ -159,6 +159,14 @@ function card(c){
      ${report?(c.sources.length?'<div class="sourceLinks">'+c.sources.map(x=>button('view',x.title+(x.origin==='demo'?' · демо':'')+(x.stamp?' · '+new Date(x.stamp).toLocaleDateString('ru-RU'):''),'link','btn',x.id)).join('')+'</div>':'')+(c.missing.length?button('integrations','Не подключены: '+c.missing.join(', '),'plug','textBtn'):''):
      table(c.columns,c.rows.map(row=>row.map(value=>e(displayCell(value)))))+'<div class="actions">'+(ws.views.some(v=>v.id===c.viewId)?button('view','Открыть источник','grid','btn',c.viewId):'')+(current&&ws.views.some(v=>v.id===c.viewId)?button('saveQuery','Сохранить выборку','plus','btn'):'')+'</div>'}</div>`;
  }
+ if(c.kind==='financialRegistry'){
+   const fields=Object.entries(c.mapping).map(([field,column])=>detailRow(({amount:'Сумма',currency:'Валюта',dueDate:'Дата оплаты',paymentStatus:'Статус оплаты',direction:'Направление',accountId:'Счёт',externalId:'Внешний ID',counterparty:'Контрагент',bankDocument:'Документ банка'})[field]??field,column)).join('');
+   const exclusions=new Map();
+   for(const row of c.excluded)exclusions.set(row.reason,(exclusions.get(row.reason)??0)+1);
+   return '<div class="result"><b>'+e(c.title)+'</b><dl>'+fields+detailRow('Будут учтены',c.eligible)+detailRow('Без счёта',c.unallocated)+'</dl>'+
+     (c.entries.length?table(['Дата оплаты','Сумма','Распределение'],c.entries.map(row=>[e(financeDate(row.date)),e(money(row.amount/100)+' '+row.currency),row.allocated?'Указан счёт':'Без счёта'])):'')+
+     (exclusions.size?'<p>'+e([...exclusions].map(([reason,n])=>(({'missing-date':'Нет даты','missing-currency':'Нет валюты','invalid-date':'Некорректная дата','unconfirmed-status':'Неопределённый статус'})[reason]??'Некорректные данные')+': '+n).join(' · '))+'</p>':'')+decision(c,pending)+'</div>';
+ }
  if(c.kind==='entry')return `<div class="result"><b>${e(c.title)}</b><dl>${c.columns.map((k,i)=>detailRow(k,displayCell(c.cells[i]))).join('')}</dl>${decision(c,pending)}</div>`;
  if(c.kind==='viewChange')return `<div class="result"><b>${e(c.title)}${c.nextTitle?' → '+e(c.nextTitle):''}</b>
  <dl>${detailRow('Записей',c.matchCount??c.rowCount)}${detailRow('Зависимых представлений',c.dependents.length)}${c.query?detailRow('Условия',c.query.filters.map(f=>f.column+' '+(f.op??'=')+' '+f.values.join(' / ')).join('; ')||'Все строки'):''}</dl>
@@ -176,7 +184,7 @@ function card(c){
 function decision(c,pending){
  if(!pending)return '<small class="muted">Запрос закрыт</small>';
  const label=({removeRow:'Удалить запись',updateRow:'Сохранить правку'})[c.operation]??
-   ({view:'Создать представление',linked:'Сохранить выборку',entry:'Добавить запись',extend:'Добавить поле',source:'Подключить источник',viewChange:'Подтвердить изменение'})[c.kind]??'Подтвердить отправку';
+   ({view:'Создать представление',linked:'Сохранить выборку',entry:'Добавить запись',extend:'Добавить поле',source:'Подключить источник',financialRegistry:'?????????? ? ????????',viewChange:'Подтвердить изменение'})[c.kind]??'Подтвердить отправку';
  return `<div class="actions">${button('approve',label,'check','primary',c.id)}${button('cancel','Отменить','','btn',c.id)}</div>`;
 }
 function chat(){

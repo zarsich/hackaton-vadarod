@@ -103,5 +103,18 @@ export function extractCells(text,columns,asOf){
   const price=prefix.match(/(?:^|\s)на\s+(\d+(?:[ \u00a0]\d{3})*(?:[.,]\d+)?(?:\s*(?:byn|руб(?:лей|ля)?))?)(?![\d.,])/iu);
   if(supplier&&lead&&!Object.hasOwn(values,supplier))set(supplier,lead[1]);
   if(amount&&price&&!Object.hasOwn(values,amount))set(amount,price[1]);
+  const scheduled=text.match(/оплатить\s+(.+?)\s*[.!?]*$/iu);
+  if(scheduled&&/^добавь\s+закупк/iu.test(prefix)){
+    const patch=parseScenarioLanguage(text,{asOf});
+    const due=columns.find(column=>/^дата оплаты$/iu.test(column));
+    const currency=columns.find(column=>/^валюта$/iu.test(column));
+    const status=columns.find(column=>/^статус(?: оплаты)?$/iu.test(column));
+    const product=columns.find(column=>/^товар$/iu.test(column));
+    const description=prefix.match(/^добавь\s+закупк\p{L}*\s+(.+?)\s+на\s+\d/iu)?.[1];
+    if(due&&patch.date&&!Object.hasOwn(values,due))values[due]=patch.date;
+    if(currency&&patch.currency&&!Object.hasOwn(values,currency))values[currency]=patch.currency;
+    if(status&&patch.date&&!Object.hasOwn(values,status))values[status]='К оплате';
+    if(product&&description&&!Object.hasOwn(values,product))values[product]=description;
+  }
   return {values,unknown};
 }

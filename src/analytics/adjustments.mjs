@@ -1,6 +1,6 @@
 import { amount, currencyCode, day, fail, textId } from './shared.mjs';
 
-export function applyForecastChanges(operations, changes, { startDate, endDate, accountIds, currency }) {
+export function applyForecastChanges(operations, changes, { startDate, endDate, accountIds, currency, includeUnassigned }) {
   if (!Array.isArray(changes)) fail('INVALID_SCENARIO', 'Scenario changes must be an array.');
   const entries = new Map(operations.map(operation => [operation.id, operation]));
   const calculations = [];
@@ -13,7 +13,8 @@ export function applyForecastChanges(operations, changes, { startDate, endDate, 
       if (entries.has(id)) fail('DUPLICATE_OPERATION', 'Scenario operation ID is already in use.', { id });
       const date = day(operation.date);
       if (date < startDate || date > endDate) fail('OUTSIDE_HORIZON', 'Additional operation is outside the forecast horizon.', { id, date });
-      if (!accountIds.includes(textId(operation.accountId)) || currencyCode(operation.currency) !== currency) {
+      const selected=operation.accountId==null?includeUnassigned:accountIds.includes(textId(operation.accountId));
+      if (!selected || currencyCode(operation.currency) !== currency) {
         fail('OPERATION_OUT_OF_SCOPE', 'The additional operation does not belong to the selected account or currency.', { id });
       }
       if (!['in', 'out'].includes(operation.direction)) fail('INVALID_DIRECTION', 'Expected in or out.', { id });
