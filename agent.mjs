@@ -59,7 +59,8 @@ function classify(s) {
   if (/прогноз|хватит|останется|forecast|afford|cash.?flow/.test(s)) return 'forecast';
   if (/представлен|создай таблиц|сотрудник|персонал|команду|управлять|страниц|view|staff|employees/.test(s)) return 'view';
   if (/переве|перевод|оплати|заплати|отправь|подготовь|создай плат|pay\b|transfer|send money/.test(s)) return 'pay';
-  if (/баланс|остат[ок]|остатки|на счет|balance/.test(s)) return 'balance';
+  if (/баланс|остат[ок]|остатки|на счет|balance/.test(s) ||
+      /^(?:сколько\s+(?:сейчас\s+)?(?:денег|средств)(?:\s+доступно)?|сколько\s+доступно|покажи\s+доступные\s+средства)[\s?.!]*$/u.test(s)) return 'balance';
   if (/найди|покажи.*плат|операци|плат[её]ж|расход|поиск|истори|search|find|last payment/.test(s)) return 'search';
   return 'unknown';
 }
@@ -84,7 +85,7 @@ function paymentPurpose(text) {
   return explicit||short||(!date.dateFrom&&!date.dateTo&&!date.error?generic:undefined);
 }
 
-export async function interpretIntent(text,client,session,state) {
+export async function interpretIntent(text,client,session,state,localModelTest=false) {
   text=stripModelCommand(text);
   const s=norm(text);
   if(businessCommand(text,state,session))return null;
@@ -126,7 +127,7 @@ export async function interpretIntent(text,client,session,state) {
     previousTask:session?.financialScenario?.intent??session?.retryModel?.intent
       ??(session?.lastLookup?'search':session?.lastScenario?'simulation':undefined)
   };
-  return consultModel({message,asOf,context},parties);
+  return consultModel({message,asOf,context},parties,localModelTest);
 }
 function amountIn(s,party) {
   const clean=(party?s.replaceAll(party.unp,''):s).replace(/(?:№|#)\s*\d+|\d{2}\.\d{2}\.\d{4}|\d{4}-\d{2}-\d{2}/g,'').split(/назначение|за что/)[0];
@@ -412,10 +413,15 @@ export function runAgent(ctx,session,input,expected,model) {
   if(session.slots&&(intent==='unknown'||intent===slots.intent||(!explicitTask&&model?.intent==='followup')))intent=slots.intent;
   else slots={};
   if(intent==='why')return {role:'assistant',content:session.reason||'Сначала задайте вопрос о финансах или создайте представление.',
-    trace:[...ctx.trace,...(session.messages.findLast(m=>m.role==='assistant'&&m.reason)?.trace??[]).filter(step=>step.path!=='DeepSeek /chat/completions')]};
+    trace:[...ctx.trace,...(session.messages.findLast(m=>m.role==='assistant'&&m.reason)?.trace??[]).filter(step=>!step.path.endsWith(' /chat/completions'))]};
   session.retry=text;
   session.retryModel={...model,intent};
-  if(intent==='unknown')return answer(model?.reply||'Могу найти операцию, подготовить платёж, рассчитать остаток или создать таблицу. Что хотите сделать?','Банковское действие по сообщению не определено.');
+  if(intent==='unknown'){
+    const greeting=/^(?:привет|здравствуй(?:те)?|добрый (?:день|вечер)|доброе утро)[\s!.,]*$/u.test(s);
+    const start=greeting?'Здравствуйте! ':'Уточните, что хотите узнать или сделать. ';
+    return answer(model?.reply||start+'Могу найти операции, показать остатки или оценить расходы. Например: «Сколько денег доступно?», «Покажи платежи за ноябрь» или «Хватит ли 500 BYN на покупку завтра?».',
+      'Для этого сообщения не определена операция или финансовый расчёт.');
+  }
   if(pending&&['repeat','pay','view'].includes(intent))closePending(state,session);
   session.slots=null;
   if(intent==='view'){

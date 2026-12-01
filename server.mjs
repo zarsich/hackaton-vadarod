@@ -7,6 +7,7 @@ import {fileURLToPath,pathToFileURL} from 'node:url';
 import {fixtures,bank,event,requireThat} from './bank.mjs';
 import {runAgent,interpretIntent} from './agent.mjs';
 import {modelStatus} from './src/chat-model.mjs';
+import {localModelClient} from './src/local-model-fixtures.mjs';
 import {compareDraftRisk} from './src/saldo-analysis.mjs';
 import {fetchSource} from './src/business-connectors.mjs';
 import {syncSource} from './src/business-sources.mjs';
@@ -14,13 +15,17 @@ import {speechService} from './src/speech.mjs';
 import {newState,snapshot,changeView} from './workspace.mjs';
 
 const base=dirname(fileURLToPath(import.meta.url)),publicDir=resolve(base,'public');
+const isLocalModelTest=()=>process.env.SALDO_PROVIDER==='openai-compatible' && process.env.SALDO_LOCAL_MODEL_TEST==='1';
 export function makeServer(dbPath=process.env.SALDO_DB||resolve(base,'.runtime/saldo.sqlite')){
+  const localModelTest=isLocalModelTest();
+  const clients=localModelTest?{[localModelClient.profile.id]:localModelClient}:fixtures;
+  if(localModelTest)dbPath=':memory:';
   if(dbPath!==':memory:')mkdirSync(dirname(dbPath),{recursive:true});
   const db=new DatabaseSync(dbPath);
   db.exec('PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS workspaces(client TEXT PRIMARY KEY, payload TEXT NOT NULL)');
   const read=id=>JSON.parse(db.prepare('SELECT payload FROM workspaces WHERE client=?').get(id)?.payload||'null')||newState();
   const write=(id,state)=>db.prepare('INSERT OR REPLACE INTO workspaces VALUES(?,?)').run(id,JSON.stringify(state));
-  const speech=speechService(process.env.SALDO_STT_URL);
+  const speech=speechService(localModelTest?undefined:process.env.SALDO_STT_URL);
   const modelRequests=new Map();
   const types={'.html':'text/html; charset=utf-8','.css':'text/css','.js':'text/javascript','.webmanifest':'application/manifest+json','.png':'image/png','.webp':'image/webp','.svg':'image/svg+xml'};
   return http.createServer(async(req,res)=>{
@@ -44,7 +49,9 @@ export function makeServer(dbPath=process.env.SALDO_DB||resolve(base,'.runtime/s
         res.writeHead(200,{'Content-Type':types[extname(file)]||'application/octet-stream','Cache-Control':'no-cache','X-Content-Type-Options':'nosniff',
           'Content-Security-Policy':"default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'"});res.end(req.method==='HEAD'?undefined:readFileSync(file));return;
       }
-      const id=String(req.headers['x-client-id']||'2000000020'),client=fixtures[id];requireThat(client,'Компания не найдена.',404);
+      if(localModelTest)requireThat(['127.0.0.1','::1','::ffff:127.0.0.1'].includes(req.socket.remoteAddress),'Тестовый режим доступен локально.',403);
+      const id=String(localModelTest?localModelClient.profile.id:req.headers['x-client-id']||'2000000020');
+      const client=Object.hasOwn(clients,id)?clients[id]:null;requireThat(client,'Компания не найдена.',404);
       if(url.pathname==='/api/stt'){
         if(req.method==='GET')return send(200,{enabled:speech.enabled});
         requireThat(req.method==='POST','Метод недоступен.',405);
@@ -53,10 +60,10 @@ export function makeServer(dbPath=process.env.SALDO_DB||resolve(base,'.runtime/s
       }
       if(req.method==='GET'){
         const state=read(id);
-         if(url.pathname==='/api/workspace')return send(200,{...snapshot(client,state),serverVoice:speech.enabled});
+         if(url.pathname==='/api/workspace')return send(200,{...snapshot(client,state,clients),serverVoice:speech.enabled});
          if(url.pathname==='/api/ai/status'){
            const last=state.audit.findLast(entry=>entry.kind==='model.request');
-            return send(200,{...modelStatus(),last:last?{status:last.status,time:last.time,intent:last.intent,outcome:last.outcome}:null});
+            return send(200,{...modelStatus(localModelTest),last:last?{status:last.status,time:last.time,intent:last.intent,outcome:last.outcome}:null});
          }
         if(url.pathname.startsWith('/api/sessions/')){
           const session=state.sessions.find(s=>s.id===url.pathname.split('/').pop());requireThat(session,'Чат не найден.',404);return send(200,session);
@@ -95,7 +102,7 @@ export function makeServer(dbPath=process.env.SALDO_DB||resolve(base,'.runtime/s
           const key=JSON.stringify([id,body.sessionId??null,body.requestId]);
           let request=modelRequests.get(key);
           if(!request){
-            request=interpretIntent(body.text,client,existing,workspace);
+            request=interpretIntent(body.text,client,existing,workspace,localModelTest);
             modelRequests.set(key,request);
           }
           const waiting=performance.now();
@@ -120,7 +127,7 @@ export function makeServer(dbPath=process.env.SALDO_DB||resolve(base,'.runtime/s
              session.messages.push({role:'user',content:body.text.trim(),requestId:body.requestId});
              const ctx={client,state,sid:session.id,trace:[],confirmationTarget:body.expected,timing};
              if(model){
-               const request={method:'POST',path:'DeepSeek /chat/completions',status:model.status};
+               const request={method:'POST',path:model.path,status:model.status};
                 event(state,session.id,'model.request',{...request,intent:model.intent,outcome:model.outcome,chatRequestId:body.requestId});
                ctx.trace.push(request);
              }
@@ -160,6 +167,6 @@ export function makeServer(dbPath=process.env.SALDO_DB||resolve(base,'.runtime/s
   }).on('close',()=>db.close());
 }
 if(process.argv[1] && import.meta.url===pathToFileURL(resolve(process.argv[1])).href){
-  const host=process.env.HOST||'127.0.0.1',port=Number(process.env.PORT||4317);
+  const host=isLocalModelTest()?'127.0.0.1':process.env.HOST||'127.0.0.1',port=Number(process.env.PORT||4317);
   makeServer().listen(port,host,()=>console.log('Saldo · http://'+host+':'+port));
 }

@@ -98,7 +98,10 @@ export function explainFinancialQuestion(scenario,text){
       (result.missingData.length?' Часть истории, будущих расходов или поступлений неизвестна.':'');
   }
   const query=/кассов|разрыв|дефицит/u.test(text)?'gap':/лимит|максимум/u.test(text)?'maximum':null;
-  if(query)return financialNarrative({...scenario,query},result,format).why;
+  if(query){
+    const {why,caveat}=financialNarrative({...scenario,query},result,format);
+    return [why,caveat].filter(Boolean).join(' ');
+  }
   if(/перенос|изменил.*дат|почему прогноз/u.test(text)&&result.accountComparisons.length&&
       result.accountComparisons.every(row=>row.baselineCashflows===0)){
     return 'В этом периоде в расчёте нет других денежных потоков. Поэтому перенос даты списания может не изменить итоговый остаток. Источники — доступные остатки и исполненные документы. Будущие обязательства и поступления могут изменить картину.';
@@ -129,7 +132,6 @@ export function describeFinancialTurn(scenario, result) {
   const {content,why,caveat}=financialNarrative(scenario,result,format);
   const explanation = [
     caveat,
-    result.missingData.includes('bankDocumentHistory') && 'История операций получена частично или недоступна.',
     result.unavailableAccounts.length > 0 && `Банк не подтвердил остатки для ${result.unavailableAccounts.map(suffix).join(', ')}.`,
   ].filter(Boolean).join(' ');
   const reason = why+' Остаток после покупки рассчитан от прогнозного начала дня. Движения внутри дня могут изменить результат.';

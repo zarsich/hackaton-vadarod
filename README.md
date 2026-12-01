@@ -80,3 +80,19 @@ SALDO_ALLOW_REMOTE_MODEL=1 npm start
 ```
 
 Если ключ и `SALDO_ALLOW_REMOTE_MODEL=1` записаны в локальном `.env`, запустите `node --env-file=.env server.mjs`. Модель по умолчанию — `deepseek-flash`; её можно переопределить через `SALDO_MODEL`.
+
+### Локальная проверка через CheapVibeCode
+
+Задайте параметры в отдельном игнорируемом файле `.env.cheapvibecode`. Впишите свой ключ и при необходимости замените базовый URL и модель на значения из конфигурации CheapVibeCode.
+
+```dotenv
+SALDO_PROVIDER=openai-compatible
+SALDO_LOCAL_MODEL_TEST=1
+SALDO_ALLOW_REMOTE_MODEL=1
+SALDO_OPENAI_BASE_URL=https://ru.cheapvibecode.ru/v1
+SALDO_OPENAI_API_KEY=
+SALDO_MODEL=deepseek-v4.1-flash-1017
+PORT=4318
+```
+
+Запустите `node --env-file=.env.cheapvibecode server.mjs` и откройте `http://127.0.0.1:4318`. Сервер добавляет `/chat/completions` к базовому URL. Для внешнего адреса требуется HTTPS. Режим слушает только loopback и использует отдельную искусственную компанию и SQLite в памяти. Вводите только синтетические данные. Ограничения на содержимое запроса к модели те же, что для DeepSeek. Для проверки локального разбора с теми же данными задайте `SALDO_ALLOW_REMOTE_MODEL=0`.
