@@ -1,5 +1,7 @@
 import {randomUUID} from 'node:crypto';
 import {bank,unpack,money,event,asOf,amounts} from './bank.mjs';
+import {FinancialError} from './src/analytics/index.mjs';
+import {explainAnalysis,paymentRisk,projectAnalysis,runAnalysis} from './src/saldo-analysis.mjs';
 
 export const staffColumns=['Имя','Должность','Команда','Статус'];
 const norm=s=>s.toLowerCase().replace(/ё/g,'е').replace(/[«»"“”]/g,'').trim();
@@ -7,6 +9,8 @@ const templateName=p=>p.name.replace(/^(ооо|оао|зао|руп|ип)\s+/i,'
 const moneyText=n=>money(n)+' BYN';
 const yes=/^(да|подтверждаю|подтвердить|yes|confirm)[.!]?$/i;
 const no=/^(нет|отмена|отменить|no|cancel)[.!]?$/i;
+const stripModelCommand=text=>text.trim().replace(/^\/(?:ai|ии)(?:\s+|$)/iu,'');
+const readIntents={balance:'bank_balance',forecast:'basic_forecast',search:'find_transactions'};
 
 function classify(s) {
   if (/почему|объясни|основани|why|explain/.test(s)) return 'why';
@@ -18,28 +22,43 @@ function classify(s) {
   if (/найди|покажи.*плат|операци|плат[её]ж|расход|поиск|истори|search|find|last payment/.test(s)) return 'search';
   return 'unknown';
 }
-// DeepSeek receives only eligible user text, never banking responses or chat history.
-export async function interpretIntent(text,client,session) {
-  const s=norm(text);
-  if(yes.test(s)||no.test(s)||session?.slots?.needPurpose)return null;
-  if(/\p{N}|(?:^|\s)(?:ооо|оао|зао|руп|ип)\s|(?:назначение|за что)\s*[:—-]/u.test(s))return null;
-  if(client&&(s.includes(norm(client.profile.name))||matchParty(s,client.counterparties).length))return null;
+export function modelStatus() {
   const {SALDO_PROVIDER='deepseek',SALDO_ALLOW_REMOTE_MODEL,DEEPSEEK_API_KEY,SALDO_MODEL}=process.env;
-  const apiKey=DEEPSEEK_API_KEY?.trim();
-  if(SALDO_PROVIDER!=='deepseek'||SALDO_ALLOW_REMOTE_MODEL!=='1'||!apiKey)return null;
+  return {
+    provider:'deepseek',model:SALDO_MODEL?.trim()||'deepseek-flash',
+    configured:SALDO_PROVIDER==='deepseek'&&SALDO_ALLOW_REMOTE_MODEL==='1'&&Boolean(DEEPSEEK_API_KEY?.trim()),
+    dataPolicy:'restricted'
+  };
+}
 
+export async function interpretIntent(text,client,session) {
+  text=stripModelCommand(text);
+  const s=norm(text);
+  const config=modelStatus();
+  if(!config.configured||!s||yes.test(s)||no.test(s)||session?.slots||session?.analysisRequest)return null;
+  const local=classify(s);
+  const {names,period}=projectAnalysis(s);
+  if(local==='why'||(!names.length&&['pay','repeat','view'].includes(local)))return null;
+  const sensitive=/\p{N}|(?:^|\s)(?:ооо|оао|зао|руп|ип)\s|(?:назначение|за что)\s*[:—-]/u.test(s)
+    ||(client&&(s.includes(norm(client.profile.name))||matchParty(s,client.counterparties).length));
+  if(sensitive&&!names.length)return null;
+  const candidates=names.length?names:readIntents[local]?[readIntents[local]]:[];
+
+  // Send only abstract cues for recognized banking requests, including numeric what-if amounts.
   const messages=[
-    {role:'system',content:'Classify the message for a business banking assistant. Return a JSON object with an intent of balance, forecast, search, pay, repeat, view, why, or unknown. For unknown only, include a short reply in the user’s language. Greet the user or briefly guide them to supported banking tasks. You have no banking data or tools; do not invent facts or claim any action was performed.'},
-    {role:'user',content:text}
+    {role:'system',content:candidates.length
+      ? 'Saldo has already parsed a banking request. The input JSON lists applicable read-only tool names in the intents array. Select one name exactly as written. If there is one name, select it; otherwise choose the most specific tool, using the order as a tie-breaker. Return only {"tool":"selected_name"}. Do not request the original text or any arguments.'
+      : 'Classify the message for a business banking assistant. Return JSON with an intent of balance, forecast, search, why, or unknown. For unknown only, include a short reply in the user’s language. You have no banking data or tools; do not invent facts or claim any action was performed.'},
+    {role:'user',content:candidates.length?JSON.stringify({intents:candidates,...(period&&{period})}):text}
   ];
   let status='нет ответа';
   try {
     const response=await fetch('https://api.deepseek.com/chat/completions',{
       method:'POST',redirect:'error',
-      headers:{'Content-Type':'application/json',Authorization:'Bearer '+apiKey},
+      headers:{'Content-Type':'application/json',Authorization:'Bearer '+process.env.DEEPSEEK_API_KEY.trim()},
       signal:AbortSignal.timeout(6000),
       body:JSON.stringify({
-        model:SALDO_MODEL?.trim()||'deepseek-flash',messages,stream:false,max_tokens:256,
+        model:config.model,messages,stream:false,max_tokens:256,
         thinking:{type:'disabled'},response_format:{type:'json_object'}
       })
     });
@@ -50,7 +69,11 @@ export async function interpretIntent(text,client,session) {
     if(typeof content!=='string')return {status};
     const json=content.trim().replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/i,'$1');
     const parsed=JSON.parse(json);
-    if(['balance','forecast','search','pay','repeat','view','why'].includes(parsed?.intent))return {status,intent:parsed.intent};
+    if(candidates.length){
+      const tool=Object.keys(parsed??{}).length===1&&candidates.includes(parsed?.tool)?parsed.tool:undefined;
+      return {status,tool};
+    }
+    if(['balance','forecast','search','why'].includes(parsed?.intent))return {status,intent:parsed.intent};
     const reply=parsed?.intent==='unknown'&&typeof parsed.reply==='string'?parsed.reply.trim().slice(0,450):'';
     return {status,reply};
   }catch{return {status};}
@@ -92,7 +115,7 @@ function viewProposal(text){
 }
 export function runAgent(ctx,session,input,expected,model) {
   const {client,state,sid}=ctx;
-  let text=input.trim(),s=norm(text),intent=classify(s);
+  let text=stripModelCommand(input),s=norm(text),intent=classify(s);
   const root='/api/v1/clients/'+client.profile.id;
   const call=(method,path,body)=>bank(ctx,method,path,body);
   const get=path=>call('GET',path);
@@ -121,6 +144,44 @@ export function runAgent(ctx,session,input,expected,model) {
   if(/^(повтори запрос|попробуй снова|retry)$/i.test(s)&&session.retry){
     text=session.retry;s=norm(text);intent=classify(s);
   }
+  const analysis=projectAnalysis(s);
+  const followup=session.analysisRequest&&!analysis.names.length&&intent==='unknown'&&/\d/u.test(s);
+  if(analysis.simulation&&!analysis.names.length&&intent!=='why'){
+    return answer('Для сценария уточните: это расход или поступление?',
+      'Сценарий изменяет только расчётный прогноз.');
+  }
+  if((analysis.names.length||followup)&&intent!=='why'){
+    const accountReply=followup&&['ACCOUNT_REQUIRED','UNKNOWN_ACCOUNT'].includes(session.analysisRequest.code)&&/^(?:\d{4,}|by\d{2}[a-z0-9]+)$/u.test(s);
+    const query=followup?`${session.analysisRequest.text} ${accountReply?'счёт ':''}${s}`:s;
+    const {names,period}=projectAnalysis(query);
+    if(names.includes('simulate_expense')&&names.includes('simulate_income')){
+      return answer('Укажите один вариант: сценарий расхода или сценарий поступления.',
+        'В одном сценарии можно смоделировать одну дополнительную операцию.');
+    }
+    const name=names.includes(model?.tool)?model.tool:names[0];
+    session.retry=query;
+    session.analysisRequest=null;
+    session.slots=null;
+    try{
+      const {result,nextScenario}=runAnalysis({get,profile:get(root),name,period,text:query,previousScenario:session.lastScenario});
+      if(nextScenario||name==='financial_forecast'||name==='compare_scenarios')session.lastScenario=nextScenario??null;
+      const {title,rows,daily,explanation}=explainAnalysis(name,result);
+      return answer(title+'.',rows.map(([label,value])=>`${label}: ${value}.`).join(' ')+' '+explanation,
+        {kind:'analysis',title,rows,daily,explanation});
+    }catch(error){
+      if(!(error instanceof FinancialError))throw error;
+      if(['ACCOUNT_REQUIRED','UNKNOWN_ACCOUNT','AMOUNT_REQUIRED'].includes(error.code))session.analysisRequest={text:query.slice(0,2000),code:error.code};
+      const details={
+        ACCOUNT_REQUIRED:error.message, UNKNOWN_ACCOUNT:error.message, AMOUNT_REQUIRED:error.message,
+        MISSING_BALANCE:'Для расчёта нет подтверждённого остатка по выбранным счетам.',
+        OUTSIDE_HORIZON:'Дата операции выходит за период прогноза. Укажите дату внутри периода.',
+        INVALID_DATE:'Укажите корректную дату в формате ГГГГ-ММ-ДД.'
+      };
+      return answer(details[error.code]??'На этих данных не удалось построить расчёт.',
+        'Анализ выполняется на подтверждённых банковских данных; платежи и остатки не менялись.');
+    }
+  }
+  if(intent!=='unknown'&&intent!=='why')session.analysisRequest=null;
   let slots=session.slots||{};
   if(session.slots && (intent==='unknown'||intent===slots.intent))intent=slots.intent;else slots={};
   if(intent==='unknown'&&model?.intent)intent=model.intent;
@@ -135,6 +196,7 @@ export function runAgent(ctx,session,input,expected,model) {
     return answer('Создать представление «'+v.title+'» с такими колонками?', 'Название и поля взяты из запроса или шаблона. Таблица появится только после подтверждения.',{...session.pending});
   }
   if(intent==='balance'||intent==='forecast'){
+    if(intent==='forecast')session.lastScenario=null;
     const profile=get(root), balances=[];
     for(const a of profile.accounts){
       try{balances.push(get('/api/v1/accounts/'+a+'/balance'));}catch(e){if(e.status!==404)throw e;}
@@ -186,10 +248,17 @@ export function runAgent(ctx,session,input,expected,model) {
   const profile=get(root);
   const source=row && profile.accounts.includes(row.from)?row.from:profile.accounts[0];
   if(!source)return answer('У компании нет доступного счёта для платежа.','В профиле клиента отсутствуют счета.');
-  const available=Number(get('/api/v1/accounts/'+source+'/balance').balance);
+  const balance=get('/api/v1/accounts/'+source+'/balance');
+  const available=Number(balance.balance);
   if(available<value)return answer('На счёте ••'+source.slice(-4)+' доступно '+moneyText(available)+'. Для платежа '+moneyText(value)+' средств недостаточно.','Сравнил сумму с доступным остатком на счёте списания.');
   const purpose=intent==='repeat'?row.purpose:(text.match(/(?:назначение|за что)\s*[:—-]?\s*(.+)$/i)?.[1]||slots.purpose||(slots.needPurpose?text:null));
   if(!purpose)return ask('Укажите назначение платежа для '+party.name+' на '+moneyText(value)+'.','Получатель и сумма известны. Для нового платежа требуется назначение.',{needPurpose:true,amount:value});
+  let risk;
+  try{risk=paymentRisk(get,profile,balance,amounts(value));}
+  catch(error){
+    if(!(error instanceof FinancialError))throw error;
+    risk={level:'insufficient_data',available:amounts(available),alternatives:[]};
+  }
   const id=call('POST',root+'/documents',{docType:'PAYDOCBY'}).id;
   const attrs={PAYMENT_PURPOSE:purpose,COMMON_COLUMNS_DOC_DATE:asOf.split('-').reverse().join('.'),COMMON_COLUMNS_CUSTOMER_ACCOUNT:source,
     COMMON_COLUMNS_CONTRAGENT:party.name,COMMON_COLUMNS_CONTRAGENT_IDENTIFICATION_NUMBER:party.unp,
@@ -197,7 +266,7 @@ export function runAgent(ctx,session,input,expected,model) {
     COMMON_COLUMNS_CUSTOMER_UNP:profile.unp,COMMON_COLUMNS_AMOUNT:value.toFixed(2),COMMON_COLUMNS_CUSTOMER_CURRENCY_CODE:'933'};
   const doc=call('PATCH',root+'/documents/'+id,{attributes:Object.entries(attrs).map(([enumName,value])=>({enumName,value}))});
   const draft=unpack(doc);
-  session.pending={kind:'payment',id,row:draft};
+  session.pending={kind:'payment',id,row:draft,risk:{...risk,revision:id}};
   const discrepancy=intent==='repeat' && row.to!==party.account?' Счёт в истории отличается от справочника. Проверьте текущий счёт получателя.':'';
   return answer('Черновик подготовлен. Проверьте реквизиты и подтвердите отправку в демо-банк.'+discrepancy,
     (intent==='repeat'?'Сумма и назначение основаны на документе № '+row.id+'. ':'Сумма и назначение получены из диалога. ')+

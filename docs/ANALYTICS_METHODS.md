@@ -1,4 +1,4 @@
-# Методы FinPilot Financial Intelligence
+# Методы Saldo Financial Intelligence
 
 ## Снимок и границы расчёта
 

@@ -1,4 +1,4 @@
-import { icon } from './ui.js';
+import { icon } from './icons.js';
 
 const language = 'ru-RU';
 const setupLabel = 'Подготовить локальный русский пакет';
@@ -25,7 +25,7 @@ export function bindVoice({ button, input, status, hint, onInput }) {
     status.textContent = message;
     status.hidden = !message;
     hint.hidden = Boolean(message);
-    button.replaceChildren(icon(active ? 'stop' : 'mic', 19));
+    button.innerHTML = icon(active ? 'stop' : 'mic', 19);
     button.setAttribute('aria-label', label);
     button.setAttribute('aria-pressed', String(Boolean(active)));
     button.title = label;

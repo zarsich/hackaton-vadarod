@@ -1,10 +1,7 @@
-.finpilot/
-finpilot.cookies
-node_modules/
+.runtime/
 .DS_Store
-~$*.docx
-__pycache__/
-*.pyc
 .env
 .env.*
 !.env.example
+node_modules/
+~$*.docx

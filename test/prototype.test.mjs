@@ -28,7 +28,10 @@ test('Find, explain, repeat the selected historical document, confirm once, rese
   let s=await chat('Найди платёж Альфе за 11.11.2026');assert.equal(last(s).card.row.id,20095192);
   s=await chat('Почему?',s.id);assert.match(last(s).content,/20095192/);
   s=await chat('Повтори его',s.id);assert.equal(s.pending.row.amount,1250);
-  assert.deepEqual(last(s).trace.map(x=>x.method),['GET','GET','GET','GET','POST','PATCH']);
+  assert.deepEqual(last(s).trace.map(x=>x.method),['GET','GET','GET','GET','GET','POST','PATCH']);
+  assert.equal(s.pending.risk.revision,s.pending.id);
+  assert.equal(s.pending.risk.available,2495000);
+  assert.equal(s.pending.risk.alternatives.length,2);
   const before=await api('workspace');assert.equal(before.accounts[0].balance,24950);
   const id=s.pending.id,key=randomUUID();
   await Promise.all([chat('Да',s.id,{requestId:key,expected:id}),chat('Да',s.id,{requestId:key,expected:id})]);
@@ -97,7 +100,7 @@ test('Session and draft survive server restart, idempotent first message and pro
   assert.equal((await b.api('v1/accounts/'+s.pending.row.from+'/balance')).balance,'19830.00');
 });
 
-test('Chat uses and logs DeepSeek for ordinary messages and keeps sensitive input local',async t=>{
+test('DeepSeek selects allowed read-only tools without seeing bank parameters',async t=>{
   const {api,chat,server}=await setup(t);
   const config={
     SALDO_ALLOW_REMOTE_MODEL:'0', DEEPSEEK_API_KEY:'fake-deepseek-key'
@@ -149,13 +152,25 @@ test('Chat uses and logs DeepSeek for ordinary messages and keeps sensitive inpu
   content='{"intent":"unknown","reply":"Здравствуйте! Могу помочь проверить финансы."}';
   assert.match(last(await chat('Привет')).content,/Здравствуйте/);
   assert.equal(last(await chat('Баланс')).card.kind,'balance');
-  assert.equal(requests[3].body.messages[1].content,'Баланс');
+  assert.deepEqual(JSON.parse(requests[3].body.messages[1].content),{intents:['bank_balance']});
   assert.equal(requests.length,4);
+
+  content='{"tool":"financial_forecast"}';
+  const selected=await chat('/ии Дневной прогноз кассового разрыва на неделю');
+  assert.equal(last(selected).card.title,'Дневной прогноз');
+  assert.deepEqual(JSON.parse(requests[4].body.messages[1].content),
+    {intents:['get_financial_risks','financial_forecast'],period:'week'});
+  const statusResponse=await api('ai/status');
+  assert.equal(statusResponse.last.tool,'financial_forecast');
+  assert.equal(statusResponse.configured,true);
+  content='{"tool":"simulate_income"}';
+  assert.equal(last(await chat('Что будет, если я потрачу 4500 BYN со счёта 0010?')).card.title,'Сценарий расхода');
+  assert.deepEqual(JSON.parse(requests[5].body.messages[1].content),{intents:['simulate_expense']});
 
   status=503;
   assert.match(last(await chat(text)).content,/Могу найти/);
   assert.equal(last(await chat('Баланс')).card.kind,'balance');
-  assert.equal(requests.length,6);
+  assert.equal(requests.length,8);
 
   status=200;
   content='{"intent":"balance"}';
@@ -166,6 +181,34 @@ test('Chat uses and logs DeepSeek for ordinary messages and keeps sensitive inpu
   process.env.SALDO_PROVIDER='deepseek';
   delete process.env.DEEPSEEK_API_KEY;
   assert.match(last(await chat(text)).content,/Могу найти/);
-  assert.equal(requests.length,6);
-  assert.deepEqual((await api('workspace')).audit.filter(entry=>entry.kind==='model.request').map(entry=>entry.status),[503,503,200,200,200,200]);
+  assert.equal(requests.length,8);
+  assert.deepEqual((await api('workspace')).audit.filter(entry=>entry.kind==='model.request').map(entry=>entry.status),[503,503,200,200,200,200,200,200]);
+});
+
+test('Financial tools run from chat, keep a scenario, and never write payment documents',async t=>{
+  const {chat,api}=await setup(t);
+  const initial=await api('workspace');
+  const forecast=await chat('Дневной прогноз на неделю');
+  assert.equal(last(forecast).card.daily.length,8);
+  const comparison=last(await chat('Сравни сценарии')).card;
+  assert.ok(comparison.rows.some(([label])=>label==='Оптимистичный'));
+  for(const prompt of ['Покажи регулярные платежи','Покажи анализ расходов','Покажи финансовые риски']){
+    assert.equal(last(await chat(prompt)).card.kind,'analysis');
+  }
+  let scenario=await chat('Что будет, если я потрачу 4500 BYN?');
+  assert.match(last(scenario).content,/цифры счёта/);
+  scenario=await chat(initial.accounts[0].account.slice(-4),scenario.id);
+  assert.equal(last(scenario).card.title,'Сценарий расхода');
+  assert.deepEqual(scenario.lastScenario.operation.amount,450000);
+  scenario=await chat('Какой безопасный лимит расходов?',scenario.id);
+  assert.equal(last(scenario).card.title,'Безопасный лимит расходов');
+  assert.equal(scenario.lastScenario.operation.amount,450000);
+  const income=await chat(`Смоделируй поступление 400 BYN со счёта ${initial.accounts[0].account.slice(-4)}`);
+  assert.equal(income.lastScenario.operation.direction,'in');
+  const hypothetical=await chat('Что будет, если я подготовлю платёж?');
+  assert.match(last(hypothetical).content,/расход или поступление/);
+  assert.equal(hypothetical.pending,null);
+  const after=await api('workspace');
+  assert.deepEqual(after.accounts,initial.accounts);
+  assert.deepEqual(after.documents,initial.documents);
 });

@@ -1,143 +1,107 @@
-import { createServer } from 'node:http';
-import { readFileSync } from 'node:fs';
-import { fileURLToPath } from 'node:url';
-import { join, resolve } from 'node:path';
-import { answer } from './src/agent.mjs';
-import { bankFor, InputError, loadFixtures, record } from './src/mock-bank.mjs';
-import { changePayment, changeWorkspace, newSession, paymentFailure, sessionStore, snapshot } from './src/session.mjs';
+import http from 'node:http';
+import {DatabaseSync} from 'node:sqlite';
+import {randomUUID} from 'node:crypto';
+import {mkdirSync,readFileSync,existsSync,statSync} from 'node:fs';
+import {dirname,extname,resolve,sep} from 'node:path';
+import {fileURLToPath,pathToFileURL} from 'node:url';
+import {fixtures,bank,event,requireThat} from './bank.mjs';
+import {runAgent,interpretIntent,modelStatus} from './agent.mjs';
+import {newState,snapshot,changeView} from './workspace.mjs';
 
-const paths = new Set(['/api/session', '/api/chat', '/api/payment', '/api/workspace', '/api/audit', '/api/demo/fault']);
-const webFiles = new Map([
-  ['/', ['index.html', 'text/html']],
-  ['/app.js', ['app.js', 'text/javascript']],
-  ['/cards.js', ['cards.js', 'text/javascript']],
-  ['/payment.js', ['payment.js', 'text/javascript']],
-  ['/shared.js', ['shared.js', 'text/javascript']],
-  ['/ui.js', ['ui.js', 'text/javascript']],
-  ['/voice.js', ['voice.js', 'text/javascript']],
-  ['/style.css', ['style.css', 'text/css']],
-  ['/favicon.svg', ['favicon.svg', 'image/svg+xml']],
-]);
-const cookieName = 'finpilot_bank_demo';
-const failureOperations = new Set(['profile', 'balance', 'documents', 'counterparties', 'create', 'update', 'sign']);
-
-function json(response, status, value) {
-  response.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
-  response.end(JSON.stringify(value));
-}
-
-async function readBody(request) {
-  if (!/^application\/json(?:\s*;|$)/iu.test(request.headers['content-type'] ?? '')) {
-    throw new InputError('Ожидается запрос в формате JSON.', 415);
-  }
-  let size = 0;
-  const chunks = [];
-  for await (const chunk of request) {
-    size += chunk.length;
-    if (size <= 12_000) chunks.push(chunk);
-  }
-  if (size > 12_000) throw new InputError('Сообщение слишком большое.', 413);
-  try {
-    const payload = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-    if (payload && typeof payload === 'object' && !Array.isArray(payload)) return payload;
-  } catch {
-    // The client receives the same validation message for invalid JSON and invalid body shape.
-  }
-  throw new InputError('Не удалось прочитать запрос.');
-}
-
-function handleMutation(path, state, body, now, dataset) {
-  if (path === '/api/chat') {
-    const content = typeof body.content === 'string' ? body.content.trim() : '';
-    if (!content || content.length > 2000) throw new InputError('Введите сообщение длиной от 1 до 2 000 символов.');
-    const bank = bankFor(dataset, state, now);
-    return { reply: answer(state, bank, dataset, now, content) };
-  }
-  if (path === '/api/workspace') changeWorkspace(state, body.action, body.target);
-  if (path === '/api/payment') {
-    const start = state.audit.length;
+const base=dirname(fileURLToPath(import.meta.url)),publicDir=resolve(base,'public');
+export function makeServer(dbPath=process.env.SALDO_DB||resolve(base,'.runtime/saldo.sqlite')){
+  if(dbPath!==':memory:')mkdirSync(dirname(dbPath),{recursive:true});
+  const db=new DatabaseSync(dbPath);
+  db.exec('PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS workspaces(client TEXT PRIMARY KEY, payload TEXT NOT NULL)');
+  const read=id=>JSON.parse(db.prepare('SELECT payload FROM workspaces WHERE client=?').get(id)?.payload||'null')||newState();
+  const write=(id,state)=>db.prepare('INSERT OR REPLACE INTO workspaces VALUES(?,?)').run(id,JSON.stringify(state));
+  const types={'.html':'text/html; charset=utf-8','.css':'text/css','.js':'text/javascript','.webmanifest':'application/manifest+json','.png':'image/png','.webp':'image/webp','.svg':'image/svg+xml'};
+  return http.createServer(async(req,res)=>{
+    const send=(code,result)=>{res.writeHead(code,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store'});res.end(JSON.stringify(result));};
     try {
-      return changePayment(state, bankFor(dataset, state, now), now, body);
-    } catch (error) {
-      if (!(error instanceof InputError)) throw error;
-      return paymentFailure(state, error, start);
-    }
-  }
-  if (path === '/api/demo/fault') {
-    if (body.operation !== null && !failureOperations.has(body.operation)) throw new InputError('Выберите известный этап банковского API.');
-    state.fault = body.operation;
-    record(state, now, 'demo.fault', { operation: state.fault });
-  }
-  return {};
-}
-
-export function createApp({
-  directory = process.env.FINPILOT_DATA_DIR ?? join(fileURLToPath(new URL('./.finpilot/', import.meta.url)), 'bank-v2'),
-  now = Date.now,
-  serveWeb = true,
-  dataset = loadFixtures(process.env.FINPILOT_FIXTURES_DIR),
-} = {}) {
-  const store = sessionStore(directory, dataset);
-  return createServer(async (request, response) => {
-    response.setHeader('X-Content-Type-Options', 'nosniff');
-    response.setHeader('Referrer-Policy', 'same-origin');
-    response.setHeader('Content-Security-Policy', "default-src 'self'; base-uri 'none'; frame-ancestors 'none'; object-src 'none'; form-action 'self'");
-    try {
-      const path = new URL(request.url, 'http://localhost').pathname;
-      if (request.method === 'GET' || request.method === 'HEAD') {
-        const asset = serveWeb && webFiles.get(path);
-        if (asset) {
-          const [name, contentType] = asset;
-          const content = readFileSync(new URL(`./public/${name}`, import.meta.url));
-          response.writeHead(200, {
-            'Content-Type': `${contentType}; charset=utf-8`, 'Cache-Control': 'no-cache', 'Content-Length': content.length,
-          });
-          return response.end(request.method === 'HEAD' ? undefined : content);
+      const url=new URL(req.url,'http://local');
+      if(!url.pathname.startsWith('/api/')){
+        requireThat(req.method==='GET'||req.method==='HEAD','Метод недоступен.',405);
+        const file=resolve(publicDir,'.'+(url.pathname==='/'?'/index.html':decodeURIComponent(url.pathname)));
+        requireThat(file.startsWith(publicDir+sep)&&existsSync(file)&&statSync(file).isFile(),'Страница не найдена.',404);
+        res.writeHead(200,{'Content-Type':types[extname(file)]||'application/octet-stream','Cache-Control':'no-cache','X-Content-Type-Options':'nosniff',
+          'Content-Security-Policy':"default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'"});res.end(req.method==='HEAD'?undefined:readFileSync(file));return;
+      }
+      const id=String(req.headers['x-client-id']||'2000000020'),client=fixtures[id];requireThat(client,'Компания не найдена.',404);
+      if(req.method==='GET'){
+        const state=read(id);
+         if(url.pathname==='/api/workspace')return send(200,snapshot(client,state));
+         if(url.pathname==='/api/ai/status'){
+           const last=state.audit.findLast(entry=>entry.kind==='model.request');
+           return send(200,{...modelStatus(),last:last?{status:last.status,time:last.time,tool:last.tool}:null});
+         }
+        if(url.pathname.startsWith('/api/sessions/')){
+          const session=state.sessions.find(s=>s.id===url.pathname.split('/').pop());requireThat(session,'Чат не найден.',404);return send(200,session);
         }
-        if (path === '/') {
-          return json(response, 200, { service: 'FinPilot', mode: 'demo', session: '/api/session', chat: '/api/chat', payment: '/api/payment', audit: '/api/audit' });
+        if(url.pathname.startsWith('/api/v1/')){
+          db.exec('BEGIN IMMEDIATE');
+          const current=read(id);
+          let result, failure;
+          try { result=bank({client,state:current,sid:null},'GET',url.pathname+url.search); }
+          catch(e){failure=e;}
+          try {write(id,current);db.exec('COMMIT');}catch(e){db.exec('ROLLBACK');throw e;}
+          if(failure)throw failure;
+          return send(200,result);
         }
+        requireThat(false,'Метод не найден.',404);
       }
-      if (!paths.has(path)) return json(response, 404, { error: 'Адрес не найден.' });
-      const reading = request.method === 'GET' && (path === '/api/session' || path === '/api/audit');
-      if (!reading && (request.method !== 'POST' || path === '/api/audit')) {
-        response.setHeader('Allow', path === '/api/session' ? 'GET, POST' : path === '/api/audit' ? 'GET' : 'POST');
-        return json(response, 405, { error: 'Метод не поддерживается.' });
+      requireThat(req.method==='POST' && req.headers['content-type']?.startsWith('application/json'),'Требуется JSON-запрос.',415);
+      if(req.headers.origin)requireThat(new URL(req.headers.origin).host===req.headers.host,'Источник запроса недоступен.',403);
+      let raw='';for await(const chunk of req){raw+=chunk;requireThat(Buffer.byteLength(raw)<65000,'Слишком большой запрос.',413);}
+      let body;try{body=JSON.parse(raw);}catch{requireThat(false,'Проверьте формат запроса.');}
+      requireThat(body && typeof body==='object','Некорректный запрос.');
+      const chat=url.pathname==='/api/chat';
+      if(chat)requireThat(typeof body.text==='string'&&body.text.trim()&&body.text.length<=2000&&typeof body.requestId==='string'&&body.requestId.length<=80,'Введите сообщение длиной до 2000 символов.');
+      let model=null;
+      if(chat){
+        const existing=read(id).sessions.find(s=>body.sessionId?s.id===body.sessionId:s.firstRequest===body.requestId);
+        requireThat(!body.sessionId||existing,'Чат не найден.',404);
+        if(!existing?.messages.some(m=>m.requestId===body.requestId))model=await interpretIntent(body.text,client,existing);
       }
-      const origin = request.headers.origin ? URL.parse(request.headers.origin) : null;
-      if (!reading && (request.headers['sec-fetch-site'] === 'cross-site' ||
-          (request.headers.origin && (!origin || origin.host !== request.headers.host)))) {
-        throw new InputError('Запрос отклонён.', 403);
-      }
-      const body = reading ? null : await readBody(request);
-      const id = request.headers.cookie?.split(/;\s*/u).find(part => part.startsWith(`${cookieName}=`))?.slice(cookieName.length + 1);
-      const session = store.open(id);
-      // All operations after reading the body are synchronous: two requests cannot interleave their commits.
-      let state = session.state;
-      if (!reading && path === '/api/session') {
-        const index = body.profileIndex ?? state.profileIndex;
-        if (!Number.isInteger(index) || index < 0 || index >= dataset.profiles.length) throw new InputError('Такого демо-профиля нет.');
-        state = newSession(dataset, index);
-      }
-      const { http = 200, ...result } = reading ? {} : handleMutation(path, state, body, now, dataset);
-      if (!reading || session.fresh) store.save(session.id, state);
-      if (session.fresh) {
-        response.setHeader('Set-Cookie', `${cookieName}=${session.id}; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000`);
-      }
-      if (path === '/api/audit') return json(response, 200, { events: state.audit });
-      return json(response, http, { ...snapshot(state, dataset), ...result });
-    } catch (error) {
-      if (error instanceof InputError) return json(response, error.status, { error: error.message });
-      console.error(error);
-      return json(response, 500, { error: 'Не удалось сохранить результат. Попробуйте ещё раз.' });
-    }
-  });
+      db.exec('BEGIN IMMEDIATE');
+      try {
+        const state=read(id);let result;
+        if(chat){
+          let session=state.sessions.find(s=>s.id===body.sessionId);
+          if(!session){
+            requireThat(!body.sessionId,'Чат не найден.',404);
+            session=state.sessions.find(s=>s.firstRequest===body.requestId);
+            if(!session){session={id:randomUUID(),title:body.text.trim().slice(0,55),firstRequest:body.requestId,messages:[],pending:null};state.sessions.unshift(session);}
+          }
+          if(!session.messages.some(m=>m.requestId===body.requestId)){
+             session.messages.push({role:'user',content:body.text.trim(),requestId:body.requestId});
+             const ctx={client,state,sid:session.id,trace:[]};
+             if(model){
+               const request={method:'POST',path:'DeepSeek /chat/completions',status:model.status};
+               event(state,session.id,'model.request',{...request,...(model.tool&&{tool:model.tool})});
+               ctx.trace.push(request);
+             }
+            const previousSlots=session.slots;
+            let reply;
+            try{reply=runAgent(ctx,session,body.text,body.expected,model);}
+            catch(e){
+              if(e.status===500)session.slots=previousSlots;
+              const reason=(e.status===500?'Банковский API вернул ошибку 500. ': '')+(e.status?e.message:'Сервис временно недоступен.');
+              session.reason=reason+' Шаг остановлен. Отправка не завершена.';
+              reply={role:'assistant',content:reason+' '+(session.pending?.kind==='payment'?'Проверьте черновик и подтвердите ещё раз.':'Попробуйте повторить запрос или уточнить данные.'),reason:session.reason,trace:ctx.trace};
+            }
+            session.messages.push({...reply,time:new Date().toISOString()});
+          }
+          result=session;
+        }else if(url.pathname==='/api/views')result=changeView(state,body);
+        else if(url.pathname==='/api/demo/failure'){state.failNext=body.enabled===true;result={enabled:state.failNext};event(state,null,'demo.failure.configured',result);}
+        else requireThat(false,'Метод не найден.',404);
+        write(id,state);db.exec('COMMIT');return send(200,result);
+      }catch(e){db.exec('ROLLBACK');throw e;}
+    }catch(e){send(e.status||500,{error:e.status?e.message:'Не удалось обработать запрос.'});}
+  }).on('close',()=>db.close());
 }
-
-if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {
-  const host = process.env.HOST ?? '127.0.0.1';
-  const port = Number(process.env.PORT ?? 3000);
-  createApp({ serveWeb: !process.argv.includes('--api-only') }).listen(port, host, function () {
-    console.log(`FinPilot: http://${host}:${this.address().port}`);
-  });
+if(process.argv[1] && import.meta.url===pathToFileURL(resolve(process.argv[1])).href){
+  const host=process.env.HOST||'127.0.0.1',port=Number(process.env.PORT||4317);
+  makeServer().listen(port,host,()=>console.log('Saldo · http://'+host+':'+port));
 }

@@ -1,538 +1,230 @@
-import { renderCard } from './cards.js';
-import { bindPaymentDialog } from './payment.js';
-import { prompts, sections, widgets } from './shared.js';
-import { button, date, el, icon, money } from './ui.js';
-import { bindVoice } from './voice.js';
-
-const byId = id => document.getElementById(id);
-const sidebar = byId('sidebar');
-const chat = byId('chat');
-const thread = byId('thread');
-const conversation = byId('conversation');
-const view = byId('workspace-view');
-const rail = byId('workspace-rail');
-const entry = byId('entry');
-const send = byId('send');
-const voiceButton = byId('voice');
-const announcement = byId('announcement');
-const chatError = byId('chat-error');
-
-let state;
-let route = 'chat';
-let pending = false;
-let sending = false;
-let error = '';
-let toastTimer;
-const openedDetails = new Set();
-const navs = {
-  chat: { label: 'Разговор', icon: 'chat' },
-  home: { label: 'Главная', icon: 'home' },
-  ...sections,
-};
-const voice = bindVoice({
-  button: voiceButton, input: entry, status: byId('voice-status'), hint: byId('composer-hint'), onInput: syncEntry,
-});
-const bankDialog = bindPaymentDialog({
-  mutate,
-  returnFocus: id => document.querySelector(`[data-focus="confirm-${CSS.escape(id ?? '')}"]`)?.focus({ preventScroll: true }),
-});
-
-async function request(path, body) {
-  const response = await fetch(`/api/${path}`, body === undefined ? undefined : {
-    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
-  });
-  let value;
-  try { value = await response.json(); } catch { throw new Error('Сервер не ответил. Попробуйте ещё раз.'); }
-  if (!response.ok) {
-    const failure = new Error(value.error || 'Не удалось выполнить запрос.');
-    failure.details = value;
-    throw failure;
-  }
-  return value;
+import {icon as I} from './icons.js';
+import {bindVoice} from './voice.js';
+const $=q=>document.querySelector(q);
+const e=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const money=v=>new Intl.NumberFormat('ru-RU',{minimumFractionDigits:2,maximumFractionDigits:2}).format(v);
+const date=v=>v?new Date(v+'T12:00:00').toLocaleDateString('ru-RU',{day:'numeric',month:'short',year:'numeric'}):'—';
+const cleanName=s=>s.replace('Индивидуальный предприниматель ','ИП ');
+const button=(action,label,icon='',cls='btn',value='')=>`<button class="${cls}" data-action="${action}" data-value="${e(value)}">${icon?I(icon,18):''}${e(label)}</button>`;
+const iconBtn=(action,label,icon,value='')=>`<button class="iconBtn" aria-label="${e(label)}" title="${e(label)}" data-action="${action}" data-value="${e(value)}">${I(icon)}</button>`;
+const badge=(icon,tone='violet')=>`<span class="badge ${tone}">${I(icon,20)}</span>`;
+const titleNames={home:'Ассистент',chat:'Ассистент',views:'Представления',view:'Представления',integrations:'Интеграции',audit:'Журнал действий'};
+let ws,session=null,page='home',activeView='',busy=false,client=localStorage.getItem('saldo-client')||'2000000020',filter='',draftInput='',failedSend=null;
+let menuOpen=false,lastFocus=null;
+let voice=null;
+const analysisPrompts=['Дневной прогноз на неделю','Покажи регулярные платежи','Сравни сценарии','Покажи анализ расходов'];
+const uuid=()=>globalThis.crypto?.randomUUID?.()||Date.now().toString(36)+Math.random().toString(36).slice(2);
+async function api(path,body){
+  const res=await fetch('/api/'+path,{method:body===undefined?'GET':'POST',headers:{'X-Client-Id':client,...(body===undefined?{}:{'Content-Type':'application/json'})},body:body===undefined?undefined:JSON.stringify(body)});
+  const result=await res.json();if(!res.ok)throw Error(result.error||'Не удалось загрузить данные.');return result;
 }
-
-function toast(text, isError = false) {
-  const node = byId('toast');
-  node.textContent = text;
-  node.classList.toggle('toast-error', isError);
-  node.hidden = false;
-  clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { node.hidden = true; }, 4400);
+const reload=async()=>{ws=await api('workspace');};
+function toast(text){const t=$('#toast');t.textContent=text;t.classList.add('show');clearTimeout(toast.timer);toast.timer=setTimeout(()=>t.classList.remove('show'),3500);}
+function modal(title,body){if(!$('#modal').open)lastFocus=document.activeElement;$('#modal').innerHTML=`<div class="modalHead"><h2>${e(title)}</h2>${iconBtn('close','Закрыть','x')}</div>${body}`;if(!$('#modal').open)$('#modal').showModal();}
+function closeModal(){if($('#modal').open)$('#modal').close();}
+$('#modal').addEventListener('close',()=>lastFocus?.isConnected&&lastFocus.focus());
+function switchMenu(open){menuOpen=open;document.body.classList.toggle('nav-open',open);}
+function nav(next,value=''){
+  closeModal();switchMenu(false);filter='';
+  const route=next==='home'?'':next+(value?'/'+encodeURIComponent(value):'');
+  if(location.hash.slice(1)===route)loadRoute();else location.hash=route;
 }
-
-function syncEntry() {
-  entry.disabled = !state;
-  send.disabled = !state || pending || !entry.value.trim();
-  voiceButton.disabled = !state || pending;
+async function loadRoute(){
+  if(!ws)return;
+  const [route,value]=(location.hash.slice(1)||'home').split('/');
+  page=Object.hasOwn(titleNames,route)?route:'home';
+  try{
+    if(page==='chat'){session=await api('sessions/'+encodeURIComponent(value));}
+    else session=null;
+    activeView=page==='view'?decodeURIComponent(value||''):'';
+    if(page==='view'&&!allViews().some(v=>v.id===activeView)){nav('views');return;}
+    draftInput='';filter='';render();window.scrollTo(0,0);
+    if(page==='chat')scrollChat();
+  }catch(err){toast(err.message);nav('home');}
 }
-
-function routeButton(id) {
-  const current = route === id;
-  const { label, icon: glyph } = navs[id] ?? { label: 'Настроить', icon: 'sliders' };
-  const node = button(label, {
-    className: `nav-button${current ? ' selected' : ''}`,
-    glyph, focus: `nav-${id}`, action: () => navigate(id),
-  });
-  if (current) node.setAttribute('aria-current', 'page');
-  return node;
-}
-
-function renderSidebar() {
-  const space = state?.workspace;
-  sidebar.hidden = !space?.order.length;
-  if (!space?.order.length) return;
-  const nav = el('nav', 'navigation',
-    el('div', 'nav-main', routeButton('chat'), routeButton('home')),
-    el('div', 'nav-areas', space.order.filter(id => !space.hidden.includes(id)).map(routeButton)),
-    el('div', 'nav-footer', routeButton('manage')),
-  );
-  nav.setAttribute('aria-label', 'Разделы');
-  sidebar.replaceChildren(el('div', 'sidebar-caption', el('span', 'workspace-glyph', icon('layout', 17)),
-    el('div', '', el('strong', '', 'Мой бизнес'), el('small', '', 'Рабочее пространство'))), nav);
-}
-
-function promptButton(suggestion, landing = false) {
-  const prompt = button(suggestion.label, {
-    className: landing ? 'starter' : 'suggestion',
-    glyph: landing ? undefined : suggestion.icon, action: () => submit(suggestion.text),
-  });
-  if (landing) {
-    prompt.setAttribute('aria-label', suggestion.label);
-    prompt.replaceChildren(el('span', 'starter-icon', icon(suggestion.icon, 19)),
-      el('span', 'starter-copy', el('strong', '', suggestion.label), el('small', '', suggestion.caption)),
-      icon('arrow', 15));
-  }
-  prompt.disabled = pending || !state;
-  return prompt;
-}
-
-function preserveDetails(node, key) {
-  node.open = openedDetails.has(key);
-  node.addEventListener('toggle', () => {
-    if (node.open) openedDetails.add(key);
-    else openedDetails.delete(key);
-  });
-}
-
-function renderTrace(message) {
-  const details = el('details', 'trace',
-    el('summary', '', icon('trace', 16), 'Что проверил FinPilot', icon('chevron', 14)),
-    message.trace?.length ? el('ol', '', message.trace.map(({ source, detail }) => el('li', '', el('strong', '', source), el('span', '', detail)))) : null,
-    evidence('Факты', message.facts), evidence('Допущения', message.assumptions),
-  );
-  preserveDetails(details, `${message.id}-trace`);
-  return details;
-}
-
-function evidence(heading, items) {
-  return items?.length ? el('section', 'evidence-group', el('h4', '', heading), el('ul', '', items.map(item => el('li', '', item)))) : null;
-}
-
-function pin(type) {
-  const pinned = state.workspace.pins.includes(type);
-  mutate('workspace', { action: pinned ? 'unpin' : 'pin', target: type },
-    { notice: pinned ? 'Виджет убран с главной' : 'Виджет закреплён на главной' });
-}
-
-async function pay(id, action) {
-  if (action === 'cancel') {
-    await mutate('payment', { id, action }, { scroll: true, focusLast: true });
-    return;
-  }
-  voice.cancel();
-  const result = await mutate('payment', { id, action });
-  if (result?.verification) bankDialog.open(state.payments[id], result);
-}
-
-function cardNode(card, key, options = {}) {
-  const node = renderCard(card, {
-    key, pinned: type => state.workspace.pins.includes(type), pinAvailable: type => Boolean(state.view[type]),
-    pin, pay, payments: state.payments, ...options,
-  });
-  for (const [index, detail] of [...(node?.querySelectorAll('details') ?? [])].entries()) {
-    preserveDetails(detail, `${key}-${index}`);
-  }
-  return node;
-}
-
-function discovery(ids) {
-  const visible = ids.filter(id => !state.workspace.hidden.includes(id));
-  if (!visible.length) return null;
-  return el('div', 'discovery',
-    el('p', '', icon('layout', 16), visible.length === 1 ? 'Новый раздел' : 'Новые разделы'),
-    el('div', '', visible.map(id => button(sections[id].label, {
-      className: 'discovery-link', glyph: sections[id].icon, action: () => navigate(id),
-    }))),
-  );
-}
-
-function renderMessages() {
-  const messages = state?.messages ?? [];
-  const showing = Boolean(messages.length || sending);
-  chat.classList.toggle('has-messages', showing);
-  byId('welcome').hidden = showing;
-  thread.hidden = !showing;
-  byId('start-prompts').hidden = showing;
-  byId('first-footer').hidden = showing;
-  byId('restart-demo').hidden = !messages.length;
-  byId('open-demo-tools').disabled = !state || pending;
-  byId('dock-note').hidden = !showing;
-  chat.hidden = route !== 'chat';
-  chatError.textContent = error;
-  chatError.hidden = !error;
-  if (!showing) {
-    const starters = [prompts.repeat, prompts.cash, prompts.transactions, prompts.balance];
-    byId('prompt-grid').replaceChildren(...starters.map(suggestion => promptButton(suggestion, true)));
-    thread.replaceChildren();
-    return;
-  }
-  const lastPayments = new Map();
-  for (const message of messages) {
-    for (const card of message.cards ?? []) if (card.type === 'payment') lastPayments.set(card.id, message.id);
-  }
-  const nodes = messages.map(message => {
-    if (message.role === 'user') return el('article', 'message-user', el('p', '', message.text));
-    const cards = (message.cards ?? []).map((card, index) => cardNode(card, `${message.id}-${index}`, {
-      compact: lastPayments.get(card.id) !== message.id,
-    }));
-    const suggestions = message.suggestions?.length ?
-      el('div', 'suggestions', message.suggestions.map(suggestion => promptButton(suggestion))) : null;
-    const explained = message.text.startsWith('Пояснение:');
-    const body = el('div', 'message-body',
-      el('header', 'agent-label', 'FinPilot'), el('p', 'agent-text', message.text), cards,
-      explained ? evidence('Факты', message.facts) : null,
-      explained ? evidence('Допущения', message.assumptions) : null,
-      message.trace?.length || (!explained && (message.facts?.length || message.assumptions?.length)) ? renderTrace(message) : null,
-      message.discovered?.length ? discovery(message.discovered) : null,
-      suggestions,
-    );
-    const reply = el('article', 'message-agent', el('img', 'agent-avatar'), body);
-    const avatar = reply.firstElementChild;
-    avatar.src = '/favicon.svg';
-    avatar.alt = '';
-    avatar.width = 28;
-    avatar.height = 28;
-    reply.tabIndex = -1;
-    return reply;
-  });
-  if (sending) nodes.push(el('p', 'thinking', el('span', ''), 'Проверяю запрос…'));
-  thread.replaceChildren(...nodes);
-}
-
-function heading(title, text, action) {
-  return el('header', 'view-header', el('div', '', el('h1', '', title), el('p', '', text)), action);
-}
-
-function actionPrompt(suggestion) {
-  return button(suggestion.label, {
-    className: 'secondary', glyph: suggestion.icon, action: () => submit(suggestion.text),
-  });
-}
-
-function renderManage() {
-  const space = state.workspace;
-  const sectionsList = space.order.map(id => {
-    const hidden = space.hidden.includes(id);
-    return el('li', '', el('span', '', icon(sections[id].icon), sections[id].label),
-      button(hidden ? 'Показать' : 'Скрыть', {
-        className: 'quiet', focus: `visibility-${id}`,
-        action: () => mutate('workspace', { action: hidden ? 'restore' : 'hide', target: id }),
-      }));
-  });
-  const widgetsList = Object.entries(widgets).filter(([id]) => state.view[id]).map(([id, widget]) =>
-    el('li', '', el('span', '', icon('pin'), widget.label),
-      button(space.pins.includes(id) ? 'Убрать' : 'Закрепить', {
-        className: 'quiet', focus: `widget-${id}`, action: () => pin(id),
-      })));
+window.addEventListener('hashchange',loadRoute);
+function prompts(){
+  const p=ws.parties[0]?.name||'контрагенту';
   return [
-    heading('Настроить пространство', 'Управляйте разделами в меню и виджетами на главной.'),
-    el('section', 'configuration', el('h2', '', 'Разделы'), el('ul', '', sectionsList)),
-    widgetsList.length ? el('section', 'configuration', el('h2', '', 'Виджеты на главной'), el('ul', '', widgetsList)) : null,
-    el('section', 'reset-area', el('div', '', el('h2', '', 'Начать заново'), el('p', '', 'Сбросит разговор, рабочее пространство и операции в этой демосессии.')),
-      button('Сбросить демо', { className: 'secondary danger', action: confirmReset, focus: 'open-reset' })),
+    {icon:'repeat',tone:'violet',title:'Повторить платёж',desc:'По реквизитам из истории',text:'Повтори последний платёж '+p},
+    {icon:'trend',tone:'mint',title:'Проверить прогноз',desc:'Хватит ли денег на месяц',text:'Хватит ли денег до конца декабря?'},
+    {icon:'users',tone:'peach',title:'Собрать команду',desc:'Создать таблицу сотрудников',text:'Создай представление для сотрудников'}
   ];
 }
-
-const faultLabels = {
-  documents: 'GET документов', balance: 'GET баланса', profile: 'GET профиля', counterparties: 'GET справочника',
-  create: 'POST черновика', update: 'PATCH реквизитов', sign: 'POST /sign',
-};
-
-function option(value, title) {
-  return Object.assign(el('option', '', title), { value });
+function totals(){
+  const known=ws.accounts.filter(a=>a.balance!==null);
+  return {sum:known.reduce((n,a)=>n+Math.round(a.balance*100),0)/100,known:known.length,count:ws.accounts.length,executed:ws.documents.filter(d=>d.status==='Исполнен')};
 }
-
-function openDemoTools() {
-  if (!state || pending) return;
-  voice.cancel();
-  const dialog = el('dialog', 'reset-dialog demo-dialog');
-  const title = el('h2', '', 'Инструменты демо');
-  title.id = 'demo-tools-title';
-  dialog.setAttribute('aria-labelledby', title.id);
-  const select = el('select', '', Array.from({ length: state.profile.count }, (_, i) => option(i, `Демо-профиль ${i + 1}`)));
-  select.value = String(state.profile.index);
-  const fault = el('select', '', option('', 'Без ошибки'), Object.entries(faultLabels).map(([id, label]) => option(id, label)));
-  fault.value = state.fault ?? '';
-  dialog.append(title,
-    el('label', 'tool-field', el('span', '', 'Демо-профиль'), select),
-    button('Применить профиль и начать заново', {
-      className: 'secondary', action: () => { dialog.close(); mutate('session', { profileIndex: Number(select.value) }, { reset: true }); },
-    }),
-    el('label', 'tool-field', el('span', '', 'Один ответ HTTP 500 на следующем вызове'), fault),
-    button('Применить сбой', {
-      className: 'secondary', action: () => {
-        dialog.close();
-        mutate('demo/fault', { operation: fault.value || null }, { notice: fault.value ? 'Следующий вызов выбранного API вернёт HTTP 500' : 'Симуляция сбоя выключена' });
-      },
-    }),
-    el('div', 'tool-actions',
-      button('Журнал API', { className: 'secondary', glyph: 'trace', action: () => { dialog.close(); openAudit(); } }),
-      button('Закрыть', { className: 'quiet', action: () => dialog.close() })),
-  );
-  showDialog(dialog);
+function allViews(){
+  return [{id:'accounts',title:'Счета и остатки',icon:'wallet',tone:'violet',sub:'Доступные средства по счетам'},
+    {id:'documents',title:'Операции',icon:'activity',tone:'mint',sub:'История платёжных документов'},
+    {id:'parties',title:'Контрагенты',icon:'users',tone:'peach',sub:'Справочник получателей'},
+    ...ws.views.map(v=>({...v,icon:v.source==='custom'?'grid':'plug',tone:'blue',sub:v.columns.join(' · ')}))];
 }
-
-async function openAudit() {
-  const dialog = el('dialog', 'reset-dialog audit-dialog');
-  const title = el('h2', '', 'Журнал API и подтверждений');
-  title.id = 'audit-title';
-  dialog.setAttribute('aria-labelledby', title.id);
-  const log = el('div', 'audit-log', el('p', '', 'Загружаю журнал…'));
-  dialog.append(title, log, el('div', 'tool-actions', button('Закрыть', { className: 'quiet', action: () => dialog.close() })));
-  showDialog(dialog);
-  try {
-    const { events } = await request('audit');
-    const eventNames = {
-      'payment.presented': 'Реквизиты предъявлены', 'payment.approved': 'Черновик одобрен пользователем',
-      'payment.confirmed': 'Пользователь подтвердил отправку кодом', 'payment.declined': 'Пользователь отказался',
-      'payment.code_issued': 'Демо-код выпущен', 'payment.code_rejected': 'Код не принят', 'demo.fault': 'Настройка сбоя',
-    };
-    log.replaceChildren(events.length ? el('ol', '', events.map(event => el('li', '',
-      el('strong', '', event.type === 'bank.api' ? `${event.method} ${event.path} · HTTP ${event.http}` : eventNames[event.type] ?? event.type),
-      el('small', '', [event.at, event.requestId && `запрос ${event.requestId}`, event.statusId && `статус ${event.statusId}`].filter(Boolean).join(' · ')),
-    ))) : el('p', '', 'В этой демосессии ещё нет вызовов банка.'));
-  } catch (failure) {
-    log.textContent = failure.message;
-  }
+function sidebar(){
+ const links=[['home','sparkle','Ассистент'],['views','grid','Представления'],['integrations','plug','Интеграции']];
+ const active=page==='chat'?'home':page==='view'?'views':page;
+ const short=cleanName(ws.client.name),initials=short.startsWith('ИП')?short.split(' ').slice(1,3).map(s=>s[0]).join(''):short.slice(0,2);
+ $('#sidebar').innerHTML=`<div class="brandRow"><button class="brand" data-action="home"><img src="/icon.svg" alt=""><b>saldo<span>.</span></b></button>${iconBtn('closeMenu','Закрыть меню','x')}</div>
+ <button class="newChat" data-action="new">${I('plus',18)} Новый чат</button>
+ <div class="navLabel">Рабочее пространство</div><nav>${links.map(([p,i,t])=>button(p,t,i,'navItem '+(active===p?'on':''))).join('')}</nav>
+ <div class="historyLabel"><span class="navLabel">История чатов</span>${ws.sessions.length?iconBtn('history','Все чаты','list'):''}</div>
+ <div class="historyList">${ws.sessions.length?ws.sessions.slice(0,15).map(s=>button('chat',s.title,'chat','historyItem '+(session?.id===s.id?'on':''),s.id)).join(''):'<p>Здесь появятся ваши диалоги</p>'}</div>
+ <div class="sideBottom">${button('audit','Журнал действий','clock','navItem '+(active==='audit'?'on':''))}
+ <button class="accountButton" data-action="company"><span class="avatar">${e(initials)}</span><span><b>${e(short.startsWith('ИП ')?short.split(' ').slice(0,3).join(' '):short)}</b><small>Демо-компания</small></span>${I('down',15)}</button></div>`;
 }
-
-function showDialog(dialog) {
-  dialog.addEventListener('close', () => dialog.remove(), { once: true });
-  document.body.append(dialog);
-  dialog.showModal();
+function top(){
+ $('#top').innerHTML=`<div class="crumb">${iconBtn('menu','Открыть меню','menu')}<span class="crumbBase">${I('layers',17)} Рабочее пространство</span><i>/</i><span class="mobileBrand"><img src="/icon.svg" alt="Saldo"></span><b>${titleNames[page]}</b></div><button class="demo" data-action="demo"><i></i>Демо-среда</button>`;
 }
-
-function confirmReset() {
-  if (pending) return;
-  voice.cancel();
-  const dialog = el('dialog', 'reset-dialog');
-  const label = el('h2', '', 'Сбросить демосессию?');
-  label.id = 'reset-heading';
-  dialog.setAttribute('aria-labelledby', label.id);
-  const cancel = button('Отмена', { className: 'secondary', action: () => dialog.close() });
-  cancel.autofocus = true;
-  dialog.append(label, el('p', '', 'Разговор, настройки и демо-платежи будут удалены из этой сессии.'),
-    el('div', 'payment-actions', cancel, button('Сбросить', {
-      className: 'primary', action: () => {
-        dialog.close();
-        mutate('session', {}, { reset: true });
-      },
-    })));
-  dialog.addEventListener('close', () => dialog.remove(), { once: true });
-  document.body.append(dialog);
-  dialog.showModal();
+function composer(home=false){
+  return `<form class="composer ${home?'homeComposer':''}" id="composer"><label class="sr" for="ask">Сообщение ассистенту</label><textarea rows="2" maxlength="2000" id="ask" placeholder="Спросите о финансах или поручите задачу…">${e(draftInput)}</textarea><div class="composeFoot"><button type="button" class="scope" data-action="context">${I('bank',16)} Бизнес-банк ${I('down',13)}</button><div class="sendGroup"><span id="composeHint">Enter для отправки</span><button id="voiceButton" class="iconBtn" type="button" aria-label="Голосовой ввод" aria-pressed="false" ${busy?'disabled':''}>${I('mic',19)}</button><button class="send" type="submit" aria-label="Отправить сообщение" ${busy?'disabled':''}>${I('send',20)}</button></div></div><p class="voiceStatus" id="voiceStatus" role="status" hidden></p><button class="textBtn" id="voice-setup" type="button" hidden>Подготовить локальный русский пакет</button></form>`;
 }
-
-function renderView() {
-  view.hidden = route === 'chat';
-  if (!state || view.hidden) return;
-  const { pins, order, hidden } = state.workspace;
-  let content = [];
-  if (route === 'home') {
-    const cards = pins.map(id => state.view[id]).filter(Boolean);
-    const visible = order.filter(id => !hidden.includes(id));
-    content = [
-      heading('Главная', `Рабочее пространство · ${date(state.today)}, демо-дата`,
-        button('Настроить', { className: 'secondary', glyph: 'sliders', action: () => navigate('manage') })),
-      cards.length ? el('div', 'overview-cards', cards.map(card => cardNode(card, `home-${card.type}`, { overview: true }))) :
-        el('div', 'workspace-empty', el('span', 'empty-glyph', icon('pin', 24)), el('h2', '', 'Быстрый доступ к важному'),
-          el('p', '', 'Закрепляйте виджеты из разговора. Данные в них обновятся после нового запроса.'),
-          button('Вернуться к разговору', { className: 'secondary', glyph: 'chat', action: () => navigate('chat') })),
-      visible.length ? el('section', 'area-links', el('h2', '', 'Ваши разделы'), visible.map(id => button(sections[id].label, {
-        className: 'secondary', glyph: sections[id].icon, action: () => navigate(id),
-      }))) : null,
-    ];
-  } else if (route === 'manage') {
-    content = renderManage();
-  } else {
-    const cards = ['balance', 'cash', 'transactions'].filter(id => state.view[id]);
-    content = [
-      heading(sections[route].label, 'Подтверждённые остатки, прогноз по истории и результаты поиска.', actionPrompt(prompts.transactions)),
-      el('div', 'overview-cards', cards.map(id => cardNode(state.view[id], `area-${id}`))),
-    ];
-  }
-  view.replaceChildren(...content.filter(Boolean));
+function home(){
+ const {sum,known,count,executed}=totals();
+ const name=ws.client.name.startsWith('Индивидуальный')?ws.client.name.split(' ')[3]:null;
+ const preview=[{id:'accounts',label:'Доступный остаток',value:known?money(sum):'—',unit:'BYN',icon:'wallet',tone:'violet',note:known+' из '+count+' счетов'},
+ {id:'documents',label:'Операции',value:String(ws.documents.length),unit:'',icon:'activity',tone:'mint',note:'Исполнено · '+executed.length},{id:'parties',label:'Контрагенты',value:String(ws.parties.length),unit:'',icon:'users',tone:'peach',note:'В справочнике'}];
+ return `<div class="homeWrap"><section class="hero"><div class="heroText"><div class="agentLabel">${I('sparkle',15)} Финансовый ассистент</div><h1>Добрый день${name?',<br><em>'+e(name)+'.</em>':'!'}</h1><p>Что сделаем для вашего бизнеса?</p></div><div class="sculpt"><img src="/orbit.webp" alt=""></div></section>
+ ${composer(true)}
+  <section class="homeSection"><div class="sectionHead"><h2>С чего начнём?</h2></div><div class="cards">${prompts().map((p,i)=>`<button class="promptCard" data-action="prompt" data-value="${i}">${badge(p.icon,p.tone)}<strong>${p.title}</strong><small>${p.desc}</small></button>`).join('')}</div><div class="analysisPrompts" aria-label="Финансовая аналитика">${analysisPrompts.map(text=>button('analyze',text,'','btn',text)).join('')}</div></section>
+ <section class="homeSection overview"><div class="sectionHead"><h2>Обзор бизнеса</h2>${button('views','Все представления','grid','textBtn')}</div><div class="metrics">${preview.map(p=>`<button data-action="view" data-value="${p.id}" class="metric"><span class="metricName">${I(p.icon,16)}${p.label}</span><strong>${e(p.value)} <small>${p.unit}</small></strong><span class="metricNote">${e(p.note)}</span></button>`).join('')}</div></section></div>`;
 }
-
-function renderRail() {
-  const { balance, cash } = state?.view ?? {};
-  rail.hidden = route !== 'chat' || (!balance && !cash) || state.workspace.hidden.includes('finance');
-  if (rail.hidden) return;
-  const figure = (title, value, currency, caption) => el('div', 'workspace-figure',
-    el('span', '', title), el('strong', 'amount', money(value, currency)), el('small', '', caption));
-  rail.replaceChildren(
-    el('h2', '', 'Рабочее пространство'),
-    el('p', '', 'Сводка из последних ответов агента'),
-    balance ? figure('Подтверждённый остаток', balance.available, balance.currency, `Счетов сверено: ${balance.accounts.length}`) : null,
-    cash ? figure(cash.remaining < 0 ? 'Может не хватить' : 'Может остаться', Math.abs(cash.remaining), cash.currency,
-      `Прогноз до ${date(cash.until)} · по истории платежей`) : null,
-    button('Открыть финансы', { className: 'quiet', glyph: 'arrow', action: () => navigate('finance') }),
-  );
+function detailRow(label,value){return `<div><dt>${e(label)}</dt><dd>${e(value)}</dd></div>`;}
+const riskLabels={high:'Высокий',medium:'Средний',low:'Низкий',insufficient_data:'Недостаточно данных'};
+const minorMoney=value=>value==null?'Нет оценки':money(value/100)+' BYN';
+function riskSummary(risk){
+  return `<section class="paymentRisk" aria-label="Оценка риска платежа">
+  <h3>Риск платежа: ${e(riskLabels[risk.level]||riskLabels.insufficient_data)}</h3>
+  <dl>${detailRow('Доступно сейчас',minorMoney(risk.available))}${detailRow('Минимум после платежа',minorMoney(risk.minimum))}
+  ${risk.firstGap?detailRow('Первый разрыв',date(risk.firstGap)+' · '+minorMoney(risk.deficit)):''}
+  ${detailRow('Безопасный лимит',minorMoney(risk.limit))}</dl>
+  ${risk.alternatives.length?`<details><summary>Сравнить сумму и дату</summary><dl>${risk.alternatives.map(a=>
+    detailRow(date(a.date)+' · '+minorMoney(a.amount),riskLabels[a.level]+(a.minimum==null?'':' · минимум '+minorMoney(a.minimum)))).join('')}</dl></details>`:''}
+  <p>Оценка на 30 дней. Будущие поступления и обязательства не подтверждены. Варианты не меняют черновик.</p>
+  </section>`;
 }
-
-function render() {
-  const focus = document.activeElement?.dataset.focus;
-  const scroll = conversation.scrollTop;
-  const pageScroll = view.scrollTop;
-  const navScroll = sidebar.querySelector('.navigation')?.scrollLeft ?? 0;
-  renderSidebar();
-  renderMessages();
-  renderView();
-  renderRail();
-  syncEntry();
-  if (scroll) conversation.scrollTop = scroll;
-  if (pageScroll) view.scrollTop = pageScroll;
-  if (navScroll && !sidebar.hidden) sidebar.querySelector('.navigation').scrollLeft = navScroll;
-  if (focus) document.querySelector(`[data-focus="${CSS.escape(focus)}"]`)?.focus({ preventScroll: true });
+function card(c){
+ if(!c)return '';
+ if(c.kind==='openView')return button('view','Открыть представление','grid','btn',c.id);
+ const pending=session?.pending?.id===c.id;
+ if(c.kind==='view')return `<div class="result"><div class="resultTitle">${badge('grid')}<b>${e(c.title)}</b></div><div class="chips">${c.columns.map(x=>'<span>'+e(x)+'</span>').join('')}</div>${decision(c,pending)}</div>`;
+  if(c.kind==='forecast')return `<div class="result"><div class="resultTitle">${badge('trend','mint')}<b>Прогноз на декабрь</b></div><dl>${detailRow('Доступно сейчас',money(c.total)+' BYN')}${detailRow('Расходы по сценарию',money(c.spend)+' BYN')}${detailRow('Расчётный остаток',money(c.left)+' BYN')}</dl><small>Допущение · расходы как в ноябре, без новых поступлений.</small></div>`;
+  if(c.kind==='analysis')return `<div class="result"><div class="resultTitle">${badge('trend','mint')}<b>${e(c.title)}</b></div><dl>${c.rows.map(([label,value])=>detailRow(label,value)).join('')}</dl>${c.daily?.length?`<details><summary>Остатки по дням</summary><dl>${c.daily.map(point=>detailRow(date(point.date),money(point.balance)+' BYN')).join('')}</dl></details>`:''}<p class="analysisNote">${e(c.explanation)}</p></div>`;
+ if(c.kind==='balance')return `<div class="result"><dl>${c.balances.map(a=>detailRow('Счёт •• '+a.accountNumber.slice(-4),money(a.balance)+' BYN')).join('')}</dl></div>`;
+ const r=c.row;
+  return `<div class="result"><div class="resultTitle">${badge(c.kind==='receipt'?'check':'doc',c.kind==='receipt'?'mint':'violet')}<div><small>${c.kind==='payment'?'Черновик платежа':e(r.status)}</small><b>${e(r.name)}</b></div></div><div class="bigNum">${money(r.amount)} <small>BYN</small></div><dl>${detailRow('Документ','№ '+r.id+' · '+date(r.date))}${detailRow('Назначение',r.purpose)}${detailRow('Счёт получателя',r.to)}${detailRow('БИК / УНП',r.bic+' / '+r.unp)}${detailRow('Счёт списания',r.from)}</dl>${c.kind==='payment'&&c.risk?.revision===c.id?riskSummary(c.risk):''}${c.kind==='payment'?decision(c,pending):c.kind==='found'?button('repeatFound','Повторить платёж','repeat','btn',r.name+' № '+r.id):''}</div>`;
 }
-
-function scrollToEnd() {
-  conversation.scrollTop = conversation.scrollHeight;
+function decision(c,pending){
+ if(!pending)return '<small class="muted">Запрос закрыт</small>';
+ return `<div class="actions">${button('approve',c.kind==='view'?'Создать представление':'Подтвердить отправку','check','primary',c.id)}${button('cancel','Отменить','','btn',c.id)}</div>`;
 }
-
-function showLatestReply() {
-  const reply = thread.querySelector('.message-agent:last-child');
-  if (!reply || reply.offsetHeight < conversation.clientHeight - 22) {
-    scrollToEnd();
-    return;
-  }
-  const offset = reply.getBoundingClientRect().top - conversation.getBoundingClientRect().top;
-  conversation.scrollTop += offset - 12;
+function chat(){
+ const list=session.messages.map(m=>`<article class="msg ${m.role}">${m.role==='assistant'?'<div class="agentMini"><img src="/icon.svg" alt="">Saldo</div>':''}<p>${e(m.content)}</p>${card(m.card)}${m.reason?`<details><summary>${I('layers',15)} Основание ответа</summary><p>${e(m.reason)}</p>${(m.trace||[]).map(t=>`<code>${e(t.method)} ${e(t.path)} · ${e(t.status)}</code>`).join('')}</details>`:''}</article>`).join('');
+ return `<div class="chatWrap"><div class="sectionHead"><h2>${e(session.title)}</h2>${iconBtn('new','Новый чат','plus')}</div><div class="messages" role="log">${list}${busy?'<div class="thinking">Saldo готовит ответ…</div>':''}</div><div class="chatCompose">${composer()}</div></div>`;
 }
-
-function navigate(id) {
-  if (id !== 'chat' && !state?.workspace.order.length) return;
-  if (Object.hasOwn(sections, id) && (!state.workspace.order.includes(id) || state.workspace.hidden.includes(id))) return;
-  if (id === route) {
-    if (id === 'chat') entry.focus({ preventScroll: true });
-    return;
-  }
-  route = id;
-  if (id !== 'chat') voice.cancel();
-  render();
-  if (id === 'chat') {
-    if (state.messages.length) scrollToEnd();
-    entry.focus({ preventScroll: true });
-  } else {
-    view.scrollTop = 0;
-    view.focus({ preventScroll: true });
-  }
+function pageTitle(name,desc,action=''){return `<div class="pageTitle"><div><h1>${e(name)}</h1><p>${e(desc)}</p></div>${action}</div>`;}
+function viewList(){
+ const built=allViews().slice(0,3),custom=allViews().slice(3);
+ const tiles=vs=>`<div class="cards">${vs.map(v=>`<button class="listCard" data-action="view" data-value="${e(v.id)}">${badge(v.icon,v.tone)}<strong>${e(v.title)}</strong><small>${e(v.sub)}</small></button>`).join('')}</div>`;
+ return pageTitle('Представления','Финансы и рабочие таблицы вашей компании.',button('createView','Создать','plus','primary'))+
+ '<h2>Встроенные</h2>'+tiles(built)+'<div class="sectionHead spaced"><h2>Мои представления</h2></div>'+(custom.length?tiles(custom):`<div class="emptyLine">${badge('grid')}<div><b>Ваша первая таблица</b><p>Выберите поля вручную или попросите ассистента собрать представление.</p></div>${button('createView','Создать','','btn')}</div>`)+
+ '<div class="sectionHead spaced"><h2>Ассистент предлагает</h2></div>'+button('prompt','Создать представление для сотрудников','users','btn',2);
 }
-
-async function mutate(path, body, { scroll = false, focusLast = false, notice, reset = false, onError, onSuccess } = {}) {
-  if (pending) return null;
-  const previousLast = state.messages.at(-1)?.id;
-  pending = true;
-  syncEntry();
-  try {
-    const value = await request(path, body);
-    acceptState(value);
-    onSuccess?.(value);
-    if (reset) {
-      route = 'chat';
-      openedDetails.clear();
-      error = '';
-      entry.value = '';
-    }
-    if (notice) toast(notice);
-    const last = state.messages.at(-1);
-    if (last && last.id !== previousLast) {
-      const newSections = last.discovered?.map(id => sections[id].label).join(', ');
-      announcement.textContent = `${last.text}${newSections ? ` Новые разделы: ${newSections}.` : ''}`;
-    }
-    return value;
-  } catch (failure) {
-    if (failure.details?.messages) acceptState(failure.details);
-    const message = failure.message === 'Failed to fetch' || failure instanceof TypeError ?
-      'Связь с FinPilot потеряна. Попробуйте ещё раз.' : failure.message;
-    if (onError) onError(message, failure.details);
-    else if (path === 'chat') error = message;
-    else toast(message, true);
-    return null;
-  } finally {
-    pending = false;
-    sending = false;
-    render();
-    if (scroll) showLatestReply();
-    if (focusLast && state.messages.at(-1)?.id !== previousLast) {
-      thread.querySelector('.message-agent:last-child')?.focus({ preventScroll: true });
-    }
-  }
+function table(headers,rows){
+ return `<div class="tableScroll"><table><thead><tr>${headers.map(h=>'<th>'+e(h)+'</th>').join('')}</tr></thead><tbody>${rows.map(r=>'<tr>'+r.map(c=>'<td>'+c+'</td>').join('')+'</tr>').join('')}</tbody></table>${rows.length?'':'<p class="emptyTable">Записей пока нет</p>'}</div>`;
 }
-
-function acceptState(value) {
-  state = {
-    today: value.today, messages: value.messages, profile: value.profile, fault: value.fault,
-    workspace: value.workspace, view: value.view, payments: value.payments,
-  };
+function detailView(){
+ const v=allViews().find(x=>x.id===activeView);let headers,rows;
+ if(v.id==='accounts'){headers=['Счёт','Доступный остаток'];rows=ws.accounts.map(a=>[e(a.account),a.balance===null?'Нет данных':money(a.balance)+' BYN']);}
+ else if(v.id==='documents'){headers=['Дата','Получатель','Назначение','Сумма','Статус'];rows=ws.documents.map(d=>[e(date(d.date)),e(d.name),e(d.purpose),money(d.amount)+' BYN','<span class="status">'+e(d.status)+'</span>']);}
+ else if(v.id==='parties'){headers=['Контрагент','УНП','Счёт','БИК'];rows=ws.parties.map(p=>[p.name,p.unp,p.account,p.bic].map(e));}
+ else{headers=[...v.columns,'Действия'];rows=v.rows.map(r=>[...r.cells.map(e),iconBtn('editRow','Изменить строку','edit',r.id)+iconBtn('deleteRow','Удалить строку','trash',r.id)]);}
+ const matches=rows.filter(r=>r.join(' ').toLowerCase().includes(e(filter.toLowerCase())));
+ return button('views','Все представления','grid','textBtn backLink')+pageTitle(v.title,v.sub,v.rows?button('addRow','Добавить запись','plus','primary'):'')+`<label class="searchBox">${I('search',17)}<input id="filter" value="${e(filter)}" placeholder="Поиск по таблице"></label>`+table(headers,matches);
 }
-
-async function submit(text = entry.value) {
-  const trimmed = text.trim();
-  if (!trimmed || pending || !state) return;
-  const keepEntry = document.activeElement === entry;
-  voice.cancel();
-  route = 'chat';
-  entry.value = '';
-  sending = true;
-  error = '';
-  render();
-  scrollToEnd();
-  const operation = mutate('chat', { content: trimmed }, { scroll: true, focusLast: !keepEntry });
-  if (!await operation) {
-    if (!entry.value) entry.value = trimmed;
-    syncEntry();
-  }
+function integrations(){
+ return pageTitle('Интеграции','Подключите демо-источник, чтобы открыть его данные в представлениях.')+`<div class="integrationGrid">${[['bitrix','Bitrix24','CRM','Сделки, стадии и суммы из примера CRM.'],['onec','1С','ERP','Счета и контрагенты из примера учётной системы.']].map(([id,name,kind,desc])=>{
+ const v=ws.views.find(x=>x.source===id);return `<article class="integration"><div class="integrationTop"><span class="service ${id}">${id==='bitrix'?'b24':'1C'}</span><span class="tag">${kind}</span></div><h2>${name}</h2><p>${desc}</p>${button(v?'view':'import',v?'Открыть представление':'Импортировать демо',v?'grid':'plug','btn',v?v.id:id)}</article>`;}).join('')}</div>`;
 }
-
-async function start() {
-  try {
-    state = await request('session');
-    error = '';
-    render();
-    scrollToEnd();
-  } catch {
-    state = null;
-    render();
-    chatError.replaceChildren('Не удалось открыть демосессию. ',
-      button('Повторить', { className: 'quiet', action: start }));
-    chatError.hidden = false;
-  }
+function audit(){
+ return pageTitle('Журнал действий','Вызовы банковского API, подтверждения и изменения в рабочем пространстве.',button('demo','Настройки демо','options','btn'))+
+ table(['Время','Событие','Результат'],ws.audit.map(t=>[e(new Date(t.time).toLocaleTimeString('ru-RU')),e(t.kind),e(t.method?t.method+' '+t.path+' · '+t.status:[t.target,t.source,t.amount].filter(Boolean).join(' · ')||'—')]));
 }
-
-byId('send').append(icon('up', 20));
-byId('open-demo-tools').append(icon('sliders', 18));
-byId('open-demo-tools').addEventListener('click', openDemoTools);
-byId('restart-demo').prepend(icon('restart', 16));
-byId('restart-demo').addEventListener('click', confirmReset);
-document.querySelector('[data-route="chat"]').addEventListener('click', () => navigate('chat'));
-byId('composer').addEventListener('submit', event => { event.preventDefault(); submit(); });
-entry.addEventListener('input', syncEntry);
-entry.addEventListener('keydown', event => {
-  if (event.key === 'Enter' && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {
-    event.preventDefault();
-    submit();
-  }
+function render(){
+  voice?.cancel();voice=null;
+  sidebar();top();const content=$('#content');content.className=page==='home'?'home':page==='chat'?'chatPage':'inner';
+  content.innerHTML=page==='home'?home():page==='chat'?chat():page==='views'?viewList():page==='view'?detailView():page==='integrations'?integrations():audit();
+  const input=$('#ask');
+  if(input)voice=bindVoice({button:$('#voiceButton'),input,status:$('#voiceStatus'),hint:$('#composeHint'),onInput:()=>{draftInput=input.value;}});
+}
+function scrollChat(){requestAnimationFrame(()=>window.scrollTo({top:document.documentElement.scrollHeight,behavior:'instant'}));}
+async function send(text,expected){
+ if(busy||!text.trim())return;
+ const prevId=page==='chat'?session.id:null;
+ const requestId=failedSend?.text===text&&failedSend?.sessionId===prevId?failedSend.id:uuid();
+  busy=true;draftInput=text;voice?.cancel();closeModal();switchMenu(false);
+  const sendButton=$('.send');if(sendButton)sendButton.disabled=true;
+  const voiceButton=$('#voiceButton');if(voiceButton)voiceButton.disabled=true;
+ document.body.classList.add('sending');
+ try{
+   const next=await api('chat',{text,sessionId:prevId,requestId,expected});
+   failedSend=null;await reload();session=next;draftInput='';page='chat';history.replaceState(null,'','#chat/'+next.id);
+   render();scrollChat();
+ }catch(err){failedSend={text,sessionId:prevId,id:requestId};toast(err.message);if($('#ask'))$('#ask').value=text;}
+  finally{busy=false;document.body.classList.remove('sending');if($('.send'))$('.send').disabled=false;if($('#voiceButton'))$('#voiceButton').disabled=false;if($('.thinking'))$('.thinking').remove();}
+}
+function viewForm(){modal('Новое представление',`<form id="viewForm"><label>Название<input name="title" maxlength="70" required placeholder="Например, закупки"></label><label>Колонки через запятую<textarea name="columns" required placeholder="Поставщик, Сумма, Статус"></textarea></label><div class="actions"><button class="primary">Создать представление</button></div></form>`);}
+function rowForm(rowId=''){
+ const v=ws.views.find(x=>x.id===activeView),row=v.rows.find(r=>r.id===rowId);
+ modal(row?'Изменить запись':'Новая запись',`<form id="rowForm" data-row="${e(rowId)}">${v.columns.map((c,i)=>`<label>${e(c)}<input name="cell" maxlength="400" value="${e(row?.cells[i]||'')}"></label>`).join('')}<button class="primary">Сохранить</button></form>`);
+}
+async function action(a,v){
+ if(busy)return;
+ if(['home','chat','views','view','integrations','audit'].includes(a)){nav(a,v);return;}
+ if(a==='new'){nav('home');requestAnimationFrame(()=>$('#ask')?.focus());}
+ if(a==='menu')switchMenu(true);
+ if(a==='closeMenu')switchMenu(false);
+ if(a==='close')closeModal();
+  if(a==='prompt')await send(prompts()[Number(v)].text);
+  if(a==='analyze')await send(v);
+ if(a==='approve'||a==='cancel')await send(a==='approve'?'Подтверждаю':'Отмена',v);
+ if(a==='repeatFound')await send('Повтори последний платёж '+v);
+ if(a==='company'){
+   modal('Демо-компания',`<p>Чаты, платежи и представления сохраняются отдельно для каждой компании.</p><div class="choices">${ws.companies.map(c=>button('switch',cleanName(c.name),String(c.id)===client?'check':'building','choice',c.id)).join('')}</div>`);
+ }
+ if(a==='switch'){client=v;localStorage.setItem('saldo-client',v);await reload();nav('home');}
+ if(a==='history')modal('История чатов',`<div class="choices">${ws.sessions.map(s=>button('chat',s.title,'chat','choice',s.id)).join('')}</div>`);
+ if(a==='context')modal('Контекст ассистента',`<div class="context"><div>${badge('bank')}<b>${e(cleanName(ws.client.name))}</b></div><p>Ассистент использует синтетические счета, операции и справочник контрагентов выбранной компании.</p>${button('company','Сменить компанию','building','btn')}</div>`);
+ if(a==='demo')modal('Демо-среда',`<div class="context"><div>${badge('shield','mint')}<b>Локальный прототип</b></div><p>Синтетические данные банка. Дата сценария — 1 декабря 2026 года. Все платежи симулируются.</p><p>Можно проверить обработку сбоя. Следующий вызов банковского API вернёт ошибку 500.</p>${button('failure',ws.failNext?'Отключить сбой':'Включить сбой на один вызов','options','btn')}</div>`);
+ if(a==='failure'){await api('demo/failure',{enabled:!ws.failNext});await reload();closeModal();render();toast(ws.failNext?'Следующий вызов вернёт ошибку 500':'Сбой отключён');}
+ if(a==='createView')viewForm();
+ if(a==='addRow'||a==='editRow')rowForm(v);
+ if(a==='deleteRow')modal('Удалить запись?',`<p>Строка будет удалена из этой таблицы.</p><div class="actions">${button('close','Оставить')}${button('confirmDelete','Удалить','trash','primary',v)}</div>`);
+ if(a==='confirmDelete'){await api('views',{action:'removeRow',id:activeView,rowId:v});await reload();closeModal();render();}
+ if(a==='import')modal('Импорт демо-данных',`<p>Будет создано представление с тремя синтетическими ${v==='bitrix'?'сделками Bitrix24':'счетами из 1С'}. Подключение к внешней системе не требуется.</p>${button('confirmImport','Импортировать','check','primary',v)}`);
+ if(a==='confirmImport'){const view=await api('views',{action:'import',source:v});await reload();nav('view',view.id);}
+}
+document.addEventListener('click',ev=>{
+ const el=ev.target.closest('[data-action]');if(!el)return;
+ ev.preventDefault();action(el.dataset.action,el.dataset.value).catch(err=>toast(err.message));
 });
-render();
+document.addEventListener('submit',async ev=>{
+ ev.preventDefault();const f=ev.target,data=new FormData(f);
+ try{
+   if(f.id==='composer'){await send($('#ask').value,session?.pending?.id);return;}
+   if(f.id==='viewForm'){const view=await api('views',{action:'create',title:data.get('title'),columns:data.get('columns').split(',').map(s=>s.trim()).filter(Boolean)});await reload();nav('view',view.id);}
+   if(f.id==='rowForm'){await api('views',{action:'row',id:activeView,rowId:f.dataset.row,cells:data.getAll('cell')});await reload();closeModal();render();}
+ }catch(err){toast(err.message);}
+});
+document.addEventListener('keydown',ev=>{
+ if(ev.target.id==='ask' && ev.key==='Enter'&&!ev.shiftKey&&!ev.isComposing && matchMedia('(pointer:fine)').matches){ev.preventDefault();$('#composer').requestSubmit();}
+ if(ev.key==='Escape')switchMenu(false);
+});
+document.addEventListener('input',ev=>{
+ if(ev.target.id==='ask')draftInput=ev.target.value;
+ if(ev.target.id==='filter'){
+  filter=ev.target.value;const pos=ev.target.selectionStart;$('#content').innerHTML=detailView();$('#filter').focus();$('#filter').setSelectionRange(pos,pos);
+ }
+});
+async function start(){try{await reload();await loadRoute();}catch(err){$('#content').innerHTML='<p>Рабочее пространство недоступно. Проверьте соединение и обновите страницу.</p>';}}
 start();

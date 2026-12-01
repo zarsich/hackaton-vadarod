@@ -1,4 +1,4 @@
-# FinPilot Financial Intelligence API
+# Saldo Financial Intelligence API
 
 Подключение начинается с `src/analytics/index.mjs`. Функции синхронные, детерминированные и работают с переданным снимком. Имена инструментов и карточек ниже предлагаются для интеграции с агентом и веб-клиентом.
 
@@ -77,28 +77,13 @@ type Alternative = { id: string; name?: string; variant?: ForecastOptions['varia
 | `get_financial_risks` | `{ "accountId": "checking", "reserve": 300000, "horizon": 7 }` | `[{ "type": "reserve", "severity": "medium", "relevantDate": "2024-06-04", "amount": 50000, "currency": "BYN" }]` |
 | `analyze_expenses` | `{ "accountId": "checking", "days": 14, "endDate": "2024-05-31" }` | `{ "current": { "total": 10000, "complete": true }, "previous": { "total": 8000, "complete": true }, "delta": 2000 }` |
 
-## Карточки Frontend
+## Подключение к Saldo
 
-Отправляйте суммы в минимальных единицах, даты в `YYYY-MM-DD` и готовые точки ряда. Вывод в валюте и построение графика выполняет клиент. Дефицит, итоговые значения, рекомендации и доли берутся из результата сервера.
+`src/saldo-analysis.mjs` получает доступные остатки и исполненные документы клиента и передаёт их в `normalizeMockBankSnapshot`. Полнота истории, будущие обязательства и поступления в демо не подтверждены. Зарезервированные платежи уже вычтены из доступного остатка.
 
-| `type` | Предлагаемые поля |
-|---|---|
-| `cash` | Существующие `from`, `through`, `until`, `count`, `horizon`, `available`, `spent`, `projected`, `remaining`, `currency`, `facts`, `assumptions`. `available` — подтверждённый остаток по прежнему контракту, `spent` — исторические расходы за 30 дней, `projected = Math.round(spent × horizon / 30)`, `remaining = available − projected`. |
-| `cashflow` | `{ type, currency, accountIds, startDate, endDate, initialBalance, expectedIncome, expectedExpenses, finalBalance, minimumBalance, minimumDate, daily, cashGaps, facts, assumptions, warnings, missingData }` |
-| `simulation` | `{ type, currency, baseline: { daily, finalBalance, minimumBalance }, modified: { daily, finalBalance, minimumBalance }, delta, baselineGaps, modifiedGaps, newRisks, recommendations }` |
-| `risk` | `{ type, alerts: FinancialRisk[] }`. Тип причины внутри каждого предупреждения хранится в `alerts[i].type`. |
-| `recurring` | `{ type, series: RecurringSeries[] }`. Дата, сумма и уровень надёжности выводятся из каждого элемента. |
-| `recommendations` | `{ type, currency, items: Recommendation[] }`. `expectedEffect` может быть `null`. |
-| `expense_breakdown` | `{ type, currency, current, previous, delta, byCounterparty, byCategory, largest, outliers, recurring, warnings }`. |
+`POST /api/chat` возвращает аналитическую карточку `{ kind: 'analysis', title, rows, daily?, explanation }`. В движке суммы хранятся в копейках, в `daily` карточки — в BYN для интерфейса. Агент сохраняет условия последнего what-if для уточнения лимита и риска в том же чате. «Почему?» использует сохранённое основание ответа. Карточка исходного упрощённого прогноза сохраняет прежний формат `kind: 'forecast'`.
 
-Оставьте построение `cash` на существующем маршруте. Для новой модели добавьте отдельную карточку `cashflow`, когда команда согласует схему. Для сравнения вариантов возьмите `daily` каждого варианта и сопоставьте точки по `date`.
-
-## Подключение
-
-1. В `src/agent.mjs`, в `answer()`, разместите разбор аналитических намерений перед общими ветками прогноза и платежа. Разрешайте счета в рамках сессии. Для mock-bank получите `bank.profile()`, `bank.balance(accountId)` по счетам профиля и `bank.documents({ docType: 'PAYDOCBY', statusId: STATUS.executed })`. Передайте `{ asOf: dataset.today, profile, balances, documents }` в `normalizeMockBankSnapshot`. Указывайте `historyFrom`, `historyTo` и `outgoingComplete: true` только если источник подтверждает полноту после пагинации и фильтров. Передавайте `obligations` только из источника с подтверждённым расписанием.
-2. Вызывайте экспорт по таблице инструментов. Для намерения «что будет, если» собирайте `changes` и передавайте их в `simulateFinancialDecision`. Обрабатывайте `FinancialError` в аналитической ветке. Используйте существующий `POST /api/chat` в `server.mjs`; отдельный HTTP-маршрут для модуля не требуется.
-3. Сохраните последний результат аналитики в серверном контексте сессии. При смене профиля используется новая сессия через `newSession()` в `src/session.mjs`. Для «Почему?» вызывайте `explainFinancialResult` на сохранённом результате. Оставьте полные структурированные доказательства в серверном контексте, а в текущие `reply.facts` и `reply.assumptions` передавайте строки для `evidence()` в `public/app.js`. Если нужны интерактивные детали, добавьте отдельное отображение структурированных полей на клиенте.
-4. В `public/cards.js` зарегистрируйте новые типы в `renderers`. Обычные карточки можно передавать существующим массивом `reply.cards`. Для графика берите пары `{ date, balance }` из `daily`, для сравнения — те же пары из `baseline.daily` и `modified.daily`. Покажите `cashGaps`, предупреждения о полноте данных и статус лимита рядом с цифрами. Если новые карточки будут закрепляемыми виджетами, добавьте их в `widgets` файла `public/shared.js` и сохраните выбранные данные в `state.view`. Действующая карточка `cash` остаётся на прежнем контуре.
+DeepSeek может выбрать только один инструмент без аргументов из списка, построенного Saldo локально. Параметры запроса и результаты остаются на сервере. При недопустимом ответе используется локальный маршрут. Оценка черновика описана отдельно в [PAYMENT_GUARD.md](PAYMENT_GUARD.md).
 
 ### Минимальный исполняемый пример
 
@@ -134,15 +119,6 @@ const explanation = explainFinancialResult(simulation);
 console.log(forecast.finalBalance, simulation.modified.finalBalance); // 250000, -50000
 console.log(risks.find(risk => risk.type === 'simulation-impact')?.relevantDate); // 2024-06-04
 console.log(explanation.summary);
-```
-
-### Проверка на Windows
-
-Если чистый checkout воспроизводит сбой `assert.ok(missing)` в исходном `test/api.test.mjs`, включите UTF-8 для Python перед запуском. Импортёр базовой версии читает DOCX через `python3`, а Node декодирует его вывод как UTF-8. Настройка действует в текущем сеансе PowerShell.
-
-```powershell
-$env:PYTHONUTF8 = '1'
-npm.cmd test
 ```
 
 [Математические методы и воспроизводимый демонстрационный пример](ANALYTICS_METHODS.md)

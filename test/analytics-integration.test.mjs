@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { attributes, bankFor, BankError, DOC, loadFixtures, STATUS } from '../src/mock-bank.mjs';
+import { asOf, bank, fixtures } from '../bank.mjs';
 import { normalizeMockBankSnapshot } from '../src/analytics/mock-bank-adapter.mjs';
-import { newSession } from '../src/session.mjs';
+import { newState } from '../workspace.mjs';
 import {
   calculateSafeSpending, detectCashGaps, detectRecurringTransactions, forecastCashflow,
   simulateFinancialDecision,
@@ -10,19 +10,19 @@ import {
 
 const profile = { id: 42, accounts: ['demo-checking'] };
 
-function document(id, date, { status = STATUS.executed, owner = profile.id, amount = '4500.00' } = {}) {
+function document(id, date, { status = 17041, owner = profile.id, amount = '4500.00' } = {}) {
   return {
     id, docType: 'PAYDOCBY', clientId: owner, customerCreatorId: 123, status: { id: status },
-    attributes: attributes({
-      [DOC.day]: date,
-      [DOC.execution]: date,
-      [DOC.amount]: amount,
-      [DOC.currency]: '933',
-      [DOC.payer]: profile.accounts[0],
-      [DOC.account]: 'demo-supplier',
-      [DOC.recipient]: 'Synthetic landlord',
-      [DOC.purpose]: 'Rent',
-    }),
+    attributes: Object.entries({
+      COMMON_COLUMNS_DOC_DATE: date,
+      COMMON_COLUMNS_DATE_EXECUTION: date,
+      COMMON_COLUMNS_AMOUNT: amount,
+      COMMON_COLUMNS_CUSTOMER_CURRENCY_CODE: '933',
+      COMMON_COLUMNS_CUSTOMER_ACCOUNT: profile.accounts[0],
+      COMMON_COLUMNS_CONTRAGENT_ACCOUNT: 'demo-supplier',
+      COMMON_COLUMNS_CONTRAGENT: 'Synthetic landlord',
+      PAYMENT_PURPOSE: 'Rent',
+    }).map(([enumName, value]) => ({ enumName, value })),
   };
 }
 
@@ -40,8 +40,8 @@ test('bank snapshot → month-end forecast → what-if and spending limit', () =
     documents: [
       document('jan', '28.01.2024'), document('feb', '28.02.2024'), march, structuredClone(march),
       document('other-client', '18.04.2024', { owner: 99 }),
-      document('draft', '18.04.2024', { status: STATUS.draft }),
-      document('accepted', '18.04.2024', { status: STATUS.accepted }),
+      document('draft', '18.04.2024', { status: 0 }),
+      document('accepted', '18.04.2024', { status: 1 }),
     ],
     historyFrom: '2024-01-01', historyTo: asOf, outgoingComplete: true,
   });
@@ -78,32 +78,25 @@ test('bank snapshot → month-end forecast → what-if and spending limit', () =
 });
 
 test('local mock-bank responses produce an explainable forecast without additional bank calls', () => {
-  const dataset = loadFixtures();
-  const state = newSession(dataset);
-  const bank = bankFor(dataset, state, () => Date.parse(dataset.today));
-  const profile = bank.profile();
-  const balances = [];
-  for (const accountId of profile.accounts) {
-    try {
-      balances.push(bank.balance(accountId));
-    } catch (error) {
-      if (!(error instanceof BankError) || ![403, 404, 409].includes(error.status)) throw error;
-    }
-  }
+  const state = newState();
+  const client = fixtures['2000000020'];
+  const get = path => bank({ client, state }, 'GET', path);
+  const profile = get('/api/v1/clients/2000000020');
+  const balances = profile.accounts.map(accountId => get(`/api/v1/accounts/${accountId}/balance`));
   const data = normalizeMockBankSnapshot({
-    asOf: dataset.today, profile, balances,
-    documents: bank.documents({ docType: 'PAYDOCBY', statusId: STATUS.executed }),
+    asOf, profile, balances,
+    documents: get('/api/v1/clients/2000000020/documents?docType=PAYDOCBY&statusId=17041').documents,
   });
   const selected = data.accounts.find(account => account.balance !== null);
   assert.ok(selected, 'The fixture profile has a confirmed bank balance.');
   assert.ok(data.transactions.length > 0, 'At least one executed transaction was verified.');
   const auditCount = state.audit.length;
-  const before = structuredClone(state.bank);
+  const before = structuredClone(state.documents);
   const result = forecastCashflow(data, { accountId: selected.id, horizon: 7 });
   assert.equal(result.daily.length, 8);
   assert.equal(result.finalBalance, result.initialBalance + result.expectedIncome - result.expectedExpenses);
   assert.equal(result.quality.incomeComplete, false);
   assert.ok(result.sources.length > 0);
   assert.equal(state.audit.length, auditCount);
-  assert.deepEqual(state.bank, before);
+  assert.deepEqual(state.documents, before);
 });
