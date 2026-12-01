@@ -9,3 +9,4 @@ export { calculateSafeSpending } from './spending.mjs';
 export { generateRecommendations } from './recommendations.mjs';
 export { detectFinancialRisks } from './risk.mjs';
 export { analyzeExpenses } from './expenses.mjs';
+export { assessPaymentRisk } from './payment-guard.mjs';
