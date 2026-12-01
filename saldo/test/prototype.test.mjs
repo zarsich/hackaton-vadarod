@@ -1,0 +1,161 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {randomUUID} from 'node:crypto';
+import {mkdtempSync} from 'node:fs';
+import {join} from 'node:path';
+import {tmpdir} from 'node:os';
+import {makeServer} from '../server.mjs';
+
+// Do not inherit model settings from a configured Saldo instance.
+delete process.env.SALDO_MODEL;
+delete process.env.SALDO_ALLOW_REMOTE_MODEL;
+
+async function setup(t,path=':memory:'){
+  const server=makeServer(path);
+  await new Promise((ok,fail)=>server.once('error',fail).listen(0,'127.0.0.1',ok));
+  t.after(()=>server.listening?new Promise(r=>server.close(r)):undefined);
+  const api=async(route,body,client='2000000020')=>{
+    const res=await fetch('http://127.0.0.1:'+server.address().port+'/api/'+route,{
+      method:body===undefined?'GET':'POST',headers:{'Content-Type':'application/json','X-Client-Id':client},body:body===undefined?undefined:JSON.stringify(body)});
+    return {code:res.status,...await res.json()};
+  };
+  const chat=(text,sessionId,extra={})=>api('chat',{text,sessionId,requestId:randomUUID(),...extra});
+  return {api,chat,server};
+}
+const last=s=>s.messages.at(-1);
+test('Find, explain, repeat the selected historical document, confirm once, reserve funds',async t=>{
+  const {chat,api}=await setup(t);
+  let s=await chat('Найди платёж Альфе за 11.11.2026');assert.equal(last(s).card.row.id,20095192);
+  s=await chat('Почему?',s.id);assert.match(last(s).content,/20095192/);
+  s=await chat('Повтори его',s.id);assert.equal(s.pending.row.amount,1250);
+  assert.deepEqual(last(s).trace.map(x=>x.method),['GET','GET','GET','GET','POST','PATCH']);
+  const before=await api('workspace');assert.equal(before.accounts[0].balance,24950);
+  const id=s.pending.id,key=randomUUID();
+  await Promise.all([chat('Да',s.id,{requestId:key,expected:id}),chat('Да',s.id,{requestId:key,expected:id})]);
+  s=await chat('Да',s.id,{expected:id});assert.equal(s.pending,null);
+  const after=await api('workspace');assert.equal(after.accounts[0].balance,23700);
+  assert.equal(after.audit.filter(x=>x.kind==='payment.confirmed').length,1);
+  assert.equal(after.documents.filter(x=>x.status==='Принят банком').length,1);
+});
+test('Reject stale confirmation, cancel an active payment and retry failed signing',async t=>{
+  const {chat,api}=await setup(t);
+  let s=await chat('Повтори последний платёж ООО Альфа');const first=s.pending.id;
+  s=await chat('Повтори последний платёж Бета',s.id);const second=s.pending.id;
+  s=await chat('Да',s.id,{expected:first});assert.equal(s.pending.id,second);
+  s=await chat('Нет',s.id);assert.equal(s.pending,null);
+  assert.equal((await api('workspace')).audit.filter(x=>x.path?.endsWith('/sign')).length,0);
+  s=await chat('Повтори платёж Гамме',s.id);assert.match(last(s).content,/отличается/);
+  await api('demo/failure',{enabled:true});
+  s=await chat('Да',s.id);assert.match(last(s).content,/500/);assert.ok(s.pending);
+  s=await chat('Подтверждаю',s.id);assert.equal(last(s).card.kind,'receipt');
+});
+test('Clarify incomplete and invalid payments, preserve amount while receiving purpose',async t=>{
+  const {chat}=await setup(t);
+  let s=await chat('Переведи денег');assert.match(last(s).content,/сумму и получателя/);
+  s=await chat('ООО Альфа',s.id);assert.match(last(s).content,/Какую сумму/);
+  s=await chat('-12 BYN',s.id);assert.match(last(s).content,/положительную/);
+  s=await chat('123,45 BYN',s.id);assert.match(last(s).content,/назначение/);
+  s=await chat('За услуги по договору 2026',s.id);assert.equal(s.pending.row.amount,123.45);assert.equal(s.pending.row.purpose,'За услуги по договору 2026');
+  s=await chat('Переведи 5000000 BYN Альфе',s.id);assert.match(last(s).content,/недостаточно/);assert.equal(s.pending,null);
+});
+test('Explain numeric forecast, missing data, empty search and injected outage',async t=>{
+  const {chat,api}=await setup(t);
+  let s=await chat('Хватит ли денег до конца декабря?');assert.deepEqual(last(s).card,{kind:'forecast',total:44780,spend:18391.3,left:26388.7});
+  s=await chat('Почему?',s.id);assert.match(last(s).content,/Допущение/);
+  s=await chat('Найди платёж Бета за декабрь',s.id);assert.match(last(s).content,/не найдено/);
+  s=await chat('за ноябрь',s.id);assert.equal(last(s).card.row.id,20095195);
+  await api('demo/failure',{enabled:true});
+  s=await chat('Баланс',s.id);assert.match(last(s).content,/500/);
+  s=await chat('Повтори запрос',s.id);assert.equal(last(s).card.kind,'balance');
+  const poor=await api('chat',{text:'Прогноз',requestId:randomUUID()},'2000000024');assert.match(last(poor).content,/нет доступных остатков/);
+  const unknown=await chat('Найди платёж Несуществующему');assert.equal(unknown.pending,null);assert.match(last(unknown).content,/Уточните контрагента/);
+});
+test('Create suggested and custom views, edit rows, deduplicate demo imports, isolate companies',async t=>{
+  const {chat,api}=await setup(t);
+  let s=await chat('Создай представление для сотрудников');assert.equal(s.pending.kind,'view');
+  assert.equal((await api('workspace')).views.length,0);
+  s=await chat('Да',s.id);const id=last(s).card.id;
+  let v=await api('views',{action:'row',id,cells:['Сотрудник А','Менеджер','Продажи','Активен']});
+  v=await api('views',{action:'row',id,rowId:v.rows[0].id,cells:['Сотрудник А','Менеджер','Продажи','Отпуск']});assert.equal(v.rows[0].cells[3],'Отпуск');
+  s=await chat('Создай представление «Закупки» с колонками: Товар, Поставщик, Цена');assert.deepEqual(s.pending.columns,['Товар','Поставщик','Цена']);
+  v=await api('views',{action:'create',title:'Проекты',columns:['Название','Владелец']});assert.equal(v.title,'Проекты');
+  for(const source of ['bitrix','onec']){
+    const a=await api('views',{action:'import',source}),b=await api('views',{action:'import',source});assert.equal(a.id,b.id);assert.equal(a.rows.length,3);
+  }
+  assert.equal((await api('workspace',undefined,'2000000030')).views.length,0);
+  assert.equal((await api('sessions/'+s.id,undefined,'2000000030')).code,404);
+});
+test('Session and draft survive server restart, idempotent first message and protected mock mutation',async t=>{
+  const path=join(mkdtempSync(join(tmpdir(),'saldo-test-')),'db.sqlite');
+  const a=await setup(t,path);const key=randomUUID();
+  const s=await a.chat('Повтори платёж Альфе',null,{requestId:key});
+  assert.equal((await a.chat('Повтори платёж Альфе',null,{requestId:key})).id,s.id);
+  await new Promise(r=>a.server.close(r));
+  const b=await setup(t,path);
+  assert.equal((await b.api('sessions/'+s.id)).pending.id,s.pending.id);
+  assert.equal((await b.api('v1/clients/2000000020/documents/'+s.pending.id+'/sign',{signature:'demo'})).code,404);
+  assert.equal((await b.api('v1/accounts/'+s.pending.row.from+'/balance')).balance,'19830.00');
+});
+
+test('Chat uses only the explicitly enabled model provider and falls back on failure',async t=>{
+  const {chat,server}=await setup(t);
+  const config={
+    SALDO_PROVIDER:'deepseek', SALDO_ALLOW_REMOTE_MODEL:'0',
+    DEEPSEEK_API_KEY:'fake-deepseek-key', CHEAPVIBECODE_API_KEY:'fake-cheapvibecode-key'
+  };
+  const keys=[...Object.keys(config),'SALDO_MODEL'];
+  const original=keys.map(key=>process.env[key]);
+  t.after(()=>keys.forEach((key,i)=>{
+    if(original[i]===undefined)delete process.env[key];
+    else process.env[key]=original[i];
+  }));
+  Object.assign(process.env,config);
+  delete process.env.SALDO_MODEL;
+
+  const fetch=globalThis.fetch;
+  const requests=[];
+  let content='{"intent":"forecast"}',status=200;
+  t.mock.method(globalThis,'fetch',(url,options)=>{
+    if(url.startsWith('http://127.0.0.1:'+server.address().port+'/'))return fetch(url,options);
+    requests.push({url,headers:options.headers,body:JSON.parse(options.body)});
+    const message={content};
+    return Promise.resolve(Response.json(url.endsWith('/api/chat')?{message}:{choices:[{message}]},{status}));
+  });
+  const text='Оценишь финансовый запас?';
+  assert.match(last(await chat(text)).content,/Могу найти/);
+  assert.equal(requests.length,0);
+
+  process.env.SALDO_ALLOW_REMOTE_MODEL='1';
+  const s=await chat(text);
+  assert.equal(last(s).card.kind,'forecast');
+  const [deepseek]=requests;
+  assert.equal(deepseek.url,'https://api.deepseek.com/chat/completions');
+  assert.equal(deepseek.headers.Authorization,'Bearer fake-deepseek-key');
+  assert.equal(deepseek.body.model,'deepseek-flash');
+  assert.deepEqual(deepseek.body.messages.slice(1),[{role:'user',content:text}]);
+
+  process.env.SALDO_PROVIDER='cheapvibecode';
+  process.env.SALDO_MODEL='custom-model';
+  content='```json\n{"intent":"why"}\n```';
+  assert.equal(last(await chat('Обоснуй вывод',s.id)).content,last(s).reason);
+  assert.equal(requests[1].url,'https://ru.cheapvibecode.ru/v1/chat/completions');
+  assert.equal(requests[1].headers.Authorization,'Bearer fake-cheapvibecode-key');
+  assert.equal(requests[1].body.model,'custom-model');
+  await chat('Да',s.id);
+  await chat('Баланс',s.id);
+  assert.equal(requests.length,2);
+
+  status=503;
+  assert.match(last(await chat(text)).content,/Могу найти/);
+  assert.equal(requests.length,3);
+  delete process.env.CHEAPVIBECODE_API_KEY;
+  assert.match(last(await chat(text)).content,/Могу найти/);
+  assert.equal(requests.length,3);
+
+  delete process.env.SALDO_PROVIDER;
+  status=200;
+  content='{"intent":"balance"}';
+  assert.equal(last(await chat(text)).card.kind,'balance');
+  assert.equal(requests[3].url,'http://127.0.0.1:11434/api/chat');
+  assert.equal(requests[3].headers.Authorization,undefined);
+});
