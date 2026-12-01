@@ -2,8 +2,10 @@ import { createServer } from 'node:http';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { join, resolve } from 'node:path';
-import { answer } from './src/agent.mjs';
+import { answerModelQuery } from './src/agent.mjs';
+import { prepareAgentChat } from './src/agent-tools.mjs';
 import { bankFor, InputError, loadFixtures, record } from './src/mock-bank.mjs';
+import { createModelApi } from './src/model-api.mjs';
 import { changePayment, changeWorkspace, newSession, paymentFailure, sessionStore, snapshot } from './src/session.mjs';
 
 const paths = new Set(['/api/session', '/api/chat', '/api/payment', '/api/workspace', '/api/audit', '/api/demo/fault']);
@@ -46,12 +48,10 @@ async function readBody(request) {
   throw new InputError('Не удалось прочитать запрос.');
 }
 
-function handleMutation(path, state, body, now, dataset) {
+function handleMutation(path, state, body, now, dataset, chat) {
   if (path === '/api/chat') {
-    const content = typeof body.content === 'string' ? body.content.trim() : '';
-    if (!content || content.length > 2000) throw new InputError('Введите сообщение длиной от 1 до 2 000 символов.');
     const bank = bankFor(dataset, state, now);
-    return { reply: answer(state, bank, dataset, now, content) };
+    return { reply: answerModelQuery(state, bank, dataset, now, chat) };
   }
   if (path === '/api/workspace') changeWorkspace(state, body.action, body.target);
   if (path === '/api/payment') {
@@ -76,6 +76,7 @@ export function createApp({
   now = Date.now,
   serveWeb = true,
   dataset = loadFixtures(process.env.FINPILOT_FIXTURES_DIR),
+  modelApi = createModelApi({}),
 } = {}) {
   const store = sessionStore(directory, dataset);
   return createServer(async (request, response) => {
@@ -84,6 +85,9 @@ export function createApp({
     response.setHeader('Content-Security-Policy', "default-src 'self'; base-uri 'none'; frame-ancestors 'none'; object-src 'none'; form-action 'self'");
     try {
       const path = new URL(request.url, 'http://localhost').pathname;
+      if (request.method === 'GET' && path === '/api/ai/status') {
+        return json(response, 200, modelApi.status());
+      }
       if (request.method === 'GET' || request.method === 'HEAD') {
         const asset = serveWeb && webFiles.get(path);
         if (asset) {
@@ -110,16 +114,30 @@ export function createApp({
         throw new InputError('Запрос отклонён.', 403);
       }
       const body = reading ? null : await readBody(request);
+      let chat;
+      if (path === '/api/chat') {
+        const content = typeof body.content === 'string' ? body.content.trim() : '';
+        if (!content || content.length > 2000) throw new InputError('Введите сообщение длиной от 1 до 2 000 символов.');
+        const cancellation = new AbortController();
+        const cancel = () => cancellation.abort();
+        response.once('close', cancel);
+        try {
+          chat = await prepareAgentChat(content, modelApi, cancellation.signal);
+        } finally {
+          response.removeListener('close', cancel);
+        }
+        if (cancellation.signal.aborted) return;
+      }
       const id = request.headers.cookie?.split(/;\s*/u).find(part => part.startsWith(`${cookieName}=`))?.slice(cookieName.length + 1);
       const session = store.open(id);
-      // All operations after reading the body are synchronous: two requests cannot interleave their commits.
+      // Model I/O finishes before opening the session. Session commits remain synchronous.
       let state = session.state;
       if (!reading && path === '/api/session') {
         const index = body.profileIndex ?? state.profileIndex;
         if (!Number.isInteger(index) || index < 0 || index >= dataset.profiles.length) throw new InputError('Такого демо-профиля нет.');
         state = newSession(dataset, index);
       }
-      const { http = 200, ...result } = reading ? {} : handleMutation(path, state, body, now, dataset);
+      const { http = 200, ...result } = reading ? {} : handleMutation(path, state, body, now, dataset, chat);
       if (!reading || session.fresh) store.save(session.id, state);
       if (session.fresh) {
         response.setHeader('Set-Cookie', `${cookieName}=${session.id}; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000`);
@@ -137,7 +155,7 @@ export function createApp({
 if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {
   const host = process.env.HOST ?? '127.0.0.1';
   const port = Number(process.env.PORT ?? 3000);
-  createApp({ serveWeb: !process.argv.includes('--api-only') }).listen(port, host, function () {
+  createApp({ serveWeb: !process.argv.includes('--api-only'), modelApi: createModelApi() }).listen(port, host, function () {
     console.log(`FinPilot: http://${host}:${this.address().port}`);
   });
 }

@@ -1,4 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { explainFinancialResult, FinancialError } from './analytics/index.mjs';
+import { runReadOnlyTool, summarizeAnalysis } from './agent-tools.mjs';
 import { BankError, DOC, STATUS, decimal, documentRow, dottedDay, fields, mask, minor, money, normalize, record, shiftDay } from './mock-bank.mjs';
 import { prompts } from '../public/shared.js';
 
@@ -67,6 +69,11 @@ function bounds(text, today) {
   if (/прошл[а-я]* недел/u.test(text)) {
     const weekday = (new Date(`${today}T00:00:00Z`).getUTCDay() + 6) % 7;
     return [shiftDay(today, -weekday - 7), shiftDay(today, -weekday - 1)];
+  }
+  if (/прошл[а-я]* месяц/u.test(text)) {
+    const first = `${today.slice(0, 7)}-01`;
+    const previousEnd = shiftDay(first, -1);
+    return [`${previousEnd.slice(0, 7)}-01`, previousEnd];
   }
   const days = Number(text.match(/(\d{1,2})\s*(?:дней|дня|день)/u)?.[1] ?? (/недел/u.test(text) ? 7 : /месяц/u.test(text) ? 30 : 0));
   return days ? [shiftDay(today, 1 - days), today] : [];
@@ -213,7 +220,7 @@ function showDocument(context, row, { repeat = false, explanation = [] } = {}) {
   });
 }
 
-function lookup(context, text, { repeat = false, follow = false, preferred = false } = {}) {
+function lookup(context, text, { repeat = false, follow = false, preferred = false, readOnly = false } = {}) {
   const { bank, state, start, dataset } = context;
   const [dateFrom, dateTo] = bounds(text, dataset.today);
   const old = follow ? state.context.search ?? {} : {};
@@ -228,7 +235,7 @@ function lookup(context, text, { repeat = false, follow = false, preferred = fal
   const filter = {
     ...old, ...(dateFrom && { dateFrom, dateTo }), ...(amount && { amount: amount.value }), ...(suffix && { suffix }),
     ...(explicit && { number: explicit }), ...((quoted || purpose || name) && { query: quoted ?? purpose ?? name }),
-    repeat: follow ? Boolean(old.repeat) : repeat,
+    repeat: !readOnly && (follow ? Boolean(old.repeat) : repeat),
     preferred: follow ? Boolean(old.preferred) : preferred,
   };
   state.context.search = filter;
@@ -408,8 +415,9 @@ export function answer(state, bank, dataset, now, input) {
   addMessage(state, 'user', input);
   if (/(?:^|\s)почему|объясни|на основании чего/u.test(text)) {
     if (!state.explanation) return addMessage(state, 'assistant', 'Пока нет результата для объяснения. Запросите баланс, поиск или прогноз.');
-    const { reason, facts, assumptions, trace } = state.explanation;
-    return addMessage(state, 'assistant', `Пояснение: ${reason}`, { facts, assumptions, trace });
+    const { reason, facts, assumptions, trace, analytics } = state.explanation;
+    const details = analytics ? [...new Set([...explainFinancialResult(analytics).summary, ...facts])] : facts;
+    return addMessage(state, 'assistant', `Пояснение: ${reason}`, { facts: details, assumptions, trace });
   }
   try {
     if (/^(?:нет(?:[.!?, ]|$)|отмена(?:[.!?, ]|$)|отмени(?:[.!?, ]|$)|не отправляй(?:[.!?, ]|$)|не надо(?:[.!?, ]|$)|я передумал[а]?)/u.test(text)) {
@@ -471,5 +479,94 @@ export function answer(state, bank, dataset, now, input) {
       facts: [`Не завершён шаг «${labels[error.operation]}»; HTTP ${error.status}.`],
       suggestions: [retry ? prompt('Повторить подготовку', 'Повтори подготовку') : prompt('Повторить запрос', input), prompts.transactions],
     });
+  }
+}
+
+const legacyReadTools = new Set(['bank_balance', 'find_transactions', 'financial_forecast']);
+
+export function answerModelQuery(state, bank, dataset, now, chat) {
+  const { input, selection, projected, forced, unavailable, mode } = chat;
+  const fallback = projected.names.length === 1 &&
+      (projected.simulation || mode === 'hybrid' || (mode === 'local' && !legacyReadTools.has(projected.names[0])))
+    ? { name: projected.names[0], arguments: {} } : undefined;
+  const tool = selection ?? (mode === 'llm' ? undefined : fallback);
+  const notice = unavailable ? 'Модель не выбрала действие или недоступна.' : '';
+  if (!tool && !forced && !projected.simulation && !unavailable) {
+    return answer(state, bank, dataset, now, input);
+  }
+  const start = state.audit.length;
+  addMessage(state, 'user', forced || /смс|otp|код/iu.test(input) ? 'Запрос аналитики' : input);
+  const context = { state, start, bank, dataset, now };
+  const localNotice = reply => {
+    if (notice) reply.text = `${notice} Ответ локальной логики. ${reply.text}`;
+    return reply;
+  };
+  if (!tool) {
+    return explainable(state, start, [notice, projected.simulation
+      ? 'Уточните, что моделировать: дополнительный расход или поступление.'
+      : 'Можно использовать обычные банковские команды или проверить настройки AI.'].filter(Boolean).join(' '));
+  }
+  const text = normalize(input);
+  const suffix = accountSuffix(text);
+  const amount = amountIn(text);
+  if (/^simulate_/u.test(tool.name) && !(amount?.value > 0)) {
+    return invalidAmount(context);
+  }
+  try {
+    const previous = state.context.financialAnalysis;
+    const followTools = ['simulate_expense', 'simulate_income', 'get_financial_risks', 'calculate_safe_spending'];
+    const follow = followTools.includes(tool.name) && previous?.asOf === dataset.today ? previous : undefined;
+    const explicitHorizon = projected.period || /\d+\s*(?:дней|дня|день)/u.test(text);
+    const days = projected.period === 'month-end' ? 'month-end'
+      : explicitHorizon ? forecastDays(text, dataset.today) : follow?.days ?? forecastDays(text, dataset.today);
+    const carry = !suffix && follow?.scenario && ['get_financial_risks', 'calculate_safe_spending'].includes(tool.name);
+    const result = runReadOnlyTool(tool, {
+      bank, asOf: dataset.today, tool: tool.name, scenario: carry ? follow.scenario : undefined,
+      selectAccount(accounts) {
+        if (!suffix) return accounts.includes(follow?.accountId) ? follow.accountId : undefined;
+        const candidates = [...new Set(accounts)].filter(account => suffixMatches(account, suffix));
+        return candidates.length === 1 ? candidates[0] : null;
+      },
+      days,
+      date: /завтра/u.test(text) ? shiftDay(dataset.today, 1) : dataset.today,
+      amount: amount?.value,
+      amountCurrency: amount?.currency.toUpperCase(),
+      balance: () => showBalance(context, text),
+      find: () => lookup(context, text, {
+        follow: /^(?:а |только |теперь )/u.test(text) && Boolean(state.context.search), readOnly: true,
+      }),
+    });
+    if (legacyReadTools.has(tool.name) && tool.name !== 'financial_forecast') return localNotice(result);
+    const analysis = summarizeAnalysis(tool.name, result);
+    if (carry) analysis.facts.unshift('Расчёт учитывает предыдущую гипотетическую операцию.');
+    const projection = result.modified ?? result.forecast;
+    if (['financial_forecast', 'simulate_expense', 'simulate_income'].includes(tool.name) && projection) {
+      state.context.financialAnalysis = {
+        asOf: dataset.today, days: projection.horizon,
+        accountId: projection.accountIds.length === 1 ? projection.accountIds[0] : undefined,
+        scenario: result.operations?.[0]?.operation,
+      };
+    }
+    const reply = explainable(state, start, [
+      notice && `${notice} Расчёт выполнен локально.`, ...analysis.facts,
+    ].filter(Boolean).join(' '), {
+      facts: analysis.facts, assumptions: analysis.assumptions,
+    });
+    if (analysis.explanation) state.explanation.analytics = analysis.explanation;
+    if (analysis.chart) reply.analytics = { tool: tool.name, currency: analysis.currency, daily: analysis.chart };
+    return reply;
+  } catch (error) {
+    if (error instanceof FinancialError) {
+      const messages = {
+        ACCOUNT_REQUIRED: 'Укажите последние восемь символов одного счёта из профиля.',
+        MISSING_BALANCE: 'Нет подтверждённого остатка для этой оценки.',
+        CURRENCY_REQUIRED: 'Укажите один счёт, чтобы выбрать валюту для расчёта.',
+        OUTSIDE_HORIZON: 'Дата операции выходит за период прогноза.',
+        CURRENCY_MISMATCH: 'Валюта суммы должна совпадать с валютой выбранного счёта.',
+      };
+      return explainable(state, start, messages[error.code] ?? 'Не удалось рассчитать результат с доступными данными и параметрами.');
+    }
+    if (!(error instanceof BankError)) throw error;
+    return explainable(state, start, explainBankFailure(error));
   }
 }
