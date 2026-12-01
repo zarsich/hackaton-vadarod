@@ -18,6 +18,7 @@ const base=dirname(fileURLToPath(import.meta.url)),publicDir=resolve(base,'publi
 const isLocalModelTest=()=>process.env.SALDO_PROVIDER==='openai-compatible' && process.env.SALDO_LOCAL_MODEL_TEST==='1';
 export function makeServer(dbPath=process.env.SALDO_DB||resolve(base,'.runtime/saldo.sqlite')){
   const localModelTest=isLocalModelTest();
+  if(process.env.SALDO_SYNTHETIC_AGENT==='1'&&!localModelTest)throw Error('Synthetic Agent requires the isolated local model workspace');
   const clients=localModelTest?{[localModelClient.profile.id]:localModelClient}:fixtures;
   if(localModelTest)dbPath=':memory:';
   if(dbPath!==':memory:')mkdirSync(dirname(dbPath),{recursive:true});
@@ -87,7 +88,10 @@ export function makeServer(dbPath=process.env.SALDO_DB||resolve(base,'.runtime/s
       const raw=Buffer.concat(chunks).toString('utf8');
       let body;try{body=JSON.parse(raw);}catch{requireThat(false,'Проверьте формат запроса.');}
       requireThat(body && typeof body==='object','Некорректный запрос.');
-      if(url.pathname==='/api/sources/preview'&&body.mode==='api')body.records=await fetchSource(body.source,client.profile.id);
+      if(url.pathname==='/api/sources/preview'&&body.mode==='api'){
+        requireThat(!localModelTest||process.env.SALDO_SYNTHETIC_AGENT!=='1','В Synthetic Agent доступны только локальные демо-источники.',403);
+        body.records=await fetchSource(body.source,client.profile.id);
+      }
       const chat=url.pathname==='/api/chat';
       if(chat)requireThat(typeof body.text==='string'&&body.text.trim()&&body.text.length<=2000&&typeof body.requestId==='string'&&body.requestId.length<=80,'Введите сообщение длиной до 2000 символов.');
       let model=null;

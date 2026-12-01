@@ -62,7 +62,7 @@ function readAmount(text, previous) {
 }
 
 function readDates(text, asOf, previous) {
-  const moved = /перен(?:ес|осу|ести|осим|осить)\p{L}*.{0,32}\sна\s+(?:одну\s+)?неделю(?!\p{L})/u.test(text);
+  const moved = /перен(?:ес|ос|ести)\p{L}*.{0,32}\s(?:еще\s+)?на\s+(?:одну\s+)?неделю(?!\p{L})/u.test(text);
   if (moved) return { date: previous?.date ? shiftDay(previous.date, 7) : null };
   const horizon = /(?:до|к)\s+конца\s+месяца(?!\p{L})/u;
   if (horizon.test(text)) return { ...readDates(text.replace(horizon, ''), asOf, previous), endDate: monthEnd(asOf) };

@@ -23,7 +23,7 @@ const rules = [
   ['compare_scenarios', /сравн.{0,25}сценар|сценар.{0,25}сравн|compare scenarios/u],
   ['detect_recurring_payments', /регуляр|повторяющ|recurring/u],
   ['get_financial_risks', /кассов.{0,10}разрыв|дефицит|финансов.{0,10}риск|cash gap/u],
-  ['analyze_expenses', /(?:структур|анализ|крупнейш).{0,15}расход|expense breakdown/u],
+  ['analyze_expenses', /(?:структур|анализ|крупнейш).{0,15}расход|расход.{0,24}крупн|крупн.{0,16}расход|expense breakdown/u],
   ['financial_forecast', /дневн.{0,15}прогноз|прогноз.{0,22}(?:недел|по дням|денежн|на месяц)|ежедневн.{0,15}остат|cash.?flow/u],
 ];
 

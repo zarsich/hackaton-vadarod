@@ -5,12 +5,15 @@ import {bank,unpack,money,event,asOf,amounts} from './bank.mjs';
 import {validateView} from './workspace.mjs';
 import {FinancialError} from './src/analytics/index.mjs';
 import {explainAnalysis,paymentRisk,projectAnalysis,runAnalysis} from './src/saldo-analysis.mjs';
-import {consultModel} from './src/chat-model.mjs';
+import {consultModel,syntheticAgentEnabled} from './src/chat-model.mjs';
+import {localModelClient} from './src/local-model-fixtures.mjs';
 import {monthEnd,shiftDay} from './src/analytics/shared.mjs';
 import {parseDateRange} from './src/chat-dates.mjs';
 import {parseScenarioLanguage} from './src/scenario-language.mjs';
 import {resolveFinancialTurn} from './src/chat-context.mjs';
-import {analyzeFinancialTurn,describeFinancialTurn,explainFinancialQuestion} from './src/chat-finance.mjs';
+import {alternateAccount,analyzeFinancialTurn,describeFinancialTurn,explainFinancialQuestion,projectionContent} from './src/chat-finance.mjs';
+import {conversationIntent,describeAnalysisContent,financeStamp,guidance} from './src/conversation.mjs';
+import {localReadPlan,runReadPlan} from './src/conversation-tools.mjs';
 
 export const staffColumns=templates.find(t=>t.key==='staff').columns;
 const norm=s=>s.toLowerCase().replace(/ё/g,'е').replace(/[«»"“”]/g,'').trim();
@@ -29,6 +32,7 @@ const modelWords=new Set((
   'поступление поступит поступлений смоделируй моделируй сценарий сценарии сравни сравнить '+
   'финансовый финансовые финансовых запас ликвидности насколько оценишь оцени посчитай рассчитай '+
   'обоснуй вывод обосновать объясни причину баланс остаток остатки доступно денег средства '+
+  'источник источники остаткам расходы обязательство обязательства обязательств регулярные регулярный проанализируй '+
   'хватит изменение меняться прогноз дневной кассовый разрыв дефицит лимит максимум безопасный '+
   'найди искать покажи платеж платежи платежка операции операцию последнюю последний поставщику '+
   'контрагенту назначение реквизиты платежа переведи перевод перекинь перечисли оплати оплатить '+
@@ -53,6 +57,9 @@ const analyticIntents=new Set([
 ]);
 const crmRequest=/^(?:рассчитай\s+)?сценарий\s+с\s+(?:потенциальной\s+)?выручкой\s+(?:crm|bitrix24|битрикс24)(?:\s|$)/u;
 const retryRequest=/^(повтори запрос|попробуй снова|retry)[.!]?$/i;
+const localActions=['explain','ask','run','cancel','alternative','projection','clarify'];
+const expensesFollowup=(text,session)=>session?.messages.findLast(m=>m.role==='assistant'&&m.toolEvidence)?.toolEvidence.type==='expenses'&&
+  /^(?:а|теперь|тогда)\s+(?:за|в)\s/u.test(text)&&Boolean(parseDateRange(text,asOf).dateFrom);
 
 function classify(s) {
   if (/почему|объясни|основани|why|explain/.test(s)) return 'why';
@@ -89,11 +96,13 @@ function paymentPurpose(text) {
 export async function interpretIntent(text,client,session,state,localModelTest=false) {
   text=stripModelCommand(text);
   const s=norm(text);
-  if(crmRequest.test(s)||businessCommand(text,state,session))return null;
+  const conversation=conversationIntent(s);
+  if(crmRequest.test(s)||businessCommand(text,state,session)||localReadPlan(s,conversation)||expensesFollowup(s,session)||
+      conversation&&conversation!=='greeting'&&conversation!=='evidence'||conversation==='evidence'&&!session?.financialScenario)return null;
   const previous=session?.financialScenario;
   if(previous){
     const local=resolveFinancialTurn({text:s,previous,patch:parseScenarioLanguage(s,{asOf,previous}),localIntent:classify(s),asOf});
-    if(['explain','ask','run','cancel'].includes(local?.action))return null;
+    if(localActions.includes(local?.action))return null;
   }
   const parties={};
   const matched=matchParty(s,client.counterparties);
@@ -128,7 +137,14 @@ export async function interpretIntent(text,client,session,state,localModelTest=f
     previousTask:session?.financialScenario?.intent??session?.retryModel?.intent
       ??(session?.lastLookup?'search':session?.lastScenario?'simulation':undefined)
   };
-  return consultModel({message,asOf,context},parties,localModelTest);
+  const summarize=client===localModelClient&&syntheticAgentEnabled(localModelTest)?plan=>{
+    const isolated=structuredClone(state);
+    const ctx={client,state:isolated,sid:null};
+    const root='/api/v1/clients/'+client.profile.id;
+    return runReadPlan(plan,{ctx,text:s,root,get:path=>bank(ctx,'GET',path)})
+      .map(({tool,error,partial})=>({tool,available:!error,partial:Boolean(partial)}));
+  }:undefined;
+  return consultModel({message,asOf,context},parties,localModelTest,summarize);
 }
 function amountIn(s,party) {
   const clean=(party?s.replaceAll(party.unp,''):s).replace(/(?:№|#)\s*\d+|\d{2}\.\d{2}\.\d{4}|\d{4}-\d{2}-\d{2}/g,'').split(/назначение|за что/)[0];
@@ -165,7 +181,8 @@ export function runAgent(ctx,session,input,expected,model) {
   const get=path=>call('GET',path);
   const answer=(content,reason,card)=>{
     session.reason=reason;
-    return {role:'assistant',content,reason,card,trace:[...ctx.trace]};
+    const evidence=['analysis','businessReport','businessQuery','balance','forecast','found'].includes(card?.kind);
+    return {role:'assistant',content,reason,card,trace:[...ctx.trace],...(evidence&&{toolEvidence:{type:card.kind,text:reason}})};
   };
   const pending=session.pending;
   if(no.test(s)&&(session.businessEntry||session.businessNaming)&&!pending){
@@ -174,7 +191,9 @@ export function runAgent(ctx,session,input,expected,model) {
   }
   const previous=session.financialScenario;
   const retry=retryRequest.test(s);
-  const businessTask=!retry&&businessCommand(text,state,session);
+  const conversation=conversationIntent(s);
+  const localPlan=localReadPlan(s,conversation);
+  const businessTask=!retry&&!localPlan&&businessCommand(text,state,session);
   const localIntent=classify(s);
   const patch=parseScenarioLanguage(s,{asOf,previous});
   const relatedConfirmation=pending&&String(ctx.confirmationTarget??'')===String(pending.id);
@@ -218,6 +237,27 @@ export function runAgent(ctx,session,input,expected,model) {
     return answer(previous.question??explainFinancialQuestion(previous,s)??'Сначала завершите расчёт.',
       'Основание сохранено в текущем сценарии.');
   }
+  if(turn?.action==='clarify')return answer(turn.question,'Текущий сценарий сохранён.');
+  if(turn?.action==='alternative'){
+    const stamp=financeStamp(client,state);
+    try {
+      const reusable=previous.result&&previous.snapshotStamp===stamp&&
+        (previous.accountStrategy!=='specific'||previous.fullAccountComparison);
+      const scenario=reusable?previous:{...previous,accountStrategy:'all',accountOrdinal:null,accountHint:null};
+      const result=reusable?previous.result:analyzeFinancialTurn(get,root,scenario,state);
+      const current=previous.selectedAccount??(previous.accountStrategy==='specific'?previous.result?.accountComparisons[0]?.accountId:undefined);
+      const alternative=alternateAccount(result,current);
+      const display=describeFinancialTurn(scenario,result);
+      session.financialScenario={...scenario,result,snapshotStamp:stamp,fullAccountComparison:true,
+        ...(alternative.account&&{selectedAccount:alternative.account,accountStrategy:'specific',
+          accountOrdinal:client.profile.accounts.indexOf(alternative.account)+1,accountHint:null}),
+        answer:{reason:display.reason,why:display.why}};
+      return answer(alternative.content,reusable?'Использован сохранённый расчёт. '+display.reason:display.reason,display.card);
+    }catch(error){
+      if(!(error instanceof FinancialError)&&!Number.isInteger(error.status))throw error;
+      return answer('Не удалось проверить альтернативные счета. Повторите расчёт.','Доступные данные не подтверждены.');
+    }
+  }
   if(turn?.action==='ask') {
     session.financialScenario={...(previous?.goal===turn.scenario.goal&&{result:previous.result,answer:previous.answer}),
       ...turn.scenario,question:turn.question};
@@ -225,19 +265,33 @@ export function runAgent(ctx,session,input,expected,model) {
     session.slots=null;
     return answer(turn.question,'Для расчёта нужно уточнить указанный параметр.');
   }
-  if(turn?.action==='run') {
+  if(turn?.action==='run'||turn?.action==='projection') {
     const {result:oldResult,answer:oldAnswer,...scenario}=turn.scenario;
     session.financialScenario=scenario;
     session.analysisRequest=null;
     session.slots=null;
     try {
       const forecastStarted=performance.now(),bankBefore=ctx.timing?.bank??0;
-      const result=analyzeFinancialTurn(get,root,scenario,state);
+      const result=analyzeFinancialTurn(get,root,{...scenario,showProjection:turn.action==='projection'},state);
       if(ctx.timing)ctx.timing.finance=Math.max(0,performance.now()-forecastStarted-(ctx.timing.bank-bankBefore));
       const displayStarted=performance.now();
       const display=describeFinancialTurn(scenario,result);
       if(ctx.timing)ctx.timing.response=performance.now()-displayStarted;
-      session.financialScenario={...scenario,result,answer:{reason:display.reason,why:display.why}};
+      const {amountMinor,currency,date,endDate,accountStrategy,accountHint,accountOrdinal,goal,intent}=scenario;
+      const initialPlan=previous?.goal===goal?previous.initialPlan:undefined;
+      session.financialScenario={...scenario,result,snapshotStamp:financeStamp(client,state),
+        ...(intent==='purchase'&&{initialPlan:initialPlan??{amountMinor,currency,date,endDate,accountStrategy,accountHint,accountOrdinal,goal,intent}}),
+        answer:{reason:display.reason,why:display.why}};
+      if(turn.action==='projection'){
+        const content=projectionContent(result,turn.variant);
+        const row=result.accountComparisons.length===1&&!result.unavailableAccounts.length?result.accountComparisons[0]:null;
+        const baseline=result.aggregate?.withoutPurchase??row?.baselineFinalBalance;
+        const active=result.aggregate?.final??row?.finalBalance;
+        display.card.projection={variant:turn.variant,baseline,active,currency};
+        session.financialScenario.projectionVariant=turn.variant;
+        session.financialScenario.answer={why:content,reason:content};
+        return answer(content,display.reason,display.card);
+      }
       return answer(display.content,display.reason,display.card);
     } catch(error) {
       if(!(error instanceof FinancialError)&&!Number.isInteger(error.status))throw error;
@@ -325,7 +379,7 @@ export function runAgent(ctx,session,input,expected,model) {
   if(retry&&session.retry){
     text=session.retry;s=norm(text);model=session.retryModel;
   }
-  const business=businessTask||businessCommand(text,state,session);
+  const business=businessTask||!localPlan&&businessCommand(text,state,session);
   if(business&&session.financialScenario){
     session.financialReturn=session.financialScenario;
     session.financialScenario=null;
@@ -341,7 +395,33 @@ export function runAgent(ctx,session,input,expected,model) {
     });
   }
   const local=business==='create'?'view':classify(s);
+  const contextualExpenses=expensesFollowup(s,session);
+  const guidanceText=guidance(conversation,session);
+  if(guidanceText)return answer(guidanceText,'Справка по возможностям Saldo.');
+  if(conversation==='evidence'){
+    const past=session.messages.findLast(m=>m.role==='assistant'&&m.toolEvidence);
+    return answer(past?.toolEvidence?.text??'Пока нет сохранённого результата с источниками. Сначала запросите расчёт или сводку.',
+      'Использованы сведения из предыдущего ответа.');
+  }
+  const plan=localPlan??(!business&&!['pay','repeat','view','why'].includes(local)&&model?.plan);
+  if(plan){
+    if(session.financialScenario){session.financialReturn=session.financialScenario;session.financialScenario=null;}
+    if(pending?.kind==='payment')session.confirmFromCard=pending.id;
+    const results=runReadPlan(plan,{ctx,text:s,get,root});
+    const ordered=model?.phrasing?.order.length===results.length?
+      model.phrasing.order.map(tool=>results.find(result=>result.tool===tool)):results;
+    const content=(ordered.every(Boolean)?ordered:results).map(result=>result.text??(result.error==='TIME_BUDGET'?
+      'Достигнут предел времени расчёта.':'Один из источников временно недоступен.')).join(' ');
+    const evidence=results.map(result=>result.evidence).filter(Boolean).join(' ');
+    const note=results.some(result=>result.partial)?' Часть данных недоступна или неполна.':'';
+    const next=model?.phrasing?.style==='next'&&results.some(row=>row.tool==='cashflow_risk')?
+      ' Можно уточнить источники расчёта или проверить отдельный счёт.':'';
+    return {...answer(content+note+next,evidence||'По доступным результатам инструментов.'),toolEvidence:{type:'plan',
+      text:(evidence||'Источники не вернули проверяемых результатов.')+note,
+      steps:results.map(({tool,error,partial})=>({tool,error,partial}))}};
+  }
   let intent=model?.intent&&!['unknown','followup'].includes(model.intent)?model.intent:local;
+  if(contextualExpenses)intent='analyze_expenses';
   if(local==='why'||business==='create')intent=local;
   if(purposeAnswer(s,session))intent=session.slots.intent;
   const explicitTask=local!=='unknown'&&local!=='search';
@@ -362,8 +442,8 @@ export function runAgent(ctx,session,input,expected,model) {
   );
   const datesFromModel=model?.dateFrom||model?.dateTo
     ?{dateFrom:model.dateFrom,dateTo:model.dateTo}:null;
-  const historySummary=intent==='analyze_expenses'&&(dateHint||datesFromModel)&&
-    !/(?:анализ|структур|разбивк|сравни|крупнейш|категори)/u.test(s);
+  const historySummary=intent==='analyze_expenses'&&!contextualExpenses&&(dateHint||datesFromModel)&&
+    !/(?:анализ|структур|разбивк|сравни|крупн|категори)/u.test(s);
   if(historySummary)intent='search';
   if(dateFollowup&&['unknown','search'].includes(intent))intent=session.lastLookup.intent;
   const analysis=business==='create'?{names:[]}:projectAnalysis(s);
@@ -387,6 +467,7 @@ export function runAgent(ctx,session,input,expected,model) {
         'В одном сценарии можно смоделировать одну дополнительную операцию.');
     }
     const name=analyticIntents.has(intent)?intent:names[0];
+    if(session.financialScenario){session.financialReturn=session.financialScenario;session.financialScenario=null;}
     session.retry=query;
     session.retryModel={...model,intent:name};
     session.analysisRequest=null;
@@ -400,8 +481,11 @@ export function runAgent(ctx,session,input,expected,model) {
       });
       if(nextScenario||name==='financial_forecast'||name==='compare_scenarios')session.lastScenario=nextScenario??null;
       const {title,rows,daily,explanation}=explainAnalysis(name,result);
-      return answer(title+'.',rows.map(([label,value])=>`${label}: ${value}.`).join(' ')+' '+explanation,
-        {kind:'analysis',title,rows,daily,explanation});
+      const summary=describeAnalysisContent(name,result)??title+'.';
+      const reason=rows.map(([label,value])=>`${label}: ${value}.`).join(' ')+' '+explanation;
+      return {...answer(summary,reason,{kind:'analysis',title,rows,daily,explanation}),
+        toolEvidence:{type:name==='analyze_expenses'?'expenses':'analysis',text:name==='analyze_expenses'?
+          'Банк: исполненные расходные операции за '+result.current.startDate+' — '+result.current.endDate+'. '+explanation:reason}};
     }catch(error){
       if(!(error instanceof FinancialError))throw error;
       if(['ACCOUNT_REQUIRED','UNKNOWN_ACCOUNT','AMOUNT_REQUIRED'].includes(error.code))session.analysisRequest={text:query.slice(0,2000),code:error.code};
@@ -425,9 +509,12 @@ export function runAgent(ctx,session,input,expected,model) {
   session.retry=text;
   session.retryModel={...model,intent};
   if(intent==='unknown'){
+    if(/финанс|деньг|денег|ликвидност/u.test(s))return answer(
+      'Могу найти операции и рассчитать остатки. Что важнее выяснить: сколько доступно сейчас, на что ушли деньги за период или хватит ли средств на обязательства?',
+      'Нужно уточнить финансовую задачу.');
     const greeting=/^(?:привет|здравствуй(?:те)?|добрый (?:день|вечер)|доброе утро)[\s!.,]*$/u.test(s);
     const start=greeting?'Здравствуйте! ':'Уточните, что хотите узнать или сделать. ';
-    return answer(model?.reply||start+'Могу найти операции, показать остатки или оценить расходы. Например: «Сколько денег доступно?», «Покажи платежи за ноябрь» или «Хватит ли 500 BYN на покупку завтра?».',
+    return answer(start+'Могу найти операции, показать остатки или оценить расходы. Например: «Сколько денег доступно?», «Покажи платежи за ноябрь» или «Хватит ли 500 BYN на покупку завтра?».',
       'Для этого сообщения не определена операция или финансовый расчёт.');
   }
   if(pending&&['repeat','pay','view'].includes(intent))closePending(state,session);
@@ -462,7 +549,7 @@ export function runAgent(ctx,session,input,expected,model) {
     const docs=get(`${root}/documents?statusId=17041&dateFrom=${previousStart}&dateTo=${previousEnd}&limit=100`).documents.map(unpack);
     if(!docs.length)return answer('Известный остаток — '+moneyText(total)+'. Истории за прошлый месяц недостаточно для прогноза.',facts+' В истории нет исполненных документов за прошлый месяц.');
     const spend=docs.reduce((n,x)=>n+amounts(x.amount),0)/100;
-    const explanation=facts+' За прошлый месяц исполнено '+docs.length+' платежей на '+moneyText(spend)+'. Допущение: расходы текущего месяца повторят прошлые, поступления равны нулю. График будущих платежей отсутствует. Уже принятые в симуляции документы зарезервированы отдельно.';
+    const explanation=facts+' Метод — историческая оценка. За прошлый месяц исполнено '+docs.length+' платежей на '+moneyText(spend)+'. Допущение: расходы текущего месяца повторят прошлые, поступления равны нулю. Реестры и конкретные сценарные расходы здесь не учитываются. Уже принятые в симуляции документы зарезервированы отдельно.';
     return answer('Если повторятся расходы прошлого месяца, '+(total>=spend?'средств на известных счетах хватит.':'возникнет дефицит средств.')+gap,explanation,{kind:'forecast',total,spend,left:(amounts(total)-amounts(spend))/100});
   }
   const parties=get(root+'/counterparties').counterparties;
