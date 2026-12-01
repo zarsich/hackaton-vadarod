@@ -85,3 +85,18 @@ test('Ranking accounts uses projected reserves and preserves a known obligation 
   assert.equal(large.deficitDate, '2026-12-08');
   assert.equal(result.accountComparisons.find(account => account.accountId === 'stable').maximumSpend, 400000);
 });
+
+test('Moving a purchase across a known expense changes the purchase-day balance, not the monthly total',()=>{
+  const account={id:'account',clientId:'company',currency:'BYN',balance:2000000,availableBalance:2000000};
+  const data=normalizeFinancialData({clientId:'company',asOf:'2026-12-01',accounts:[account],
+    obligations:[{id:'dated-expense',clientId:'company',accountId:account.id,currency:'BYN',
+      direction:'out',amount:300000,date:'2026-12-05',status:'scheduled'}]});
+  const first=compareAccounts({...scenario,data}).accountComparisons[0];
+  const moved=compareAccounts({...scenario,data,date:'2026-12-10'}).accountComparisons[0];
+  assert.equal(first.afterPurchase,800000);
+  assert.equal(moved.afterPurchase,500000);
+  assert.equal(first.finalBalance,500000);
+  assert.equal(moved.finalBalance,first.finalBalance);
+  assert.equal(moved.baselineCashflows,1);
+  assert.equal(moved.daily.find(point=>point.date==='2026-12-05').balance,1700000);
+});

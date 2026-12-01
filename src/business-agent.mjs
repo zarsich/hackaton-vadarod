@@ -2,35 +2,75 @@ import {randomUUID} from 'node:crypto';
 import {asOf,bank,event,money,amounts} from '../bank.mjs';
 import {catalog,cents,demoSource,materialize,normalized,templateFor,validateCells,validDay,matchesFilter,ensureNewTitle} from './business-sources.mjs';
 import {shiftDay} from './analytics/shared.mjs';
+import {extractCells,resolveTitle} from './workspace-language.mjs';
+import {orderRows,selectionEdit} from './workspace-query.mjs';
+import {changeView} from '../workspace.mjs';
 
 const aliases={bitrix:/битрикс|bitrix|\bcrm\b|сделк/iu,onec:/1[сc]|\berp\b/iu,bi:/\bbi\b|план.факт/iu};
 const quoted=text=>text.match(/[«“"]([^»”"]+)[»”"]/)?.[1];
 const format=n=>money(n/100)+' BYN';
 const sourceKey=text=>Object.keys(aliases).find(k=>aliases[k].test(text));
 const create=/созда[йть]|создай|заведи|хочу (?:вести|видеть|управлять|учитывать|отслеживать)|начать вести|настро[йи]|create|manage/iu;
-const read=/покаж|сколько|сумм|посчитай|список|найди|выборк|открой|какие|что (?:у нас |есть )?в |проанализируй|show|count|list/iu;
+const read=/^(?:(?:можешь|можно|пожалуйста)\s+)?(?:покаж|показать|сколько|суммируй|сумма по|посчитай|список|найди|выборк|открой|какие|что (?:у (?:нас|меня) |есть )?в |проанализируй|show|count|list)/iu;
+const refine=/^(?:оставь только|добавь (?:еще )?условие|отсортируй|сортируй|покажи обновленную выборку)/u;
+const rowCommand=/^(?:добавь|запиши|внеси|add)\s/iu;
+const rowCorrection=/^(?:поставщик тот же|(?:поменяй|измени|исправь)\s|ответственн\S*\s+оставь|добавь срок)/u;
+const listViews=/^(?:покажи|открой|перечисли|какие|список)\s+(?:(?:мои|все|есть|доступные)\s+)*(?:таблиц\p{L}*|представлен\p{L}*)[.!?]*$/u;
+const nameReply=/^(?:назови(?: его| ее)?|название)\s+/u;
+const unsupported=/^(?:удали|переименуй|измени фильтр)\s+(?:таблиц|представлен|фильтр)/u;
 export function businessCommand(text,state,session){
   const s=normalized(text);
   if(/^(?:почему|объясни|why|explain)/u.test(s))return null;
   if(/сводк\S*\s+(?:по\s+)?бизнес|обзор бизнес|business brief|хватит.*(?:по счетам из|из 1[сc]|по календарю)/iu.test(s))return 'brief';
   if(/^(?:подключи|подключить|connect)\s/iu.test(s))return 'connect';
-  if(/^(?:сохрани|сохранить|закрепи|save)\s.*(?:выборк|представлен|фильтр|view)/iu.test(s))return 'save';
+  if(/^(?:сохрани|сохранить|закрепи|save)\s+(?:как\s+|.*(?:выборк|представлен|фильтр|view))/iu.test(s)||session?.businessNaming&&nameReply.test(s))return 'save';
+  if(unsupported.test(s))return 'unsupported';
+  if(listViews.test(s))return 'list';
+  if(session?.lastQuery&&refine.test(s))return 'refine';
   if(/^(?:добавь|добавить|add)\s+(?:новую?\s+)?(?:колонк|поле|столбец|column)/iu.test(s))return 'extend';
-  if(/^(?:добавь|запиши|внеси|add)\s/iu.test(s)&&(/запись|строк|сотрудник|обязательств|заказ|\sв\s|row/iu.test(s)))return 'row';
-  const subject=sourceKey(text)||templateFor(text)||/таблиц|представлен|доск|календар|view|board/i.test(text)||
-    state?.views.some(v=>s.includes(normalized(v.title)));
+  if(/^(?:удали|убери)\s+(?:запись|строку)/u.test(s))return 'removeRow';
+  if(/^(?:измени|исправь|обнови)\s+(?:запись|строку)/u.test(s))return 'updateRow';
+  const named=resolveTitle(text,state?.views??[]);
+  if(rowCommand.test(s)&&(/запись|строк|сотрудник|обязательств|заказ|закуп|\sв\s|row/iu.test(s)||named.length))return 'row';
+  if(session?.pending?.kind!=='payment'&&!session?.financialScenario&&rowCorrection.test(s)){
+    if(session?.pending?.kind==='entry'||session?.businessDraft)return 'row';
+    if(session?.lastQuery?.selectedRowId&&/^(?:поменяй|измени|исправь)\s/u.test(s))return 'updateRow';
+    if(session?.lastEntry)return 'row';
+  }
+  const subject=sourceKey(text)||templateFor(text)||/таблиц|представлен|доск|календар|view|board/i.test(text)||named.length;
   if(create.test(s)&&subject)return 'create';
   if(read.test(s)&&subject&&!/(?:найди|покажи) (?:последний )?платеж/iu.test(s))return 'read';
-  if(session?.businessEntry && !/^(?:перев|повтори|оплати|баланс|прогноз|почему)/iu.test(s)&&/[|;]/.test(s))return 'row';
+  if(/^(?:покажи|найди|какие|сколько|что у меня)(?!\p{L})/u.test(s) &&
+      !/платеж|остаток|прогноз|кассовый разрыв/u.test(s) && resolveCellViews(text,state).length)return 'read';
+  if((session?.businessEntry||session?.businessDraft) && !/^(?:перев|повтори|оплати|баланс|прогноз|почему|хватит|могу ли)/iu.test(s)){
+    const pendingView=state?.views.find(v=>v.id===(session.businessDraft?.viewId??session.businessEntry));
+    if(/[|;]/.test(s)||Object.keys(extractCells(text,pendingView?.columns??[],asOf).values).length)return 'row';
+  }
   return null;
 }
-function findViews(state,text,session){
-  const s=normalized(text),name=quoted(text),template=templateFor(text),key=sourceKey(text);
-  if(name)return state.views.filter(v=>normalized(v.title)===normalized(name));
-  const named=state.views.filter(v=>s.includes(normalized(v.title)));
+function findViews(state,text,session,readValues=false){
+  const template=templateFor(text),key=sourceKey(text);
+  const named=resolveTitle(text,state.views);
   if(named.length)return named;
+  const explicitTitle=text.match(/(?:^|\s)(?:в таблицу|в таблице|в представление|таблицу|представление|в)\s+[«“"]([^»”"]+)[»”"]/iu);
+  if(explicitTitle)return [];
   if(template||key)return state.views.filter(v=>(key&&v.source===key)||(template&&(v.template===template.key||v.title===template.title)));
-  return state.views.filter(v=>v.id===(session.businessEntry??session.lastQuery?.sourceId));
+  if(readValues){
+    const matches=resolveCellViews(text,state);
+    if(matches.length)return matches;
+  }
+  const source=session.businessDraft?.viewId??session.businessEntry??session.lastQuery?.viewId??session.lastQuery?.sourceId??
+    session.workspaceViewId??session.lastEntry?.viewId;
+  const contextual=state.views.filter(v=>v.id===source);
+  return contextual;
+}
+function resolveCellViews(text,state){
+  if(!state)return [];
+  return state.views.filter(raw=>{
+    const view=materialize(state,raw);
+    const result=selectionEdit(text,view);
+    return !result.error&&result.filters.length>0&&view.rows.some(row=>result.filters.every(filter=>matchesFilter(view,row,filter)));
+  });
 }
 function accessed(ctx,view){
   const details={method:'GET',path:'/workspace/views/'+view.id,status:200,source:view.title,count:view.rows.length,revision:view.revision??0};
@@ -79,6 +119,9 @@ function report(ctx,answer){
   }else{
     metrics.push(['К оплате до '+until,'Нет единого реестра']);
     facts.push(calendars.length>1?'Найдено несколько календарей. Для сводки нужен один реестр обязательств.':'Добавьте платёжный календарь или подключите счета 1С.');
+    if(state.views.some(v=>v.source==='custom'&&v.template!=='calendar')){
+      facts.push('Пользовательские таблицы без финансовой схемы не учтены. Для расчёта нужна явная привязка суммы, валюты, даты и статуса оплаты. Статус работы сам по себе ничего не говорит об оплате.');
+    }
   }
   const crm=state.views.find(v=>v.source==='bitrix');
   if(crm){
@@ -101,9 +144,84 @@ function report(ctx,answer){
   return answer(conclusion,facts.join(' '),{kind:'businessReport',metrics,
     sources:links.map(v=>({id:v.id,title:v.title,stamp:v.updatedAt??null,origin:v.origin??'manual'})),missing:catalog.filter(x=>!available.has(x.id)).map(x=>x.label)});
 }
+function proposeRow(state,session,text,command,raw,answer,replacePending){
+  const source=raw.query?state.views.find(v=>v.id===raw.query.sourceId):raw;
+  if(!source||source.readOnly||source.source!=='custom'){
+    return answer('Это представление обновляется из источника.','Измените локальный реестр или обновите файл подключения.');
+  }
+  const s=normalized(text);
+  const correction=rowCorrection.test(s);
+  const previous=session.businessDraft?.viewId===source.id?session.businessDraft
+    :session.pending?.kind==='entry'&&session.pending.viewId===source.id?session.pending:undefined;
+  const carriesPrevious=correction||!rowCommand.test(s)&&command==='row';
+  const draft=carriesPrevious?previous:undefined;
+  const selected=session.lastQuery?.sourceId===source.id?session.lastQuery.selectedRowId:undefined;
+  const ordinal=s.match(/(?:запись|строку)\s+(?:номер\s+|№\s*)?(\d+)(?!\d)/u);
+  const results=session.lastQuery?.sourceId===source.id?session.lastQuery.rowIds??[]:[];
+  const row=command==='row'?undefined:source.rows.find(r=>r.id===(ordinal?results[Number(ordinal[1])-1]:selected));
+  if(command!=='row'&&!row)return answer('Сначала найдите одну запись или укажите её номер в последней выборке.','Для изменения нужна однозначно выбранная запись.');
+  const before=row&&[...row.cells];
+  const values=extractCells(text,source.columns,asOf);
+  const payload=text.includes(':')?text.slice(text.indexOf(':')+1).trim():text;
+  const positional=/[|;]/u.test(payload)&&!Object.keys(values.values).length?payload.split(/[|;]/u).map(x=>x.trim()):null;
+  if(positional&&positional.length!==source.columns.length){
+    return answer('Получено '+positional.length+' значений. Укажите поля по именам или заполните все '+source.columns.length+' колонок.','Порядок колонок: '+source.columns.join(', ')+'.');
+  }
+  const carriesSupplier=/поставщик тот же/u.test(s)&&session.lastEntry?.viewId===source.id;
+  const supplied=carriesSupplier?source.columns.find(column=>normalized(column)==='поставщик'):undefined;
+  const current=source.columns.map((column,index)=>{
+    if(command==='removeRow')return before[index];
+    if(positional)return positional[index];
+    if(Object.hasOwn(values.values,column))return values.values[column];
+    const columnIndex=draft?.columns.indexOf(column);
+    if(column===supplied){
+      const lastIndex=session.lastEntry.columns.indexOf(column);
+      return draft?.cells[columnIndex]||session.lastEntry.cells[lastIndex]||'';
+    }
+    if(columnIndex>=0)return draft.cells[columnIndex]??'';
+    return before?.[index]??'';
+  });
+  if(command==='updateRow'&&!Object.keys(values.values).length&&!positional){
+    return answer('Укажите новое значение поля, например «Статус = Готово».','Запись не изменена.');
+  }
+  if(command==='row'&&previous?.id&&correction)replacePending();
+  const schema=[...source.columns];
+  const defer=(content,reason)=>{
+    if(command==='row'){
+      session.businessEntry=source.id;
+      session.businessDraft={viewId:source.id,columns:schema,cells:current};
+    }
+    return answer(content,reason);
+  };
+  if(values.unknown.length&&command!=='removeRow'){
+    return defer('Поля не найдены: '+values.unknown.join(', ')+'. Доступны '+schema.join(', ')+'.','Строка ещё не подготовлена.');
+  }
+  if(command!=='removeRow'){
+    if(!current.some(Boolean))return defer('Что записать в «'+source.title+'»? Укажите поля по именам: '+schema.join(', ')+'. Введите через |, если так удобнее.',
+      'Достаточно заполнить обязательные поля.');
+    try { validateCells(source,current); } catch(error) {
+      return defer('Уточните данные для «'+source.title+'». '+error.message,'Уже введённые поля сохранены в черновике разговора.');
+    }
+  }
+  replacePending();
+  session.businessEntry=null;session.businessDraft=null;
+  session.pending={kind:'entry',id:randomUUID(),viewId:source.id,title:source.title,columns:schema,cells:current,
+    ...(row&&{rowId:row.id,before,operation:command})};
+  const prompt=command==='removeRow'?'Удалить запись из':command==='updateRow'?'Изменить запись в':'Добавить запись в';
+  const reason=raw.id!==source.id
+    ? 'Запись относится к исходному реестру. Она появится в представлении «'+raw.title+'», если подойдёт под его условия.'
+    : 'Поля проверены по текущей схеме. Изменение вступит в силу после подтверждения.';
+  return answer(prompt+' «'+source.title+'»?',reason,session.pending);
+}
 export function runBusiness(ctx,session,text,command,answer,replacePending){
   const {state}=ctx;
   if(command==='brief')return report(ctx,answer);
+  if(command==='unsupported')return answer('Эта операция с таблицами через чат пока недоступна.','Существующие таблицы и связанные представления сохранены.');
+  if(command==='list'){
+    const views=state.views.map(v=>[v.title,v.source==='linked'?'Живая выборка':v.readOnly?'Из интеграции':'Пользовательская таблица']);
+    return answer(views.length?'Таблиц и представлений: '+views.length+'.':'У вас пока нет таблиц.',
+      'Доступные представления текущей компании.',{kind:'analysis',title:'Таблицы и представления',rows:views,explanation:''});
+  }
   if(command==='connect'){
     const key=sourceKey(text),src=catalog.find(c=>c.id===key);
     if(!src)return answer('Какой источник подключить: Bitrix24, 1С или BI?','Поддерживаются локальные снимки этих трёх форматов.');
@@ -115,11 +233,19 @@ export function runBusiness(ctx,session,text,command,answer,replacePending){
   if(command==='save'){
     const q=session.lastQuery,base=q&&state.views.find(v=>v.id===q.sourceId);
     if(!base)return answer('Сначала покажите строки таблицы, которые нужно сохранить.','Для живой выборки нужен источник из предыдущего ответа.');
-    const title=quoted(text)||'Выборка · '+base.title;
+    const afterAs=text.match(/(?:^|\s)как\s+(.+?)\s*[.!?]*$/iu)?.[1];
+    const unnamed=afterAs&&/^(?:новое|отдельное)\s+представление$/iu.test(afterAs);
+    if(unnamed&&!quoted(text)){
+      session.businessNaming=true;
+      return answer('Как назвать отдельное представление?','Условия текущей выборки будут сохранены.');
+    }
+    const title=quoted(text)||text.match(/^(?:назови(?: его| её| ее)?|название)\s+(.+?)\s*[.!?]*$/iu)?.[1]||afterAs||'Выборка · '+base.title;
     if(title.length>70)return answer('Сократите название до 70 символов.','Предложение не создано.');
     if(state.views.some(v=>normalized(v.title)===normalized(title)))return answer('Такое представление уже существует. Выберите другое название.','Названия пользовательских представлений уникальны в компании.');
-    replacePending();session.pending={id:randomUUID(),kind:'linked',title,columns:base.columns,layout:base.layout,query:{...q}};
-    return answer('Сохранить «'+title+'» как живое представление?',base.title+(q.filters.length?' · '+q.filters.map(f=>f.column+' = '+f.values.join(' / ')).join(', '):' · все записи')+'. Строки будут перечитываться из источника.',session.pending);
+    replacePending();session.businessNaming=false;
+    session.pending={id:randomUUID(),kind:'linked',title,columns:base.columns,layout:base.layout,
+      query:{sourceId:base.id,filters:q.filters,...(q.sort&&{sort:q.sort})}};
+    return answer('Сохранить «'+title+'» как живое представление?',base.title+' · '+q.filters.length+' условий. Строки будут перечитываться из источника.',session.pending);
   }
   let subject=text,newField;
   if(command==='extend'){
@@ -127,10 +253,11 @@ export function runBusiness(ctx,session,text,command,answer,replacePending){
     if(!parts)return answer('Напишите: добавь поле «Ответственный» в таблицу «Заказы».','Нужны название колонки и реестр.');
     [,newField,subject]=parts;
   }
-  const found=findViews(state,subject,session);
+  const found=command==='refine'?state.views.filter(v=>v.id===(session.lastQuery.viewId??session.lastQuery.sourceId))
+    :findViews(state,subject,session,command==='read');
   if(found.length!==1){
     const reason=found.length?'Совпало несколько таблиц.':'Подходящая таблица не найдена.';
-    return answer(reason+' '+(found.length?'Укажите точное название в кавычках.':'Создайте представление или подключите источник в «Интеграциях».'),reason);
+    return answer(reason+' '+(found.length?'Выберите: '+found.map(v=>'«'+v.title+'»').join(', ')+'.':'Уточните название существующей таблицы.'),reason);
   }
   const raw=found[0],view=materialize(state,raw);
   accessed(ctx,view);
@@ -143,51 +270,35 @@ export function runBusiness(ctx,session,text,command,answer,replacePending){
     replacePending();session.pending={kind:'extend',id:randomUUID(),viewId:raw.id,title:raw.title,columns:[...raw.columns,field],field};
     return answer('Добавить поле «'+field+'» в «'+raw.title+'»?','Существующие строки сохранятся. В новой колонке они получат пустое значение.',session.pending);
   }
-  if(command==='row'){
-    if(view.readOnly)return answer('Это представление обновляется из источника.','Измените локальный реестр или обновите файл подключения.');
-    const payload=text.includes(':')?text.slice(text.indexOf(':')+1).trim():session.businessEntry?text:'';
-    const cells=payload.split(/[|;]/).map(x=>x.trim());
-    try{validateCells(raw,cells);}catch(err){
-      session.businessEntry=raw.id;
-      return answer('Введите через |: '+view.columns.join(' | ')+'.',err.message);
-    }
-    replacePending();session.businessEntry=null;
-    session.pending={kind:'entry',id:randomUUID(),viewId:raw.id,title:raw.title,columns:raw.columns,cells};
-    return answer('Добавить запись в «'+raw.title+'»?', 'Поля проверены по текущей схеме. Запись появится после подтверждения.',session.pending);
-  }
-  const clause=text.match(/(?:\sгде\s+|\swhere\s+)(.+)$/iu)?.[1];
-  const condition=clause?.match(/^([^=]+?)\s*=\s*(.+?)\s*$/u);
-  if(clause&&!condition)return answer('Укажите фильтр в виде «где Статус = К оплате».','Фильтр требует названия колонки и точного значения.');
-  const column=condition&&view.columns.find(c=>normalized(c)===normalized(condition[1]));
-  if(condition&&!column)return answer('Такой колонки нет. Доступны: '+view.columns.join(', ')+'.','Выборка не выполнена.');
-  let filter=column?{column,values:[condition[2].trim()]}:null;
-  if(!filter){
-    const status=view.columns.find(c=>normalized(c)==='статус');
-    const stage=view.columns.find(c=>normalized(c)==='стадия');
-    const team=view.columns.find(c=>normalized(c)==='команда');
-    const teamValue=text.match(/(?:в команде|из команды|в отделе)\s+(.+?)[?.!]?$/iu)?.[1];
-    const value=text.match(/(?:со статусом|на стадии)\s+(.+?)[?.!]?$/iu)?.[1];
-    if(team&&teamValue)filter={column:team,values:[teamValue]};
-    else if((status||stage)&&value)filter={column:status??stage,values:[value]};
-    else if(stage&&/открыт|активн/iu.test(text))filter={column:stage,values:['В работе','Новая','Переговоры','Согласование']};
-    else if(status&&/неоплачен|к оплате/iu.test(text))filter={column:status,values:['К оплате']};
-    else if(status&&/оплачен/iu.test(text))filter={column:status,values:['Оплачен']};
-    else if(/за (?:месяц|неделю|декабрь|ноябрь)|за период|по дате|просрочен/iu.test(text)){
-      return answer('Для этой выборки укажите точное значение: «где Колонка = Значение». Для обязательств на неделю запросите сводку бизнеса.','Запрошенный период или условие не были применены.');
-    }
-  }
-  const query={sourceId:raw.query?.sourceId??raw.id,filters:[...(raw.query?.filters??[]),...(filter?[filter]:[])]};
-  const rows=filter?view.rows.filter(r=>matchesFilter(view,r,filter)):view.rows;
+  if(['row','updateRow','removeRow'].includes(command))return proposeRow(state,session,text,command,raw,answer,replacePending);
+  const source=state.views.find(v=>v.id===(raw.query?.sourceId??raw.id));
+  if(!source)return answer('Источник таблицы недоступен.','У сохранённой выборки отсутствует исходный реестр.');
+  const refinements=selectionEdit(text,command==='refine'?source:view,{continuation:command==='refine'});
+  if(refinements.error)return answer(refinements.error,'Прежние условия выборки сохранены.');
+  const prior=command==='refine'?session.lastQuery:raw.query;
+  const filters=[...(prior?.filters??[]),...refinements.filters];
+  const uniqueFilters=[...new Map(filters.map(f=>[JSON.stringify(f),f])).values()];
+  if(uniqueFilters.length>12)return answer('В выборке уже 12 условий. Начните новый поиск по таблице.','Условия сохранены без изменений.');
+  const sort=refinements.sort??prior?.sort;
+  const rows=orderRows(source,source.rows.filter(r=>uniqueFilters.every(f=>matchesFilter(source,r,f))),sort);
+  const query={sourceId:source.id,viewId:raw.id,filters:uniqueFilters,...(sort&&{sort}),
+    rowIds:rows.slice(0,5).map(r=>r.id),...(rows.length===1&&{selectedRowId:rows[0].id})};
   session.lastQuery=query;
-  const cashColumns=view.columns.map((c,i)=>/(?:\bbyn\b|белорусск\S* руб)/iu.test(c)?i:-1).filter(i=>i>=0);
+  const cashColumns=view.columns.map((c,i)=>/(?:\bbyn\b|белорусск\S* руб)/iu.test(c)||c===refinements.totalColumn?i:-1).filter(i=>i>=0);
   const metrics=[['Записей',String(rows.length)]];
   for(const index of cashColumns){
     const values=rows.map(r=>cents(r.cells[index]));
-    metrics.push([view.columns[index],values.includes(null)?'Есть строки без корректной суммы':format(values.reduce((a,b)=>a+b,0))]);
+    const total=values.reduce((a,b)=>a+b,0);
+    const value=values.includes(null)||!Number.isSafeInteger(total)?'Есть строки без корректной суммы':
+      /byn|руб/iu.test(view.columns[index])?format(total):money(total/100);
+    metrics.push([view.columns[index],value]);
   }
-  const reason='Источник: '+view.title+'. '+(filter?'Фильтр: '+filter.column+' = '+filter.values.join(' / ')+'. ':'Все строки. ')+
-    'Выбрано '+rows.length+' из '+view.rows.length+'. Денежные колонки суммируются в копейках. Показаны первые '+Math.min(rows.length,5)+' строк.';
-  return answer(view.title+' · результат запроса',reason,{kind:'businessQuery',title:view.title,metrics,columns:view.columns,rows:rows.slice(0,5).map(r=>r.cells),viewId:view.id});
+  const descriptions=uniqueFilters.map(f=>f.column+' '+({gt:'>',gte:'≥',lt:'<',lte:'≤'}[f.op]??'=')+' '+f.values.join(' / '));
+  const reason='Источник: '+source.title+'. '+(descriptions.length?'Условия: '+descriptions.join('; ')+'. ':'Все строки. ')+
+    'Выбрано '+rows.length+' из '+source.rows.length+'. Показаны первые '+Math.min(rows.length,5)+' строк.';
+  return answer(rows.length?view.title+' · записей '+rows.length:'В «'+view.title+'» подходящих записей нет.',
+    reason,{kind:'businessQuery',title:view.title,metrics,columns:view.columns,rows:rows.slice(0,5).map(r=>r.cells),viewId:view.id});
+
 }
 export function confirmBusiness(state,session,sid,pending){
   let view;
@@ -201,9 +312,20 @@ export function confirmBusiness(state,session,sid,pending){
     view.revision=(view.revision??0)+1;
   }else if(pending.kind==='entry'){
     view=state.views.find(v=>v.id===pending.viewId);
-    if(!view||view.readOnly||JSON.stringify(view.columns)!==JSON.stringify(pending.columns))throw Object.assign(new Error('Схема изменилась. Подготовьте запись заново.'),{status:409});
-    validateCells(view,pending.cells);
-    view.rows.push({id:randomUUID(),cells:pending.cells});view.revision=(view.revision??0)+1;
+    if(!view||view.source!=='custom'||view.readOnly||JSON.stringify(view.columns)!==JSON.stringify(pending.columns)){
+      session.pending=null;
+      throw Object.assign(new Error('Схема изменилась. Подготовьте запись заново.'),{status:409});
+    }
+    if(pending.rowId){
+      const current=view.rows.find(r=>r.id===pending.rowId);
+      if(!current||JSON.stringify(current.cells)!==JSON.stringify(pending.before)){
+        session.pending=null;
+        throw Object.assign(new Error('Запись уже изменилась. Подготовьте правку заново.'),{status:409});
+      }
+    }
+    const action=pending.operation==='removeRow'?'removeRow':'row';
+    changeView(state,{action,id:view.id,rowId:pending.rowId,cells:pending.cells});
+    if(action==='row')session.lastEntry={viewId:view.id,columns:[...view.columns],cells:[...pending.cells]};
   }else {
     ensureNewTitle(state,pending.title);
     view={id:pending.id,title:pending.title,columns:pending.columns,layout:pending.layout,rows:[],source:'linked',query:pending.query,readOnly:true};

@@ -10,7 +10,7 @@ import {monthEnd,shiftDay} from './src/analytics/shared.mjs';
 import {parseDateRange} from './src/chat-dates.mjs';
 import {parseScenarioLanguage} from './src/scenario-language.mjs';
 import {resolveFinancialTurn} from './src/chat-context.mjs';
-import {analyzeFinancialTurn,describeFinancialTurn} from './src/chat-finance.mjs';
+import {analyzeFinancialTurn,describeFinancialTurn,explainFinancialQuestion} from './src/chat-finance.mjs';
 
 export const staffColumns=templates.find(t=>t.key==='staff').columns;
 const norm=s=>s.toLowerCase().replace(/ё/g,'е').replace(/[«»"“”]/g,'').trim();
@@ -46,7 +46,7 @@ const modelWords=new Set((
   'январь января февраль февраля март марта апрель апреля май мая июнь июня июль июля август августа '+
   'сентябрь сентября октябрь октября ноябрь ноября декабрь декабря'
 ).split(' '));
-const modelMarker=/^(?:(?:PARTY|DATE)_\d{1,3}|ACCOUNT|CONTACT|COMPANY|DOCUMENT_ID|LABEL|NUMBER|PURPOSE|UNKNOWN|WORKSPACE_(?:BRIEF|CONNECT|SAVE|EXTEND|ROW|CREATE|READ))$/u;
+const modelMarker=/^(?:(?:PARTY|DATE)_\d{1,3}|ACCOUNT|CONTACT|COMPANY|DOCUMENT_ID|LABEL|NUMBER|PURPOSE|UNKNOWN)$/u;
 const analyticIntents=new Set([
   'financial_forecast','detect_recurring_payments','simulate_expense','simulate_income','compare_scenarios',
   'calculate_safe_spending','get_financial_risks','analyze_expenses'
@@ -87,13 +87,17 @@ function paymentPurpose(text) {
 export async function interpretIntent(text,client,session,state) {
   text=stripModelCommand(text);
   const s=norm(text);
+  if(businessCommand(text,state,session))return null;
+  const previous=session?.financialScenario;
+  if(previous){
+    const local=resolveFinancialTurn({text:s,previous,patch:parseScenarioLanguage(s,{asOf,previous}),localIntent:classify(s),asOf});
+    if(['explain','ask','run','cancel'].includes(local?.action))return null;
+  }
   const parties={};
   const matched=matchParty(s,client.counterparties);
   for(const [index,party] of matched.entries())parties[`PARTY_${index+1}`]=party.unp;
   let message=text.replace(/[\p{L}\p{N}_]+/gu,word=>modelMarker.test(word)?'⟦⟧':word);
-  const business=businessCommand(text,state,session);
-  if(business)message='WORKSPACE_'+business.toUpperCase();
-  else if(purposeAnswer(s,session))message='PURPOSE';
+  if(purposeAnswer(s,session))message='PURPOSE';
   else {
     const purpose=paymentPurpose(message);
     if(purpose)message=message.replace(purpose,'PURPOSE');
@@ -159,24 +163,33 @@ export function runAgent(ctx,session,input,expected,model) {
     return {role:'assistant',content,reason,card,trace:[...ctx.trace]};
   };
   const pending=session.pending;
-  if(no.test(s)&&session.businessEntry&&!pending){session.businessEntry=null;return answer('Ввод записи отменён.','Строка не была сохранена.');}
+  if(no.test(s)&&(session.businessEntry||session.businessNaming)&&!pending){
+    session.businessEntry=null;session.businessDraft=null;session.businessNaming=false;
+    return answer('Ввод отменён.','Изменения не сохранены.');
+  }
   const previous=session.financialScenario;
   const retry=retryRequest.test(s);
   const businessTask=!retry&&businessCommand(text,state,session);
   const localIntent=classify(s);
   const patch=parseScenarioLanguage(s,{asOf,previous});
   const relatedConfirmation=pending&&String(ctx.confirmationTarget??'')===String(pending.id);
+  const returnToFinance=/^(?:вернемся|вернись|вернуться)\s+к\s+(?:покупк|расчет|сценар)/u.test(s)&&session.financialReturn;
   const turn=businessTask||relatedConfirmation&&(yes.test(s)||no.test(s)) ? null
+    : returnToFinance ? (returnToFinance.result?{action:'resume',scenario:returnToFinance}
+      : {action:'ask',scenario:returnToFinance,question:returnToFinance.question??'Уточните параметры покупки.'})
     : retry&&previous ? {action:'run',scenario:{...previous}}
       : resolveFinancialTurn({text:s,previous,patch,localIntent,modelIntent:model?.intent,asOf});
   if(turn?.action==='cancel'||reset.test(s)) {
     session.financialScenario=null;
+    session.financialReturn=null;
     session.lastScenario=null;
     session.analysisRequest=null;
     session.slots=null;
     session.lastLookup=null;
     session.lastRow=null;
-    if(reset.test(s))session.businessEntry=null;
+    if(reset.test(s)){
+      session.businessEntry=null;session.businessDraft=null;session.businessNaming=false;session.lastQuery=null;
+    }
     session.retry=null;
     session.retryModel=null;
     if(pending&&reset.test(s)) {
@@ -186,8 +199,14 @@ export function runAgent(ctx,session,input,expected,model) {
     return answer('Сценарий закрыт.','Активный сценарий и уточнения сброшены.');
   }
   if(turn?.action==='clear')session.financialScenario=null;
+  if(turn?.action==='resume'){
+    const scenario=turn.scenario;
+    const display=describeFinancialTurn(scenario,scenario.result);
+    session.financialScenario=scenario;
+    return answer('Последний сохранённый расчёт. '+display.content,display.reason,display.card);
+  }
   if(turn?.action==='explain') {
-    return answer(previous.question??previous.answer?.reason??'Сначала завершите расчёт.',
+    return answer(previous.question??explainFinancialQuestion(previous,s)??'Сначала завершите расчёт.',
       'Основание сохранено в текущем сценарии.');
   }
   if(turn?.action==='ask') {
@@ -203,9 +222,13 @@ export function runAgent(ctx,session,input,expected,model) {
     session.analysisRequest=null;
     session.slots=null;
     try {
+      const forecastStarted=performance.now(),bankBefore=ctx.timing?.bank??0;
       const result=analyzeFinancialTurn(get,root,scenario);
+      if(ctx.timing)ctx.timing.finance=Math.max(0,performance.now()-forecastStarted-(ctx.timing.bank-bankBefore));
+      const displayStarted=performance.now();
       const display=describeFinancialTurn(scenario,result);
-      session.financialScenario={...scenario,result,answer:{reason:display.reason}};
+      if(ctx.timing)ctx.timing.response=performance.now()-displayStarted;
+      session.financialScenario={...scenario,result,answer:{reason:display.reason,why:display.why}};
       return answer(display.content,display.reason,display.card);
     } catch(error) {
       if(!(error instanceof FinancialError)&&!Number.isInteger(error.status))throw error;
@@ -223,11 +246,17 @@ export function runAgent(ctx,session,input,expected,model) {
     }
     if(no.test(s)){
       event(state,sid,'action.cancelled',{target:pending.id});closePending(state,session);
+      if(pending.kind==='entry'){session.businessDraft=null;session.businessEntry=null;}
       return answer('Отменено.','Вы отклонили предложение. Отправки или создания представления не было.');
+    }
+    if(['entry','source','linked','extend','view'].includes(pending.kind)&&!relatedConfirmation&&
+        session.messages.at(-2)?.card?.id!==pending.id){
+      return answer('Подтвердите изменения на актуальной карточке.','Требуется подтверждение показанного предпросмотра.');
     }
     if(['entry','source','linked','extend'].includes(pending.kind)){
       const view=confirmBusiness(state,session,sid,pending);
-      return answer(pending.kind==='entry'?'Запись добавлена.':pending.kind==='extend'?'Поле добавлено.':'Представление готово: '+view.title+'.','Вы подтвердили предложение для «'+view.title+'».',{kind:'openView',id:view.id});
+      return answer(pending.kind==='entry'?({'removeRow':'Запись удалена.','updateRow':'Запись изменена.'}[pending.operation]??'Запись добавлена.')
+        :pending.kind==='extend'?'Поле добавлено.':'Представление готово: '+view.title+'.','Вы подтвердили предложение для «'+view.title+'».',{kind:'openView',id:view.id});
     }
     if(pending.kind==='view'){
       ensureNewTitle(state,pending.title);
@@ -283,11 +312,15 @@ export function runAgent(ctx,session,input,expected,model) {
     text=session.retry;s=norm(text);model=session.retryModel;
   }
   const business=businessTask||businessCommand(text,state,session);
-  if(business)session.financialScenario=null;
+  if(business&&session.financialScenario){
+    session.financialReturn=session.financialScenario;
+    session.financialScenario=null;
+  }
   if(business && business!=='create'){
     if(pending?.kind==='payment')session.confirmFromCard=pending.id;
     session.retry=text;session.retryModel=null;session.slots=null;session.analysisRequest=null;
-    if(business!=='row')session.businessEntry=null;
+    if(business!=='row'){session.businessEntry=null;session.businessDraft=null;}
+    if(business!=='save')session.businessNaming=false;
     return runBusiness(ctx,session,text,business,answer,()=>{
       if(session.pending)event(state,sid,'action.superseded',{target:session.pending.id});
       closePending(state,session);

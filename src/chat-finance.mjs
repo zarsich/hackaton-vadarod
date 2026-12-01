@@ -3,6 +3,7 @@ import { compareAccounts } from './account-comparison.mjs';
 import { normalizeMockBankSnapshot } from './analytics/mock-bank-adapter.mjs';
 import { normalizeFinancialData } from './analytics/normalize.mjs';
 import { FinancialError } from './analytics/shared.mjs';
+import { financialNarrative,formatDisplayDate } from './finance-response.mjs';
 
 const moneyText = (value, currency) => value == null ? 'нет данных' : `${money(value / 100)} ${currency}`;
 const suffix = account => '••' + String(account).slice(-4);
@@ -72,6 +73,11 @@ export function analyzeFinancialTurn(get, root, scenario) {
     date: scenario.date, endDate: scenario.endDate, strategy: scenario.accountStrategy, query: scenario.query,
     failedAccounts,
   });
+  result.inputCoverage={
+    executedDocumentCount:documents.length,acceptedTransactionCount:data.transactions.length,
+    outgoingHistoryComplete:data.coverage.expensesComplete,
+    futureObligationsComplete:data.coverage.obligationsComplete,incomeHistoryComplete:data.coverage.incomeComplete,
+  };
   for (const row of result.accountComparisons) {
     row.forecastOpeningBalance = row.balance;
     row.balance = bookBalances.get(row.accountId) ?? null;
@@ -81,6 +87,23 @@ export function analyzeFinancialTurn(get, root, scenario) {
     result.warnings.push({ code: 'PARTIAL_BANK_HISTORY', message: 'История операций получена частично или недоступна.' });
   }
   return result;
+}
+export function explainFinancialQuestion(scenario,text){
+  if(!scenario.result)return scenario.answer?.why??scenario.answer?.reason;
+  const result=scenario.result,format=value=>moneyText(value,result.currency);
+  if(/источник|откуда.*данн/u.test(text)){
+    const coverage=result.inputCoverage;
+    return 'Источники — доступные остатки и исполненные документы банка.'+
+      (coverage?` В расчёт прошло ${coverage.acceptedTransactionCount} из ${coverage.executedDocumentCount} полученных документов.`:'')+
+      (result.missingData.length?' Часть истории, будущих расходов или поступлений неизвестна.':'');
+  }
+  const query=/кассов|разрыв|дефицит/u.test(text)?'gap':/лимит|максимум/u.test(text)?'maximum':null;
+  if(query)return financialNarrative({...scenario,query},result,format).why;
+  if(/перенос|изменил.*дат|почему прогноз/u.test(text)&&result.accountComparisons.length&&
+      result.accountComparisons.every(row=>row.baselineCashflows===0)){
+    return 'В этом периоде в расчёте нет других денежных потоков. Поэтому перенос даты списания может не изменить итоговый остаток. Источники — доступные остатки и исполненные документы. Будущие обязательства и поступления могут изменить картину.';
+  }
+  return scenario.answer?.why??financialNarrative(scenario,result,format).why;
 }
 
 export function describeFinancialTurn(scenario, result) {
@@ -97,32 +120,18 @@ export function describeFinancialTurn(scenario, result) {
         `после покупки ${format(row.afterPurchase)}`,
         `на конец дня покупки ${format(row.purchaseDayClosingBalance)}`,
       ] : []),
-      `на ${result.endDate} ${format(row.finalBalance)}`,
+      `на ${formatDisplayDate(result.endDate)} ${format(row.finalBalance)}`,
       `минимум ${format(row.minimumBalance)}`,
-      ...(row.deficitDate ? [`дефицит с ${row.deficitDate}, до ${format(row.deficitAmount)}`] : []),
+      ...(row.deficitDate ? [`дефицит с ${formatDisplayDate(row.deficitDate)}, до ${format(row.deficitAmount)}`] : []),
       ...(scenario.query === 'maximum' ? [`дополнительный лимит ${format(row.maximumSpend)}`] : []),
     ].join(' · '),
   ]);
-  const recommended = result.accountComparisons.find(row => row.accountId === result.recommendedAccount);
-  const label = result.requestedAmount > 0
-    ? `Расход ${format(result.requestedAmount)} на ${result.requestedDate}. `
-    : `Оценка до ${result.endDate}. `;
-  const conclusion = scenario.query === 'gap' && rows.length
-    ? 'Расчётные даты дефицита по счетам приведены ниже.'
-    : scenario.query === 'maximum' && rows.length
-      ? 'Дополнительный лимит рассчитан отдельно по каждому счёту.'
-      : recommended
-    ? `По полученным данным подходит счёт ${suffix(recommended.accountId)}.`
-    : rows.length ? 'По полученным данным рекомендовать счёт нельзя. Результаты по счетам показаны ниже.'
-      : `Нет подтверждённых счетов в ${result.currency} для расчёта.`;
-  const content = label + conclusion;
+  const {content,why,caveat}=financialNarrative(scenario,result,format);
   const explanation = [
-    'Источники — профиль, остатки и исполненные документы банка. Остаток непосредственно после покупки рассчитан от прогнозного начала дня. Движения внутри дня могут изменить результат.',
-    recommended && `Для ${suffix(recommended.accountId)} доступно ${format(recommended.availableBalance)}, расчётный минимум ${format(recommended.minimumBalance)}. При выборе учитываются достаточность доступных средств, риск дефицита и резерв.`,
+    caveat,
     result.missingData.includes('bankDocumentHistory') && 'История операций получена частично или недоступна.',
     result.unavailableAccounts.length > 0 && `Банк не подтвердил остатки для ${result.unavailableAccounts.map(suffix).join(', ')}.`,
-    result.missingData.length > 0 && 'Покрытие банковских данных неполное. Информация о будущих обязательствах и поступлениях может изменить прогноз.',
   ].filter(Boolean).join(' ');
-  const reason = [...rows.map(([account, values]) => `Счёт ${account} — ${values}.`), explanation].join(' ');
-  return { content, reason, card: { kind: 'analysis', title, rows, explanation, comparison: result } };
+  const reason = why+' Остаток после покупки рассчитан от прогнозного начала дня. Движения внутри дня могут изменить результат.';
+  return { content, reason, why, card: { kind: 'analysis', title, rows, explanation, comparison: result } };
 }

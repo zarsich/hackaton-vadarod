@@ -27,6 +27,7 @@ export function accountBalance(client, state, account) {
 // The local mock API is used by both the HTTP read routes and the agent's tool dispatcher.
 export function bank(ctx, method, path, body={}) {
   const {client,state,sid,trace} = ctx;
+  const started=ctx.timing&&performance.now();
   const url = new URL(path,'http://local');
   const root = '/api/v1/clients/'+client.profile.id;
   const p = url.pathname;
@@ -83,5 +84,7 @@ export function bank(ctx, method, path, body={}) {
   } catch(e) {
     const details={method,path,status:e.status||500,requestId,error:e.message};
     event(state,sid,'bank.request',details);trace?.push(details);throw e;
+  } finally {
+    if(ctx.timing)ctx.timing.bank=(ctx.timing.bank??0)+performance.now()-started;
   }
 }
