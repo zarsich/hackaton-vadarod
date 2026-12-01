@@ -82,3 +82,36 @@ dialog pre{overflow:auto;padding:12px;background:var(--canvas);font-size:.85rem}
 .recordGroup h2{font-size:1rem}.recordGroup header span{font-size:.8rem;color:var(--accent);padding:3px 8px;background:var(--tint);border-radius:20px}
 .recordGroup article{padding:12px;border-radius:12px;background:var(--surface)}.recordGroup article+article{margin-top:8px}.recordGroup dl{margin:6px 0}
 #viewForm label[hidden]{display:none}
+
+.attachmentChip,.messageFile{display:flex;align-items:center;gap:8px;min-width:0}
+.attachmentChip{width:fit-content;max-width:100%;margin-bottom:5px;padding:3px 4px 3px 10px;border:1px solid var(--line);border-radius:8px;background:var(--side);font-size:.875rem}
+.attachmentChip span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.attachmentChip .iconBtn{width:28px;height:28px;flex-shrink:0}
+.attachmentChip+.formNote{margin:0 0 8px}
+.answerEvidence ul{padding-inline-start:20px;margin:6px 0 0}
+.answerEvidence li+li{margin-top:4px}
+.paymentResult{width:min(570px,100%)}
+.paymentForm{margin-top:12px}
+.paymentFields{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px 12px;min-width:0;padding:0;border:0;margin:0}
+.paymentWide{grid-column:1/-1}
+.paymentFields label{display:block;color:var(--ink);font-size:.875rem}
+.paymentFields input,.paymentFields select{width:100%;min-width:0;min-height:42px;padding:7px 8px;border:1px solid var(--line);border-radius:8px;color:var(--ink);background:var(--canvas);font:inherit;font-size:1rem}
+.paymentFields select:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+.dictationField{display:grid;grid-template-columns:minmax(0,1fr) 42px;align-items:center;gap:4px}
+.fieldMic{width:42px;height:42px}
+.fieldMic[aria-pressed=true]{background:var(--tint);color:var(--accent)}
+.formNote{margin-top:6px;color:var(--muted);font-size:.875rem}
+.paymentForm .formIssue:not(:empty),#paymentCode .formIssue:not(:empty){margin-top:9px;color:var(--ink);font-size:.875rem}
+.paymentEdit{border-top:1px solid var(--line);padding-top:10px}
+.paymentEdit[open]+.actions{display:none}
+.paymentResult>.textBtn{margin-top:10px}
+.smsPreview{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 13px;border:1px solid var(--line);border-radius:10px;background:var(--canvas)}
+.smsPreview output{font-size:1.28rem;font-weight:650;font-variant-numeric:tabular-nums;letter-spacing:.08em}
+#paymentCode input{color:var(--ink)}
+.exampleDownload{color:var(--accent);text-underline-offset:.18em}
+@media(max-width:560px){
+  .paymentFields{grid-template-columns:1fr}
+  .dictationField{grid-template-columns:minmax(0,1fr) 44px}
+  .fieldMic,#attachButton{width:44px;height:44px}
+  .sendGroup{gap:4px}
+}

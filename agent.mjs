@@ -4,13 +4,14 @@ import {randomUUID} from 'node:crypto';
 import {bank,unpack,money,event,asOf,amounts} from './bank.mjs';
 import {validateView} from './workspace.mjs';
 import {FinancialError} from './src/analytics/index.mjs';
-import {explainAnalysis,paymentRisk,projectAnalysis,runAnalysis} from './src/saldo-analysis.mjs';
+import {explainAnalysis,projectAnalysis,runAnalysis} from './src/saldo-analysis.mjs';
 import {consultModel} from './src/chat-model.mjs';
 import {monthEnd,shiftDay} from './src/analytics/shared.mjs';
 import {parseDateRange} from './src/chat-dates.mjs';
 import {parseScenarioLanguage} from './src/scenario-language.mjs';
 import {resolveFinancialTurn} from './src/chat-context.mjs';
 import {analyzeFinancialTurn,describeFinancialTurn,explainFinancialQuestion} from './src/chat-finance.mjs';
+import {closePending,issuePaymentCode,partyFields,preparePayment,showPaymentForm} from './src/payments.mjs';
 
 export const staffColumns=templates.find(t=>t.key==='staff').columns;
 const norm=s=>s.toLowerCase().replace(/ё/g,'е').replace(/[«»"“”]/g,'').trim();
@@ -135,13 +136,6 @@ function amountIn(s,party) {
   if(!found)return undefined;
   const raw=found[1].replace(/\s/g,'').replace(',','.');
   return /^\d+(\.\d{1,2})?$/.test(raw)&&Number(raw)>0&&Number(raw)<=1e10?Number(raw):null;
-}
-function closePending(state,session) {
-  if(session.pending?.kind==='payment'){
-    const doc=state.documents.find(d=>d.id===session.pending.id&&d.session===session.id);
-    if(doc?.status.name==='Черновик')doc.status={id:-1,name:'Отменён'};
-  }
-  session.pending=null;
 }
 function viewProposal(text){
   const template=templateFor(text);
@@ -269,16 +263,16 @@ export function runAgent(ctx,session,input,expected,model) {
       session.pending=null;event(state,sid,'view.created',{target:pending.id});
       return answer('Представление «'+pending.title+'» создано. Теперь можно добавлять записи.','Вы подтвердили название и набор колонок.',{kind:'openView',id:pending.id});
     }
-    const shown=session.messages.at(-2)?.card;
-    if(!relatedConfirmation&&(shown?.kind!=='payment'||shown.id!==pending.id)){
-      return answer('Покажите актуальные реквизиты черновика перед подтверждением.',
-        'Ответ относится только к последней показанной редакции платежа.');
+    if(pending.kind==='paymentForm'){
+      return answer('Сначала заполните форму и проверьте реквизиты.','Форма ещё не стала черновиком платежа.');
     }
-    event(state,sid,'payment.confirmed',{target:pending.id,explicit:input,amount:pending.row.amount,to:pending.row.to});
-    ctx.confirmed=pending.id;
-    const result=call('POST',root+'/documents/'+pending.id+'/sign');
-    session.pending=null;
-    return answer('Документ № '+result.id+' принят банком в симуляции.','Вы подтвердили '+moneyText(pending.row.amount)+' для '+pending.row.name+'. Банк проверил средства и зарезервировал сумму. Статус «Принят банком» ещё не подтверждает зачисление.',{kind:'receipt',row:unpack(result)});
+    if(!relatedConfirmation){
+      return answer('Проверьте реквизиты и нажмите «Подтвердить · получить код» на карточке платежа.',
+        'Код привязан к показанной редакции черновика.',pending);
+    }
+    issuePaymentCode(ctx,session);
+    return answer('Демо-SMS готово. Введите код, чтобы отправить платёж.',
+      'Код действует пять минут и только для этой редакции. Банк ещё не получил документ.');
   }
   if(pending?.kind==='payment'&&/^(?:покажи|какие)\s+(?:актуальные\s+)?реквизиты(?=$|[\s?.!])/u.test(s)){
     return answer('Актуальные реквизиты черновика.', 'Показана текущая редакция черновика.',pending);
@@ -293,19 +287,26 @@ export function runAgent(ctx,session,input,expected,model) {
       event(state,sid,'payment.revision.invalidated',{target:pending.id});
       closePending(state,session);
     }
+    const {from,name,unp,to,bic,amount,purpose}=previousDraft;
+    const fields={source:from,recipientName:name,recipientUnp:unp,recipientAccount:to,
+      recipientBic:bic,amount:String(amount),purpose};
     if(!updateAmount){
-      session.slots=null;
-      return answer('Предыдущий черновик закрыт. Подготовьте новый платёж с актуальными реквизитами.',
-        'Изменение реквизитов требует новой редакции и отдельного подтверждения.');
+      session.slots={intent:'pay'};
+      return answer('Обновите реквизиты в форме и снова проверьте платёж.',
+        'Изменение реквизитов требует новой редакции и отдельного подтверждения.',
+        showPaymentForm(session,fields));
     }
     session.slots={paymentRevision:previousDraft};
     const value=Object.hasOwn(patch,'amountMinor')?patch.amountMinor:amounts(amountIn(s));
     if(!Number.isSafeInteger(value)||value<=0||value>1e12||
       Object.hasOwn(patch,'currency')&&patch.currency!=='BYN'){
-      return answer('Укажите новую положительную сумму в BYN.','Предыдущая редакция закрыта.');
+      return answer('Укажите новую положительную сумму в BYN.','Предыдущая редакция закрыта.',
+        showPaymentForm(session,{...fields,amount:''}));
     }
-    const profile=get(root), party=get(root+'/counterparties').counterparties.find(item=>item.unp===previousDraft.unp);
-    if(!party||!profile.accounts.includes(previousDraft.from)){
+    const profile=get(root);
+    const party=get(root+'/counterparties').counterparties.find(item=>item.unp===previousDraft.unp) ??
+      {name:previousDraft.name,unp:previousDraft.unp,account:previousDraft.to,bic:previousDraft.bic};
+    if(!profile.accounts.includes(previousDraft.from)){
       return answer('Реквизиты черновика больше недоступны. Подготовьте новый платёж.','Счёт и получатель сверяются с профилем клиента.');
     }
     const balance=get('/api/v1/accounts/'+previousDraft.from+'/balance');
@@ -441,7 +442,7 @@ export function runAgent(ctx,session,input,expected,model) {
     const total=balances.reduce((n,x)=>n+amounts(x.balance),0)/100;
     const gap=missing?' По '+missing+' сч. отсутствует остаток. Общий баланс неизвестен.':'';
     if(!balances.length)return answer('В наборе нет доступных остатков для этого клиента. Выберите другую демо-компанию.','Профиль содержит '+profile.accounts.length+' сч. с подтверждённым балансом по 0 счетам.');
-    const facts='Остатки банковского API: '+balances.map(x=>'••'+x.accountNumber.slice(-4)+' — '+moneyText(x.balance)).join(', ')+'.'+gap;
+    const facts='Проверил, сколько можно потратить с каждого счёта: '+balances.map(x=>'••'+x.accountNumber.slice(-4)+' — '+moneyText(x.balance)).join(', ')+'.'+gap;
     if(intent==='balance')return answer('Доступно по известным счетам '+moneyText(total)+'.'+gap,facts,{kind:'balance',balances});
     const previousEnd=shiftDay(`${asOf.slice(0,7)}-01`,-1);
     const previousStart=`${previousEnd.slice(0,7)}-01`;
@@ -453,14 +454,28 @@ export function runAgent(ctx,session,input,expected,model) {
   }
   const parties=get(root+'/counterparties').counterparties;
   const matched=matchParty(s,parties);
-  if(matched.length>1){session.slots={intent};return answer('Выберите одного получателя: '+matched.map(p=>p.name).join(', ')+'.','В запросе нашлось несколько контрагентов.');}
+  if(matched.length>1){
+    session.slots={intent};
+    return answer('Выберите одного получателя: '+matched.map(p=>p.name).join(', ')+'.','В запросе нашлось несколько контрагентов.',
+      intent==='pay'?showPaymentForm(session,{source:client.profile.accounts[0],purpose:purposeText}):undefined);
+  }
   const modelParty=parties.find(p=>p.unp===model?.party);
   let party=matched[0]||modelParty||slots.party||(dateFollowup?session.lastLookup.party:undefined);
   const refersLast=/повтори(?:ть)?(?: его| этот| последний| плат[её]ж| последнюю)?[.!]?$/i.test(s)||/этот|его|same|that payment/i.test(s);
   if(!party&&refersLast&&session.lastRow)party=parties.find(p=>p.unp===session.lastRow.unp);
   const parsed=slots.needPurpose?undefined:amountIn(purposeText?s.replace(purposeText,''):s,party);
   const amount=parsed===undefined?slots.amount:parsed;
-  const ask=(message,why,extra={})=>{session.slots={...slots,intent,party,amount,...extra};return answer(message,why);};
+  const accountHint=accountReference(s);
+  const accountMatches=accountHint?client.profile.accounts.filter(account=>account.endsWith(accountHint)):[];
+  const account=accountMatches[0]??(dateFollowup?session.lastLookup.account:slots.source);
+  const ask=(message,why,extra={})=>{
+    session.slots={...slots,intent,party,amount,source:account,purpose:purposeText||slots.purpose,...extra};
+    const current=session.slots;
+    return answer(message,why,intent==='pay'?showPaymentForm(session,{
+      source:current.source??client.profile.accounts[0], ...partyFields(current.party),
+      amount:current.amount==null?'':String(current.amount),purpose:current.purpose,
+    }):undefined);
+  };
   if(intent==='pay'&&!slots.needPurpose&&(dateQuery.error||(dateHint&&
     (dateQuery.dateFrom!==asOf||dateQuery.dateTo!==asOf))))return answer(
     dateQuery.error??'Saldo может подготовить платёж на дату сценария '+asOf+'. Для другой даты могу посчитать сценарий без отправки.',
@@ -477,11 +492,8 @@ export function runAgent(ctx,session,input,expected,model) {
     return ask((intent==='pay'&&amount===undefined?'Укажите сумму и получателя. ':'Уточните контрагента. ')+(parties.length?'В справочнике: '+parties.map(p=>p.name).join(', ')+'.':'Справочник этого клиента пуст.'),'Без однозначного получателя нельзя выбрать реквизиты.',{dates});
   }
   const params=new URLSearchParams({docType:'PAYDOCBY',limit:'100'});
-  const accountHint=accountReference(s);
-  const accountMatches=accountHint?client.profile.accounts.filter(account=>account.endsWith(accountHint)):[];
   if(accountHint&&accountMatches.length!==1)return ask('Уточните номер счёта из раздела «Счета и остатки».',
-    'Указанный счёт не удалось однозначно сопоставить с выбранной компанией.');
-  const account=accountMatches[0]??(dateFollowup?session.lastLookup.account:undefined);
+    'Указанный счёт не удалось однозначно сопоставить с выбранной компанией.',{source:''});
   const selected=intent==='search'||intent==='repeat'
     ? requestedId||(!matched.length&&refersLast&&intent==='repeat'?session.lastRow?.id:null):null;
   if(selected)params.set('id',selected);
@@ -512,7 +524,7 @@ export function runAgent(ctx,session,input,expected,model) {
       const rows=docs.slice(0,12).map(doc=>[`${doc.date} · ${doc.name}`,`${moneyText(doc.amount)} · ${doc.status}`]);
       return answer(`Найдено операций${range}: ${docs.length}. Исполнено на ${moneyText(total)}.`,
         'Итог включает только исполненные документы. В карточке показаны до 12 последних операций.',
-        {kind:'analysis',title:'История операций',rows,explanation:'Суммы и статусы получены из банковского API.'});
+         {kind:'analysis',title:'История операций',rows,explanation:'Суммы и статусы взяты из истории платежей. Отменённые и неисполненные платежи не вошли в итог.'});
     }
     if(intent==='search')return answer('Найдена операция'+range+' — '+row.name+', '+moneyText(row.amount)+'.','В документах банка найдено '+docs.length+' совпадений. Выбран документ № '+row.id+' от '+row.date+'.',{kind:'found',row});
     party=parties.find(p=>p.unp===row.unp);
@@ -521,11 +533,12 @@ export function runAgent(ctx,session,input,expected,model) {
   const value=intent==='repeat'?(amount??row.amount):amount;
   if(value==null || value<=0)return ask('Какую сумму в BYN подготовить для '+party.name+'?', 'Сумма обязательна для черновика.');
   const profile=get(root);
-  const source=account??(row&&profile.accounts.includes(row.from)?row.from:profile.accounts[0]);
+  const defaultSource=profile.accounts.find(item=>Object.hasOwn(client.balances,item))??profile.accounts[0];
+  const source=account??(row&&profile.accounts.includes(row.from)?row.from:defaultSource);
   if(!source)return answer('У компании нет доступного счёта для платежа.','В профиле клиента отсутствуют счета.');
   const balance=get('/api/v1/accounts/'+source+'/balance');
   const available=Number(balance.balance);
-  if(available<value)return answer('На счёте ••'+source.slice(-4)+' доступно '+moneyText(available)+'. Для платежа '+moneyText(value)+' средств недостаточно.','Сравнил сумму с доступным остатком на счёте списания.');
+  if(available<value)return ask('На счёте ••'+source.slice(-4)+' доступно '+moneyText(available)+'. Для платежа '+moneyText(value)+' средств недостаточно.','Сравнил сумму с доступным остатком на счёте списания.',{source,amount:value});
   const purpose=intent==='repeat'?row.purpose:(slots.needPurpose?text:paymentPurpose(text)||slots.purpose);
   if(!purpose)return ask('Укажите назначение платежа для '+party.name+' на '+moneyText(value)+'.','Получатель и сумма известны. Для нового платежа требуется назначение.',{needPurpose:true,amount:value});
   return prepareDraft(profile,party,source,balance,value,purpose,intent==='repeat'?row:null);
@@ -533,23 +546,7 @@ export function runAgent(ctx,session,input,expected,model) {
   function prepareDraft(profile,party,source,balance,value,purpose,repeated){
     const available=Number(balance.balance);
     if(available<value)return answer('На счёте ••'+source.slice(-4)+' доступно '+moneyText(available)+'. Для платежа '+moneyText(value)+' средств недостаточно.','Сравнил сумму с доступным остатком на счёте списания.');
-    let risk;
-    try{risk=paymentRisk(get,profile,balance,amounts(value));}
-    catch(error){
-      if(!(error instanceof FinancialError))throw error;
-      risk={level:'insufficient_data',available:amounts(available),alternatives:[]};
-    }
-    const id=call('POST',root+'/documents',{docType:'PAYDOCBY'}).id;
-    const attrs={PAYMENT_PURPOSE:purpose,COMMON_COLUMNS_DOC_DATE:asOf.split('-').reverse().join('.'),COMMON_COLUMNS_CUSTOMER_ACCOUNT:source,
-      COMMON_COLUMNS_CONTRAGENT:party.name,COMMON_COLUMNS_CONTRAGENT_IDENTIFICATION_NUMBER:party.unp,
-      COMMON_COLUMNS_CONTRAGENT_ACCOUNT:party.account,COMMON_COLUMNS_CONTRAGENT_BANK_BIC:party.bic,
-      COMMON_COLUMNS_CUSTOMER_UNP:profile.unp,COMMON_COLUMNS_AMOUNT:value.toFixed(2),COMMON_COLUMNS_CUSTOMER_CURRENCY_CODE:'933'};
-    const doc=call('PATCH',root+'/documents/'+id,{attributes:Object.entries(attrs).map(([enumName,value])=>({enumName,value}))});
-    const draft=unpack(doc);
-    session.pending={kind:'payment',id,row:draft,risk:{...risk,revision:id}};
-    const discrepancy=repeated && repeated.to!==party.account?' Счёт в истории отличается от справочника. Проверьте текущий счёт получателя.':'';
-    return answer('Черновик подготовлен. Проверьте реквизиты и подтвердите отправку в демо-банк.'+discrepancy,
-      (repeated?'Сумма и назначение основаны на документе № '+repeated.id+'. ':'Сумма и назначение получены из диалога. ')+
-      'Реквизиты сверены по УНП '+party.unp+'. На счёте списания '+moneyText(available)+'.'+discrepancy,session.pending);
+    const {content,reason,card}=preparePayment(ctx,session,{profile,party,source,balance,value,purpose,repeated});
+    return answer(content,reason,card);
   }
 }

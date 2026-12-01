@@ -56,11 +56,13 @@ function snapshot(get, profile, accounts, cachedBalance) {
     if (offset + page.documents.length >= page.total || page.documents.length === 0) break;
   }
   const selected = new Set(accounts);
+  const historyFrom = profile.demoExpenseHistoryFrom;
   return normalizeMockBankSnapshot({
     asOf, profile: { ...profile, accounts }, balances,
     documents: accounts.length === profile.accounts.length ? documents
       : documents.filter(document => selected.has(document.attributes.find(attribute =>
         attribute.enumName === 'COMMON_COLUMNS_CUSTOMER_ACCOUNT')?.value)),
+    ...(historyFrom && {historyFrom,historyTo:shiftDay(asOf,-1),outgoingComplete:true}),
   });
 }
 

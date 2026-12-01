@@ -8,7 +8,7 @@ const unknown = {
   deficitAmount: null, hasGap: null, adequacy: 'unknown', maximumSpend: null,
 };
 
-function compareAccount(data, account, { amountMinor, date, endDate, query }) {
+function compareAccount(data, account, { amountMinor, date, endDate, query, reserve, allowIncomplete }) {
   const { id: accountId, currency, balance, availableBalance = null } = account;
   const options = { accountId, currency, endDate };
   const summary = { accountId, currency, balance, availableBalance, ...unknown };
@@ -28,7 +28,7 @@ function compareAccount(data, account, { amountMinor, date, endDate, query }) {
     const adequacy = usableAtStart == null ? 'unknown' : amountMinor > usableAtStart ? 'insufficient'
       : hasGap ? 'cash-gap' : 'sufficient';
     const limit = query === 'maximum'
-      ? calculateSafeSpending(data, { ...modifiedOptions, date, allowIncomplete: true })
+      ? calculateSafeSpending(data, { ...modifiedOptions, date, reserve, allowIncomplete })
       : null;
     return {
       ...summary, afterPurchase: beforePurchase == null ? null : add(beforePurchase, -amountMinor),
@@ -39,6 +39,7 @@ function compareAccount(data, account, { amountMinor, date, endDate, query }) {
       hasGap, adequacy, maximumSpend: limit?.amount ?? null,
       baselineCashflows: projection.operations.length,
       ...(projection.operations.length>0&&{daily:forecast.daily.map(({date,balance})=>({date,balance}))}),
+      ...(limit && {limit:{status:limit.status,minimum:limit.minimumFromDate,date:limit.minimumDate,availableCap:limit.availableCap}}),
       missingData: [...new Set([...forecast.missingData, ...(availableBalance == null ? ['availableBalance'] : [])])],
       warnings: forecast.warnings,
       facts: forecast.facts,
@@ -53,10 +54,11 @@ function compareAccount(data, account, { amountMinor, date, endDate, query }) {
 
 export function compareAccounts({
   data, accountIds, currency, amountMinor = 0, date, endDate, strategy, query, failedAccounts = [],
+  reserve = 0, allowIncomplete = true,
 }) {
   const ids = new Set(accountIds ?? data.accounts.map(account => account.id));
   const accountComparisons = data.accounts.filter(account => ids.has(account.id) && account.currency === currency)
-    .map(account => compareAccount(data, account, { amountMinor, date, endDate, query }));
+    .map(account => compareAccount(data, account, { amountMinor, date, endDate, query, reserve, allowIncomplete }));
   const unavailable = [...new Set(failedAccounts)].filter(id => ids.has(id));
   const viable = accountComparisons.filter(row => row.adequacy === 'sufficient');
   viable.sort((a, b) => (strategy === 'highest' ? b.availableBalance - a.availableBalance : 0) ||
@@ -70,6 +72,7 @@ export function compareAccounts({
   ])];
   return {
     requestedAmount: amountMinor, currency, requestedDate: date, endDate, accountComparisons,
+    ...(query === 'maximum' && {reserve}),
     unavailableAccounts: unavailable,
     recommendedAccount: candidate?.accountId ?? null,
     recommendationReasons: candidate ? [

@@ -1,4 +1,6 @@
 FROM node:24-bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends poppler-utils unzip \
+    && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
 COPY --chown=node:node package.json server.mjs agent.mjs bank.mjs workspace.mjs ./
 COPY --chown=node:node src ./src

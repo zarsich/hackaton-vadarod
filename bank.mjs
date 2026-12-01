@@ -1,7 +1,9 @@
 import { readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
+import { demoFixtures } from './data/demo-fixtures.mjs';
 
-export const fixtures = JSON.parse(readFileSync(new URL('./data/bank.json', import.meta.url)));
+const originalFixtures = JSON.parse(readFileSync(new URL('./data/bank.json', import.meta.url)));
+export const fixtures = { ...originalFixtures, ...demoFixtures };
 export const asOf = '2026-12-01';
 export const money = n => new Intl.NumberFormat('ru-RU', {minimumFractionDigits:2,maximumFractionDigits:2}).format(n);
 export const requireThat = (condition, message, status = 400) => {

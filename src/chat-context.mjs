@@ -6,7 +6,7 @@ const search = /^(?:найди|поищи|ищи|покажи|поиск)(?!\p{L
 const cancel = /^(?:нет(?:,?\s+отмени)?|неа|no|отмени(?:ть| сценарий)?|отмена|забудь|проехали|не надо)[.!?]*$/u;
 const explain = /^(?:а\s+)?(?:почему|объясни|поясни|обоснуй)(?!\p{L})/u;
 const gap = /кассов\p{L}*\s+разрыв|дефицит\p{L}*|нехватк\p{L}*/u;
-const maximum = /безопасн\p{L}*\s+лимит|лимит расход|сколько.{0,30}(?:потрат|трат)|сколько\s+максимум/u;
+const maximum = /безопасн\p{L}*\s+лимит|лимит\s+(?:расход|по счет|на расход)|(?:оцен|рассчит|посчит)\p{L}*.{0,14}\sлимит|сколько.{0,30}(?:потрат|трат)|сколько\s+максимум/u;
 const liquidity = /хватит.{0,45}(?:конца\s+месяца|до\s+зарплат)|ликвидност.{0,20}до/u;
 const purchase = /(?:могу|можно|смогу|сможем|хочу|планирую|хватит|потяну|позвол\p{L}*).{0,35}(?:куп|покуп|приобрет|потра[тч]|оплат)|(?:если|смоделируй|сценарий).{0,35}(?:потра[тч]|расход|закуп|куп|покуп|оплат)|^(?:(?:я|мы)\s+)?(?:куплю|купим|потрачу|потратим)(?!\p{L})/u;
 const whatIf = /^(?:а[, ]*если|что будет[, ]*если|лучше|тогда)(?!\p{L})/u;
@@ -16,6 +16,7 @@ function sanitizePatch(patch) {
   const clean = {};
   if (!patch || typeof patch !== 'object') return clean;
   if (patch.amountMinor === null || Number.isSafeInteger(patch.amountMinor) && patch.amountMinor > 0) clean.amountMinor = patch.amountMinor;
+  if (patch.reserveMinor === null || Number.isSafeInteger(patch.reserveMinor) && patch.reserveMinor >= 0) clean.reserveMinor = patch.reserveMinor;
   if (patch.currency === null || typeof patch.currency === 'string' && /^[A-Z]{3}$/u.test(patch.currency)) clean.currency = patch.currency;
   for (const key of ['date', 'endDate']) {
     if (!Object.hasOwn(patch, key)) continue;
@@ -29,9 +30,11 @@ function sanitizePatch(patch) {
 
 function runScenario(previous, patch, query, asOf) {
   const { goal, intent, amountMinor = null, currency = 'BYN', date = asOf,
-    endDate, explicitHorizon, accountStrategy = 'any', accountHint = null, accountOrdinal = null } = previous;
+    endDate, explicitHorizon, accountStrategy = 'any', accountHint = null, accountOrdinal = null, reserveMinor } = previous;
   const scenario = { goal, intent, amountMinor, currency, date, endDate, accountStrategy, accountHint, accountOrdinal,
-    query: query ?? (Object.keys(patch).length ? 'compare' : previous.query ?? 'compare'), ...patch };
+    ...(reserveMinor !== undefined && {reserveMinor}),
+    query: query ?? (previous.query === 'maximum' && !Object.hasOwn(patch,'amountMinor') ? 'maximum' :
+      Object.keys(patch).length ? 'compare' : previous.query ?? 'compare'), ...patch };
   if (explicitHorizon || Object.hasOwn(patch, 'endDate')) scenario.explicitHorizon = true;
   if (!scenario.explicitHorizon && (!scenario.endDate || Object.hasOwn(patch, 'date'))) {
     const horizon = monthEnd(asOf);
@@ -55,10 +58,12 @@ function completeTurn(scenario, asOf) {
     date: 'Уточните дату операции. Она должна быть не раньше даты анализа.',
     endDate: 'Уточните конец прогноза. Он должен включать дату покупки и попадать в следующие 366 дней.',
     account: 'Уточните счёт или скажите, что счёт неважен.',
+    reserveMinor: 'Укажите резерв не меньше нуля в валюте счёта, например «резерв 500 BYN».',
   };
   const missing = [];
   if (scenario.intent === 'purchase' && scenario.amountMinor == null) missing.push('amountMinor');
   if (!scenario.currency) missing.push('currency');
+  if (scenario.query === 'maximum' && scenario.reserveMinor === null) missing.push('reserveMinor');
   if (!scenario.date || scenario.date < asOf || daysBetween(asOf, scenario.date) > 366) missing.push('date');
   if (!scenario.endDate || scenario.endDate < (scenario.date ?? asOf) ||
       daysBetween(asOf, scenario.endDate) > 366) missing.push('endDate');
@@ -72,15 +77,15 @@ export function resolveFinancialTurn({ text, previous, patch, localIntent, model
   if (!normalized) return null;
   const clean = sanitizePatch(patch);
   const patchPresent = Object.keys(clean).length > 0;
-  const query = gap.test(normalized) ? 'gap' : maximum.test(normalized) ? 'maximum' : null;
+  const query = maximum.test(normalized) ? 'maximum' : gap.test(normalized) ? 'gap' : null;
   const isPurchase = purchase.test(normalized);
   const isLiquidity = liquidity.test(normalized);
   const explicitSearch = search.test(normalized) && !query;
-  const follows = patchPresent && (whatIf.test(normalized) || Boolean(clean.accountStrategy) ||
+  const follows = patchPresent && (whatIf.test(normalized) || Boolean(clean.accountStrategy) || Object.hasOwn(clean,'reserveMinor') ||
     normalized.split(/\s+/u).length <= 4 || modelIntent === 'followup');
   const distinct = ['payment', 'transfer', 'repeat', 'view'].includes(localIntent) || payment.test(normalized) ||
     localIntent === 'pay' && !isPurchase || explicitSearch ||
-    localIntent === 'balance' && !isPurchase && !isLiquidity && !(previous && follows);
+    localIntent === 'balance' && !query && !isPurchase && !isLiquidity && !(previous && follows);
   if (distinct) return previous ? { action: 'clear' } : null;
 
   if (previous) {
