@@ -55,7 +55,16 @@ dialog{color:var(--ink);background:var(--surface);border:1px solid var(--line);b
 .paymentRisk h3{font-size:.95rem;font-weight:650}
 .paymentRisk p,.analysisNote{color:var(--muted);font-size:.875rem;margin-top:10px}
 .result dd{font-variant-numeric:tabular-nums}
+.riskCompareForm,.riskCompareOutput:not(:empty){margin-top:12px}
+.riskFields{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px 8px;min-width:0;margin:10px 0 0;padding:0;border:0}
+.riskFields label{display:grid;gap:4px;min-width:0;color:var(--ink);font-size:.875rem}
+.riskFields input{width:100%;min-width:0;padding:6px;border:1px solid var(--edge);border-radius:8px;color:var(--ink);background:var(--canvas);font-size:1rem}
+.riskFields .btn{grid-column:1/-1;justify-self:start}
+.riskCases{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;margin-top:12px}
+.riskCases h4{margin:0;font-size:.95rem;font-weight:650}
 @media(max-width:560px){
   .analysisPrompts .btn,#voiceButton{min-height:44px}
   #voiceButton{min-width:44px}
+  .riskFields,.riskCases{grid-template-columns:1fr}
+  .riskFields input{min-height:44px}
 }

@@ -52,6 +52,37 @@ test('Reject stale confirmation, cancel an active payment and retry failed signi
   s=await chat('Да',s.id);assert.match(last(s).content,/500/);assert.ok(s.pending);
   s=await chat('Подтверждаю',s.id);assert.equal(last(s).card.kind,'receipt');
 });
+test('Payment risk compares a custom scenario on the active draft without changing what is signed',async t=>{
+  const {chat,api}=await setup(t);
+  const draft=await chat('Повтори платёж Альфе за 11.11.2026');
+  const revision=draft.pending.id;
+  const request={sessionId:draft.id,revision,amount:'30 000,75',date:'2026-12-01',reserve:'500,25'};
+  const before=await api('workspace');
+  const comparison=await api('payment-risk',request);
+  assert.equal(comparison.code,200);
+  assert.equal(comparison.revision,revision);
+  assert.equal(comparison.reserve,50025);
+  assert.equal(comparison.draft.amount,125000);
+  assert.equal(comparison.alternative.amount,3000075);
+  assert.equal(comparison.alternative.level,'high');
+  assert.equal((await api('payment-risk',{...request,date:'2026-12-08'})).alternative.date,'2026-12-08');
+  for(const invalid of [{amount:'0'},{amount:'1 2'},{reserve:'-1'},{date:'2026-12-32'},{date:'2027-01-01'}]){
+    assert.equal((await api('payment-risk',{...request,...invalid})).code,400);
+  }
+  assert.equal((await api('payment-risk',{...request,revision:revision+1})).code,409);
+  assert.equal((await api('payment-risk',request,'2000000030')).code,404);
+  await api('demo/failure',{enabled:true});
+  assert.equal((await api('payment-risk',request)).code,500);
+  assert.equal((await api('payment-risk',request)).code,200);
+
+  const after=await api('workspace');
+  assert.deepEqual(after.accounts,before.accounts);
+  assert.deepEqual(after.documents,before.documents);
+  assert.equal(after.audit.filter(entry=>entry.path?.endsWith('/sign')).length,0);
+  const confirmed=await chat('Да',draft.id,{expected:revision});
+  assert.equal(last(confirmed).card.row.amount,1250);
+  assert.equal((await api('payment-risk',request)).code,409);
+});
 test('Clarify incomplete and invalid payments, preserve amount while receiving purpose',async t=>{
   const {chat}=await setup(t);
   let s=await chat('Переведи денег');assert.match(last(s).content,/сумму и получателя/);

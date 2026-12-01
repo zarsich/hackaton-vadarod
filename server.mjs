@@ -7,6 +7,7 @@ import {fileURLToPath,pathToFileURL} from 'node:url';
 import {fixtures,bank,event,requireThat} from './bank.mjs';
 import {runAgent,interpretIntent} from './agent.mjs';
 import {modelStatus} from './src/chat-model.mjs';
+import {compareDraftRisk} from './src/saldo-analysis.mjs';
 import {newState,snapshot,changeView} from './workspace.mjs';
 
 const base=dirname(fileURLToPath(import.meta.url)),publicDir=resolve(base,'public');
@@ -79,7 +80,7 @@ export function makeServer(dbPath=process.env.SALDO_DB||resolve(base,'.runtime/s
       }
       db.exec('BEGIN IMMEDIATE');
       try {
-        const state=read(id);let result;
+         const state=read(id);let result,status=200;
         if(chat){
           let session=state.sessions.find(s=>s.id===body.sessionId);
           if(!session){
@@ -107,10 +108,17 @@ export function makeServer(dbPath=process.env.SALDO_DB||resolve(base,'.runtime/s
             session.messages.push({...reply,time:new Date().toISOString()});
           }
           result=session;
-        }else if(url.pathname==='/api/views')result=changeView(state,body);
+         }else if(url.pathname==='/api/views')result=changeView(state,body);
+         else if(url.pathname==='/api/payment-risk'){
+           try{result=compareDraftRisk(client,state,body);}
+           catch(error){
+             if(error.status!==500)throw error;
+             status=500;result={error:error.message};
+           }
+         }
         else if(url.pathname==='/api/demo/failure'){state.failNext=body.enabled===true;result={enabled:state.failNext};event(state,null,'demo.failure.configured',result);}
         else requireThat(false,'Метод не найден.',404);
-        write(id,state);db.exec('COMMIT');return send(200,result);
+         write(id,state);db.exec('COMMIT');return send(status,result);
       }catch(e){db.exec('ROLLBACK');throw e;}
     }catch(e){send(e.status||500,{error:e.status?e.message:'Не удалось обработать запрос.'});}
   }).on('close',()=>db.close());

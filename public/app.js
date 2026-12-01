@@ -100,14 +100,42 @@ function home(){
 function detailRow(label,value){return `<div><dt>${e(label)}</dt><dd>${e(value)}</dd></div>`;}
 const riskLabels={high:'Высокий',medium:'Средний',low:'Низкий',insufficient_data:'Недостаточно данных'};
 const minorMoney=value=>value==null?'Нет оценки':money(value/100)+' BYN';
-function riskSummary(risk){
-  return `<section class="paymentRisk" data-level="${e(risk.level)}" aria-label="Оценка риска платежа">
-  <h3>Риск платежа: ${e(riskLabels[risk.level]||riskLabels.insufficient_data)}</h3>
+function riskComparisonForm(row,endDate){
+  return `<details class="riskCompare"><summary>Проверить свою сумму, дату и резерв</summary>
+    <form class="riskCompareForm" data-revision="${e(row.id)}">
+      <p>Дата — в пределах 30 дней от даты сценария. Резерв — минимум, который должен остаться на счёте.</p>
+      <fieldset class="riskFields">
+        <label>Сумма, BYN<input name="amount" inputmode="decimal" maxlength="20" value="${e(row.amount.toFixed(2).replace('.',','))}" required></label>
+        <label>Дата<input name="date" type="date" value="${e(row.date)}" min="${e(row.date)}" ${endDate?`max="${e(endDate)}"`:''} required></label>
+        <label>Резерв, BYN<input name="reserve" inputmode="decimal" maxlength="20" value="0" required></label>
+        <button class="btn" type="submit">Сравнить с черновиком</button>
+      </fieldset>
+      <div class="riskCompareOutput" role="status"></div>
+    </form>
+  </details>`;
+}
+function riskComparisonResult({draft,alternative,reserve}){
+  const column=(title,scenario)=>`<section><h4>${title}</h4><dl>
+    ${detailRow('Сумма и дата',minorMoney(scenario.amount)+' · '+date(scenario.date))}
+    ${detailRow('Риск',riskLabels[scenario.level]||riskLabels.insufficient_data)}
+    ${detailRow('Минимальный остаток',minorMoney(scenario.minimum))}
+    ${scenario.minimum==null?'':detailRow('Относительно резерва',
+      scenario.minimum<reserve?'Ниже на '+minorMoney(reserve-scenario.minimum):
+        scenario.minimum>reserve?'Выше на '+minorMoney(scenario.minimum-reserve):'На уровне резерва')}
+    ${scenario.firstGap?detailRow('Первый разрыв',date(scenario.firstGap)+' · '+minorMoney(scenario.deficit)):''}
+  </dl></section>`;
+  return `<p>Резерв для обоих вариантов: ${e(minorMoney(reserve))}.</p>
+    <div class="riskCases">${column('Текущий черновик',draft)}${column('Ваш вариант',alternative)}</div>`;
+}
+function riskSummary(risk,row,pending){
+  return `<section class="paymentRisk" data-level="${e(risk?.level)}" aria-label="Оценка риска платежа">
+  ${risk?`<h3>Риск платежа: ${e(riskLabels[risk.level]||riskLabels.insufficient_data)}</h3>
   <dl>${detailRow('Доступно сейчас',minorMoney(risk.available))}${detailRow('Минимум после платежа',minorMoney(risk.minimum))}
   ${risk.firstGap?detailRow('Первый разрыв',date(risk.firstGap)+' · '+minorMoney(risk.deficit)):''}
   ${detailRow('Безопасный лимит',minorMoney(risk.limit))}</dl>
   ${risk.alternatives.length?`<details><summary>Сравнить сумму и дату</summary><dl>${risk.alternatives.map(a=>
-    detailRow(date(a.date)+' · '+minorMoney(a.amount),riskLabels[a.level]+(a.minimum==null?'':' · минимум '+minorMoney(a.minimum)))).join('')}</dl></details>`:''}
+    detailRow(date(a.date)+' · '+minorMoney(a.amount),riskLabels[a.level]+(a.minimum==null?'':' · минимум '+minorMoney(a.minimum)))).join('')}</dl></details>`:''}`:''}
+  ${pending?riskComparisonForm(row,risk?.endDate):''}
   <p>Оценка на 30 дней. Будущие поступления и обязательства не подтверждены. Варианты не меняют черновик.</p>
   </section>`;
 }
@@ -119,8 +147,9 @@ function card(c){
   if(c.kind==='forecast')return `<div class="result"><div class="resultTitle">${badge('trend','mint')}<b>Прогноз на декабрь</b></div><dl>${detailRow('Доступно сейчас',money(c.total)+' BYN')}${detailRow('Расходы по сценарию',money(c.spend)+' BYN')}${detailRow('Расчётный остаток',money(c.left)+' BYN')}</dl><small>Допущение · расходы как в ноябре, без новых поступлений.</small></div>`;
   if(c.kind==='analysis')return `<div class="result"><div class="resultTitle">${badge('trend','mint')}<b>${e(c.title)}</b></div><dl>${c.rows.map(([label,value])=>detailRow(label,value)).join('')}</dl>${c.daily?.length?`<details><summary>Остатки по дням</summary><dl>${c.daily.map(point=>detailRow(date(point.date),money(point.balance)+' BYN')).join('')}</dl></details>`:''}<p class="analysisNote">${e(c.explanation)}</p></div>`;
  if(c.kind==='balance')return `<div class="result"><dl>${c.balances.map(a=>detailRow('Счёт •• '+a.accountNumber.slice(-4),money(a.balance)+' BYN')).join('')}</dl></div>`;
- const r=c.row;
-  return `<div class="result"><div class="resultTitle">${badge(c.kind==='receipt'?'check':'doc',c.kind==='receipt'?'mint':'rose')}<div><small>${c.kind==='payment'?'Черновик платежа':e(r.status)}</small><b>${e(r.name)}</b></div></div><div class="bigNum">${money(r.amount)} <small>BYN</small></div><dl>${detailRow('Документ','№ '+r.id+' · '+date(r.date))}${detailRow('Назначение',r.purpose)}${detailRow('Счёт получателя',r.to)}${detailRow('БИК / УНП',r.bic+' / '+r.unp)}${detailRow('Счёт списания',r.from)}</dl>${c.kind==='payment'&&c.risk?.revision===c.id?riskSummary(c.risk):''}${c.kind==='payment'?decision(c,pending):c.kind==='found'?button('repeatFound','Повторить платёж','repeat','btn',r.name+' № '+r.id):''}</div>`;
+  const r=c.row;
+  const risk=c.risk?.revision===c.id?c.risk:null;
+   return `<div class="result"><div class="resultTitle">${badge(c.kind==='receipt'?'check':'doc',c.kind==='receipt'?'mint':'rose')}<div><small>${c.kind==='payment'?'Черновик платежа':e(r.status)}</small><b>${e(r.name)}</b></div></div><div class="bigNum">${money(r.amount)} <small>BYN</small></div><dl>${detailRow('Документ','№ '+r.id+' · '+date(r.date))}${detailRow('Назначение',r.purpose)}${detailRow('Счёт получателя',r.to)}${detailRow('БИК / УНП',r.bic+' / '+r.unp)}${detailRow('Счёт списания',r.from)}</dl>${c.kind==='payment'&&(risk||pending)?riskSummary(risk,r,pending):''}${c.kind==='payment'?decision(c,pending):c.kind==='found'?button('repeatFound','Повторить платёж','repeat','btn',r.name+' № '+r.id):''}</div>`;
 }
 function decision(c,pending){
  if(!pending)return '<small class="muted">Запрос закрыт</small>';
@@ -276,10 +305,24 @@ document.addEventListener('click',ev=>{
  const el=ev.target.closest('[data-action]');if(!el)return;
  ev.preventDefault();action(el.dataset.action,el.dataset.value).catch(err=>toast(err.message));
 });
+async function compareRisk(form,data){
+  const fields=form.querySelector('fieldset');
+  if(fields.disabled)return;
+  const output=form.querySelector('.riskCompareOutput');
+  fields.disabled=true;
+  output.textContent='Сравниваем варианты…';
+  try{
+    const result=await api('payment-risk',{sessionId:session.id,revision:Number(form.dataset.revision),
+      amount:data.get('amount'),date:data.get('date'),reserve:data.get('reserve')});
+    output.innerHTML=riskComparisonResult(result);
+  }catch(error){output.textContent=error.message;}
+  finally{fields.disabled=false;}
+}
 document.addEventListener('submit',async ev=>{
  ev.preventDefault();const f=ev.target,data=new FormData(f);
  try{
-   if(f.id==='composer'){await send($('#ask').value,session?.pending?.id);return;}
+    if(f.id==='composer'){await send($('#ask').value,session?.pending?.id);return;}
+    if(f.matches('.riskCompareForm')){await compareRisk(f,data);return;}
    if(f.id==='viewForm'){const view=await api('views',{action:'create',title:data.get('title'),columns:data.get('columns').split(',').map(s=>s.trim()).filter(Boolean)});await reload();nav('view',view.id);}
    if(f.id==='rowForm'){await api('views',{action:'row',id:activeView,rowId:f.dataset.row,cells:data.getAll('cell')});await reload();closeModal();render();}
  }catch(err){toast(err.message);}

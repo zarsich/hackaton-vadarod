@@ -1,10 +1,10 @@
-import { asOf, amounts, money } from '../bank.mjs';
+import { asOf, amounts, bank, money, requireThat, unpack } from '../bank.mjs';
 import {
   analyzeExpenses, assessPaymentRisk, calculateSafeSpending, compareFinancialScenarios, detectCashGaps,
   detectFinancialRisks, detectRecurringTransactions, FinancialError, forecastCashflow, simulateFinancialDecision,
 } from './analytics/index.mjs';
 import { normalizeMockBankSnapshot } from './analytics/mock-bank-adapter.mjs';
-import { daysBetween, shiftDay } from './analytics/shared.mjs';
+import { day, daysBetween, shiftDay } from './analytics/shared.mjs';
 
 const tools = {
   financial_forecast: 'Дневной прогноз',
@@ -178,12 +178,16 @@ export function runAnalysis({ get, profile, name, period, days, endDate, expense
   return { result, nextScenario };
 }
 
-export function paymentRisk(get, profile, balance, amount) {
+const paymentRiskHorizon = 30;
+
+export function paymentRisk(get, profile, balance, amount, comparison) {
   const accountId = balance.accountNumber;
   const snapshotForAccount = snapshot(get, profile, [accountId], balance);
   const smaller = Math.round(amount * 0.8);
+  const alternatives = comparison ? [comparison.alternative]
+    : [...(smaller > 0 && smaller < amount ? [{ amount: smaller }] : []), { date: shiftDay(asOf, 7) }];
   const result = assessPaymentRisk(snapshotForAccount, { accountId, currency: 'BYN', amount, date: asOf }, {
-    horizon: 30, alternatives: [...(smaller > 0 && smaller < amount ? [{ amount: smaller }] : []), { date: shiftDay(asOf, 7) }],
+    horizon: paymentRiskHorizon, reserve: comparison?.reserve ?? 0, alternatives,
   });
   return {
     level: result.riskLevel,
@@ -192,7 +196,49 @@ export function paymentRisk(get, profile, balance, amount) {
     firstGap: result.cashGap?.after.firstNegativeDate ?? null,
     deficit: result.cashGap?.after.maxDeficit ?? null,
     limit: result.safeSpending.amount,
-    alternatives: result.alternatives.map(({ date, paymentAmount, riskLevel, minimumBalance, maxDeficit }) =>
-      ({ date, amount: paymentAmount, level: riskLevel, minimum: minimumBalance, deficit: maxDeficit })),
+    endDate: shiftDay(asOf, paymentRiskHorizon),
+    alternatives: result.alternatives.map(({ date, paymentAmount, riskLevel, minimumBalance, firstNegativeDate, maxDeficit }) =>
+      ({ date, amount: paymentAmount, level: riskLevel, minimum: minimumBalance, firstGap: firstNegativeDate, deficit: maxDeficit })),
+  };
+}
+
+function comparisonAmount(value, allowZero) {
+  const text = typeof value === 'string' ? value.trim() : '';
+  const decimal = /^(?:\d{1,11}|\d{1,3}(?:[\u00A0\u202F ]\d{3}){1,3})(?:[.,]\d{1,2})?$/u;
+  const number = decimal.test(text) ? Number(text.replace(/[\u00A0\u202F ]/gu, '').replace(',', '.')) : NaN;
+  requireThat(number >= (allowZero ? 0 : 0.01) && number <= 1e10, allowZero
+    ? 'Укажите резерв от 0 BYN с точностью до копейки.'
+    : 'Укажите положительную сумму в BYN с точностью до копейки.');
+  return amounts(number);
+}
+
+export function compareDraftRisk(client, state, { sessionId, revision, amount, date, reserve }) {
+  const session = state.sessions.find(item => item.id === sessionId);
+  requireThat(session, 'Чат не найден.', 404);
+  const pending = session.pending;
+  requireThat(Number.isSafeInteger(revision) && pending?.kind === 'payment' && pending.id === revision,
+    'Этот черновик уже закрыт или заменён. Откройте актуальный черновик.', 409);
+  const document = state.documents.find(item => item.id === revision && item.session === sessionId && item.status.name === 'Черновик');
+  requireThat(document, 'Этот черновик уже закрыт или недоступен.', 409);
+
+  const alternativeAmount = comparisonAmount(amount, false);
+  const minimumReserve = comparisonAmount(reserve, true);
+  let executionDate;
+  try { executionDate = day(date); }
+  catch { requireThat(false, 'Укажите корректную дату сравнения.'); }
+  requireThat(executionDate >= asOf && executionDate <= shiftDay(asOf, paymentRiskHorizon),
+    'Дата сравнения должна быть в пределах 30 дней от даты сценария.');
+
+  const draft = unpack(document);
+  const get = path => bank({ client, state, sid:sessionId }, 'GET', path);
+  const balance = get(`/api/v1/accounts/${draft.from}/balance`);
+  const risk = paymentRisk(get, client.profile, balance, amounts(draft.amount), {
+    alternative: { amount: alternativeAmount, date: executionDate }, reserve: minimumReserve,
+  });
+  return {
+    revision, reserve: minimumReserve,
+    draft: { date: draft.date, amount: amounts(draft.amount), level: risk.level, minimum: risk.minimum,
+      firstGap: risk.firstGap, deficit: risk.deficit },
+    alternative: risk.alternatives[0],
   };
 }
