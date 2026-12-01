@@ -3,7 +3,7 @@ import {parseScenarioLanguage} from './scenario-language.mjs';
 export const foldWorkspace = value => String(value??'').trim().toLowerCase().replace(/ё/gu,'е');
 const tokens = value => foldWorkspace(value).match(/[\p{L}\d]+/gu)??[];
 const base = word => word.replace(/^закуп(?:ка|ки|ок|ках|ку|ке|ками)$/u,'закупк')
-  .replace(/^(\p{L}{4,}?)(?:ого|его|ами|ями|ах|ях|ов|ев|ой|ый|ая|ия|ом|а|я|и|ы|у|е)$/u,'$1');
+  .replace(/^(\p{L}{4,}?)(?:ого|его|ами|ями|ых|их|ые|ие|ах|ях|ов|ев|ой|ый|ая|ия|ом|а|я|и|ы|у|е)$/u,'$1');
 
 function oneEdit(a,b){
   if(Math.abs(a.length-b.length)>1)return false;

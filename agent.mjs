@@ -249,9 +249,14 @@ export function runAgent(ctx,session,input,expected,model) {
       if(pending.kind==='entry'){session.businessDraft=null;session.businessEntry=null;}
       return answer('Отменено.','Вы отклонили предложение. Отправки или создания представления не было.');
     }
-    if(['entry','source','linked','extend','view'].includes(pending.kind)&&!relatedConfirmation&&
+    if(['entry','source','linked','extend','view','viewChange'].includes(pending.kind)&&!relatedConfirmation&&
         session.messages.at(-2)?.card?.id!==pending.id){
       return answer('Подтвердите изменения на актуальной карточке.','Требуется подтверждение показанного предпросмотра.');
+    }
+    if(pending.kind==='viewChange'){
+      const result=confirmBusiness(state,session,sid,pending);
+      return answer(result.deleted?'Представление удалено.':'Изменения сохранены.',
+        'Выполнено подтверждённое изменение рабочего пространства.',result.deleted?undefined:{kind:'openView',id:result.id});
     }
     if(['entry','source','linked','extend'].includes(pending.kind)){
       const view=confirmBusiness(state,session,sid,pending);

@@ -2,6 +2,7 @@ import {icon as I} from './icons.js';
 import {bindServerVoice} from './server-voice.js';
 import {bindVoice} from './voice.js';
 import {renderComparison} from './finance-comparison.js';
+import {createSubmission,displayCell,workspaceCsv} from './workspace-cells.js';
 const $=q=>document.querySelector(q);
 const e=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const money=v=>new Intl.NumberFormat('ru-RU',{minimumFractionDigits:2,maximumFractionDigits:2}).format(v);
@@ -14,6 +15,7 @@ const badge=(icon,tone='rose')=>`<span class="badge ${tone}">${I(icon,20)}</span
 const titleNames={home:'Ассистент',chat:'Ассистент',views:'Представления',view:'Представления',integrations:'Интеграции',audit:'Журнал действий',sessions:'Чаты'};
 let ws,session=null,page='home',activeView='',busy=false,client=localStorage.getItem('saldo-client')||'2000000020',filter='',draftInput='',failedSend=null;
 let outgoing=null,workspaceRefresh=null;
+let manualSelection=null,rowSubmission=null,manualPending=false;
 let menuOpen=false,lastFocus=null;
 let voice=null;
 const analysisPrompts=['Сводка бизнеса','Дневной прогноз на неделю','Покажи регулярные платежи','Сравни сценарии','Покажи анализ расходов'];
@@ -33,7 +35,7 @@ function closeModal(){if($('#modal').open)$('#modal').close();}
 $('#modal').addEventListener('close',()=>lastFocus?.isConnected&&lastFocus.focus());
 function switchMenu(open){menuOpen=open;document.body.classList.toggle('nav-open',open);}
 function nav(next,value=''){
-  closeModal();switchMenu(false);filter='';
+  closeModal();switchMenu(false);filter='';manualSelection=null;
   const route=next==='home'?'':next+(value?'/'+encodeURIComponent(value):'');
   if(location.hash.slice(1)===route)loadRoute();else location.hash=route;
 }
@@ -147,7 +149,7 @@ function riskSummary(risk,row,pending){
 }
 function card(c){
  if(!c)return '';
- if(c.kind==='openView')return button('view','Открыть представление','grid','btn',c.id);
+ if(c.kind==='openView')return ws.deletedViewIds?.includes(c.id)?'':button('view','Открыть представление','grid','btn',c.id);
  const pending=session?.pending?.id===c.id;
  if(c.kind==='businessReport'||c.kind==='businessQuery'){
    const report=c.kind==='businessReport';
@@ -155,9 +157,12 @@ function card(c){
    return `<div class="result businessResult"><div class="resultTitle">${badge(report?'layers':'grid','mint')}<b>${e(report?'Банк и реестры':c.title)}</b></div>
      <dl>${c.metrics.map(([label,value])=>detailRow(label,value)).join('')}</dl>
      ${report?(c.sources.length?'<div class="sourceLinks">'+c.sources.map(x=>button('view',x.title+(x.origin==='demo'?' · демо':'')+(x.stamp?' · '+new Date(x.stamp).toLocaleDateString('ru-RU'):''),'link','btn',x.id)).join('')+'</div>':'')+(c.missing.length?button('integrations','Не подключены: '+c.missing.join(', '),'plug','textBtn'):''):
-     table(c.columns,c.rows.map(row=>row.map(e)))+'<div class="actions">'+button('view','Открыть источник','grid','btn',c.viewId)+(current?button('saveQuery','Сохранить выборку','plus','btn'):'')+'</div>'}</div>`;
+     table(c.columns,c.rows.map(row=>row.map(value=>e(displayCell(value)))))+'<div class="actions">'+(ws.views.some(v=>v.id===c.viewId)?button('view','Открыть источник','grid','btn',c.viewId):'')+(current&&ws.views.some(v=>v.id===c.viewId)?button('saveQuery','Сохранить выборку','plus','btn'):'')+'</div>'}</div>`;
  }
- if(c.kind==='entry')return `<div class="result"><b>${e(c.title)}</b><dl>${c.columns.map((k,i)=>detailRow(k,c.cells[i]||'—')).join('')}</dl>${decision(c,pending)}</div>`;
+ if(c.kind==='entry')return `<div class="result"><b>${e(c.title)}</b><dl>${c.columns.map((k,i)=>detailRow(k,displayCell(c.cells[i]))).join('')}</dl>${decision(c,pending)}</div>`;
+ if(c.kind==='viewChange')return `<div class="result"><b>${e(c.title)}${c.nextTitle?' → '+e(c.nextTitle):''}</b>
+ <dl>${detailRow('Записей',c.matchCount??c.rowCount)}${detailRow('Зависимых представлений',c.dependents.length)}${c.query?detailRow('Условия',c.query.filters.map(f=>f.column+' '+(f.op??'=')+' '+f.values.join(' / ')).join('; ')||'Все строки'):''}</dl>
+ ${decision(c,pending)}</div>`;
  if(['view','source','linked','extend'].includes(c.kind))return `<div class="result"><div class="resultTitle">${badge('grid')}<b>${e(c.title)}</b></div><div class="chips">${c.columns.map(x=>'<span>'+e(x)+'</span>').join('')}</div>${c.layout&&c.layout.type!=='table'?'<small>'+e((c.layout.type==='board'?'Доска':'Календарь')+' · '+c.layout.column)+'</small>':''}${decision(c,pending)}</div>`;
   if(c.kind==='forecast')return `<div class="result"><div class="resultTitle">${badge('trend','mint')}<b>Прогноз на декабрь</b></div><dl>${detailRow('Доступно сейчас',money(c.total)+' BYN')}${detailRow('Расходы по сценарию',money(c.spend)+' BYN')}${detailRow('Расчётный остаток',money(c.left)+' BYN')}</dl><small>Допущение · расходы как в ноябре, без новых поступлений.</small></div>`;
   if(c.kind==='analysis'&&c.comparison)return renderComparison(c,{escape:e,money,formatDate:financeDate,button,
@@ -171,7 +176,7 @@ function card(c){
 function decision(c,pending){
  if(!pending)return '<small class="muted">Запрос закрыт</small>';
  const label=({removeRow:'Удалить запись',updateRow:'Сохранить правку'})[c.operation]??
-   ({view:'Создать представление',linked:'Сохранить выборку',entry:'Добавить запись',extend:'Добавить поле',source:'Подключить источник'})[c.kind]??'Подтвердить отправку';
+   ({view:'Создать представление',linked:'Сохранить выборку',entry:'Добавить запись',extend:'Добавить поле',source:'Подключить источник',viewChange:'Подтвердить изменение'})[c.kind]??'Подтвердить отправку';
  return `<div class="actions">${button('approve',label,'check','primary',c.id)}${button('cancel','Отменить','','btn',c.id)}</div>`;
 }
 function chat(){
@@ -200,15 +205,17 @@ function table(headers,rows,empty='Записей пока нет'){
 }
 function detailView(){
  const v=allViews().find(x=>x.id===activeView);
+ const manageable=['custom','linked'].includes(v.source);
+ const management=manageable?button('renameView','Переименовать','edit','btn',v.id)+button('removeView','Удалить','trash','btn',v.id):'';
  return button('views','Все представления','grid','textBtn backLink')+pageTitle(v.title,v.sub,v.rows&&!v.readOnly?button('addRow','Добавить запись','plus','primary'):'')+
-   (v.rows?`<div class="viewTools">${button('analyze','Спросить о данных','sparkle','btn','Покажи таблицу «'+v.title+'»')}${button('chooseFilter','Выборка','options','btn',v.id)}${v.source==='custom'?button('extendView','Добавить поле','plus','btn',v.id):''}${v.updatedAt?'<small>'+e((({demo:'Демо',file:'Файл',api:'API'})[v.origin]||'Реестр')+' · '+new Date(v.updatedAt).toLocaleString('ru-RU'))+'</small>':''}</div>`:'')+
+   (v.rows?`<div class="viewTools">${button('analyze','Спросить о данных','sparkle','btn','Покажи таблицу «'+v.title+'»')}${button('chooseFilter','Выборка','options','btn',v.id)}${v.source==='linked'?button('editFilters','Изменить фильтры','edit','btn',v.id):''}${v.source==='custom'?button('extendView','Добавить поле','plus','btn',v.id):''}${management}${button('exportView','Скачать CSV','doc','btn',v.id)}${manualSelection?.id===v.id?button('saveManual','Сохранить выборку','plus','btn',v.id)+button('clearManual','Сбросить выборку','','btn'):''}${v.updatedAt?'<small>'+e((({demo:'Демо',file:'Файл',api:'API'})[v.origin]||'Реестр')+' · '+new Date(v.updatedAt).toLocaleString('ru-RU'))+'</small>':''}</div>`:'')+
    `<label class="searchBox">${I('search',17)}<input type="search" id="filter" value="${e(filter)}" aria-label="Поиск по таблице" placeholder="Поиск по таблице"></label><div id="records">${viewRecords(v)}</div>`;
 }
 function groupedRecords(v){
  const index=v.columns.indexOf(v.layout.column), groups=new Map();
  for(const r of v.rows){
-   if(!r.cells.some(x=>x.toLowerCase().includes(filter.trim().toLowerCase())))continue;
-   const key=r.cells[index]||'Без группы';
+   if(!r.cells.some(x=>String(x??'').toLowerCase().includes(filter.trim().toLowerCase())))continue;
+   const key=displayCell(r.cells[index]);
    if(!groups.has(key))groups.set(key,[]);
    groups.get(key).push(r);
  }
@@ -216,10 +223,11 @@ function groupedRecords(v){
  const agenda=v.layout.type==='agenda';
  return `<div class="recordGroups ${agenda?'agenda':'board'}">${[...groups.keys()].sort((a,b)=>a.localeCompare(b,'ru')).map(k=>
    `<section class="recordGroup"><header><h2>${e(agenda&&/^\d{4}-\d{2}-\d{2}$/.test(k)?date(k):k)}</h2><span>${groups.get(k).length}</span></header>
-   ${groups.get(k).map(r=>`<article><b>${e(r.cells[0]||'Запись')}</b><dl>${v.columns.map((c,i)=>i===0||i===index?'':detailRow(c,r.cells[i]||'—')).join('')}</dl>
+   ${groups.get(k).map(r=>`<article><b>${e(displayCell(r.cells[0]))}</b><dl>${v.columns.map((c,i)=>i===0||i===index?'':detailRow(c,displayCell(r.cells[i]))).join('')}</dl>
    ${v.readOnly?'':iconBtn('editRow','Изменить строку','edit',r.id)+iconBtn('deleteRow','Удалить строку','trash',r.id)}</article>`).join('')}</section>`).join('')}</div>`;
 }
 function viewRecords(v){
+ if(manualSelection?.id===v.id)v={...v,rows:manualSelection.rows};
  if(v.layout?.type==='board'||v.layout?.type==='agenda')return groupedRecords(v);
  let headers,rows;
  if(v.id==='accounts'){headers=['Счёт','Доступный остаток'];rows=ws.accounts.map(a=>[e(a.account),a.balance===null?'Нет данных':money(a.balance)+' BYN']);}
@@ -228,8 +236,11 @@ function viewRecords(v){
  else{
    const editable=!v.readOnly;
    headers=editable?[...v.columns,'Действия']:v.columns;
-   const records=v.template==='calendar'?[...v.rows].sort((a,b)=>a.cells[1].localeCompare(b.cells[1])):v.rows;
-   rows=records.map(r=>[...r.cells.map(e),...(editable?[iconBtn('editRow','Изменить строку','edit',r.id)+iconBtn('deleteRow','Удалить строку','trash',r.id)]:[])]);
+   const records=v.template==='calendar'&&!v.query?.sort&&!manualSelection?.query.sort?[...v.rows].sort((a,b)=>String(a.cells[1]??'').localeCompare(String(b.cells[1]??''))):v.rows;
+   const needle=filter.trim().toLowerCase();
+   rows=records.filter(r=>r.cells.some(cell=>String(cell??'').toLowerCase().includes(needle)))
+     .map(r=>[...r.cells.map(value=>e(displayCell(value))),...(editable?[iconBtn('editRow','Изменить строку','edit',r.id)+iconBtn('deleteRow','Удалить строку','trash',r.id)]:[])]);
+   return table(headers,rows,needle?'По вашему запросу ничего не найдено':'Записей пока нет');
  }
  const matches=rows.filter(row=>row.some(cell=>cell.replace(/<[^>]+>/g,'').toLowerCase().includes(e(filter.trim().toLowerCase()))));
  return table(headers,matches,filter?'По вашему запросу ничего не найдено':'Записей пока нет');
@@ -352,13 +363,50 @@ async function send(text,expected){
 function viewForm(){modal('Новое представление',`<form id="viewForm"><label>Название<input name="title" maxlength="70" required placeholder="Например, закупки"></label><label>Колонки через запятую<textarea name="columns" required placeholder="Поставщик, Сумма, Статус"></textarea></label><label>Вид<select name="layout"><option value="table">Таблица</option><option value="board">Доска</option><option value="agenda">Календарь</option></select></label><label hidden>Колонка группировки<input name="group" maxlength="48" placeholder="Например, Статус или Срок"></label><div class="actions"><button class="primary">Создать представление</button></div></form>`);}
 function rowForm(rowId=''){
  const v=ws.views.find(x=>x.id===activeView),row=v.rows.find(r=>r.id===rowId);
+ rowSubmission=createSubmission(uuid);
  const fields=v.columns.map((c,i)=>{
-   const value=row?.cells[i]||'';
+   const value=row?.cells[i]??'';
    if(v.template==='calendar'&&c==='Статус')return '<label>Статус<select name="cell">'+['К оплате','Оплачен'].map(x=>`<option ${x===value?'selected':''}>${x}</option>`).join('')+'</select></label>';
    const type=(v.template&&c==='Срок')||(v.layout?.type==='agenda'&&v.layout.column===c)?'date':v.template&&c==='Сумма, BYN'?'number':'text';
    return `<label>${e(c)}<input name="cell" type="${type}" ${type==='number'?'min="0" step="0.01"':''} maxlength="400" value="${e(value)}"></label>`;
  }).join('');
- modal(row?'Изменить запись':'Новая запись',`<form id="rowForm" data-row="${e(rowId)}">${fields}<button class="primary">Сохранить</button></form>`);
+ modal(row?'Изменить запись':'Новая запись',`<form id="rowForm" data-row="${e(rowId)}" data-view="${e(v.id)}">${fields}<button class="primary">Сохранить</button></form>`);
+}
+const filterOperators=[['eq','Равно'],['number','Число равно'],['ne','Не равно'],['gt','Больше'],['gte','Не меньше'],['lt','Меньше'],['lte','Не больше'],['contains','Содержит'],['empty','Пусто']];
+const columnOptions=(view,selected)=>view.columns.map(column=>'<option '+(column===selected?'selected':'')+'>'+e(column)+'</option>').join('');
+function filterRule(view,rule={}){
+ return `<fieldset class="workspaceFilterRule"><legend>Условие</legend>
+ <label>Колонка<select name="column">${columnOptions(view,rule.column)}</select></label>
+ <label>Оператор<select name="operator">${filterOperators.map(([id,label])=>`<option value="${id}" ${(rule.op??'eq')===id?'selected':''}>${label}</option>`).join('')}</select></label>
+ <label>Значение${rule.values?.length>1?'<textarea name="value" data-multiple rows="2">'+e(rule.values.join('\n'))+'</textarea>':
+   '<input name="value" maxlength="400" value="'+e(rule.values?.[0]??'')+'">'}</label>
+ ${button('removeRule','Убрать условие','','textBtn')}</fieldset>`;
+}
+function filterForm(view,edit){
+ const query=edit?view.query:manualSelection?.id===view.id?manualSelection.query:null;
+ modal(edit?'Изменить сохранённые фильтры':'Выборка из «'+view.title+'»',`<form id="manualFilter" data-view="${e(view.id)}" data-edit="${edit}">
+ <div class="workspaceFilterRules">${(query?.filters??[]).map(rule=>filterRule(view,rule)).join('')}</div>
+ ${button('addRule','Добавить условие','plus','btn',view.id)}
+ <label>Сортировка<select name="sort"><option value="">Не сортировать</option>${columnOptions(view,query?.sort?.column)}</select></label>
+ <label>Порядок<select name="direction"><option value="asc">По возрастанию</option><option value="desc" ${query?.sort?.direction==='desc'?'selected':''}>По убыванию</option></select></label>
+ <button class="primary">${edit?'Предпросмотр':'Применить'}</button></form>`);
+}
+async function previewWorkspace(body){
+ const proposal=await api('views',{action:'previewChange',...body});
+ const labels={rename:'Переименовать',delete:'Удалить',filters:'Изменить фильтры',extend:'Добавить поле',save:'Сохранить выборку'};
+ const detail=proposal.operation==='delete'?(ws.views.find(v=>v.id===proposal.viewId)?.source==='linked'
+   ?'Исходная таблица и её записи сохранятся.':'Будут удалены строки этой таблицы. Банковские данные и интеграции сохранятся.'):'';
+ modal(labels[proposal.operation]+'?',`<p><b>${e(proposal.title)}</b>${proposal.nextTitle?' → '+e(proposal.nextTitle):''}${proposal.field?' · '+e(proposal.field):''}</p>
+ <p>Записей: ${e(proposal.matchCount??proposal.rowCount)} · зависимых представлений: ${e(proposal.dependents.length)}</p>
+ ${detail?'<p>'+e(detail)+'</p>':''}${proposal.blocked?'<p>Сначала удалите зависимые представления: '+e(proposal.dependents.join(', '))+'.</p>':''}
+ <div class="actions">${button('close','Отмена','','btn')}${proposal.blocked?'':button('confirmViewChange','Подтвердить','check','primary',proposal.id)}</div>`);
+}
+async function refreshManual(){
+ if(manualSelection?.id===activeView){
+   const {id,query}=manualSelection;
+   const result=await api('views',{action:'query',id,query});
+   manualSelection={id,query,rows:result.rows};
+ }
 }
 async function action(a,v,el){
  if(busy)return;
@@ -386,7 +434,37 @@ async function action(a,v,el){
  if(a==='createView')viewForm();
  if(a==='addRow'||a==='editRow')rowForm(v);
  if(a==='deleteRow')modal('Удалить запись?',`<p>Строка будет удалена из этой таблицы.</p><div class="actions">${button('close','Оставить')}${button('confirmDelete','Удалить','trash','primary',v)}</div>`);
- if(a==='confirmDelete'){await api('views',{action:'removeRow',id:activeView,rowId:v});await reload();closeModal();render();}
+ if(a==='confirmDelete'){await api('views',{action:'removeRow',id:activeView,rowId:v});await reload();await refreshManual();closeModal();render();}
+ if(a==='clearManual'){manualSelection=null;render();}
+ if(a==='exportView'){
+   const view=ws.views.find(item=>item.id===v);
+   const rows=manualSelection?.id===v?manualSelection.rows:view.rows;
+   const needle=filter.trim().toLowerCase();
+   const csv=workspaceCsv(view.columns,rows.filter(row=>row.cells.some(cell=>String(cell??'').toLowerCase().includes(needle))).map(row=>row.cells));
+   const url=URL.createObjectURL(new Blob(['\uFEFF',csv],{type:'text/csv;charset=utf-8'}));
+   const link=document.createElement('a');link.href=url;link.download=view.title+'.csv';link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+ }
+ if(a==='renameView'||a==='saveManual'){
+   const view=ws.views.find(x=>x.id===v);
+   const mode=a==='renameView'?'rename':'save';
+   modal(a==='renameView'?'Переименовать «'+view.title+'»':'Сохранить выборку',`<form id="workspaceTitle" data-view="${e(v)}" data-operation="${mode}"><label>Название<input name="title" maxlength="70" required value="${mode==='rename'?e(view.title):''}"></label><button class="primary">Предпросмотр</button></form>`);
+ }
+ if(a==='removeView')await previewWorkspace({operation:'delete',id:v});
+ if(a==='confirmViewChange'&&!manualPending){
+   manualPending=true;
+   try{
+     const result=await api('views',{action:'confirmChange',id:v});
+     await reload();closeModal();
+     if(result.deleted)nav('views');else if(result.source==='linked'&&result.id!==activeView)nav('view',result.id);
+     else{manualSelection=null;render();}
+   }finally{manualPending=false;}
+ }
+ if(a==='editFilters'||a==='chooseFilter')filterForm(ws.views.find(x=>x.id===v),a==='editFilters');
+ if(a==='addRule'){
+   const rules=$('.workspaceFilterRules');
+   if(rules.children.length<12)rules.insertAdjacentHTML('beforeend',filterRule(ws.views.find(x=>x.id===v)));
+ }
+ if(a==='removeRule')el.closest('.workspaceFilterRule').remove();
  if(a==='sourceAPI')await previewSource(v,'api');
  if(a==='sourceDemo')await previewSource(v,'demo');
  if(a==='sourceFile'){
@@ -400,11 +478,7 @@ async function action(a,v,el){
  if(a==='commitSource'){const view=await api('sources/confirm',{source:v,id:el.dataset.preview});await reload();nav('view',view.id);}
  if(a==='extendView'){
    const view=ws.views.find(x=>x.id===v);
-   modal('Новое поле в «'+view.title+'»',`<form id="extendView" data-view="${e(v)}"><label>Название колонки<input name="field" maxlength="48" required></label><button class="primary">Предпросмотр в чате</button></form>`);
- }
- if(a==='chooseFilter'){
-   const view=ws.views.find(x=>x.id===v);
-   modal('Выборка из «'+view.title+'»',`<form id="chooseFilter" data-view="${e(v)}"><label>Колонка<select name="column">${view.columns.map(c=>'<option>'+e(c)+'</option>').join('')}</select></label><label>Точное значение<input name="value" maxlength="160" required></label><button class="primary">Показать в чате</button></form>`);
+   modal('Новое поле в «'+view.title+'»',`<form id="extendView" data-view="${e(v)}"><label>Название колонки<input name="field" maxlength="48" required></label><button class="primary">Предпросмотр</button></form>`);
  }
  if(a==='saveQuery')modal('Сохранить живую выборку','<form id="saveQuery"><label>Название<input name="title" maxlength="70" required placeholder="Например, к оплате"></label><button class="primary">Подготовить представление</button></form>');
 
@@ -439,11 +513,33 @@ document.addEventListener('submit',async ev=>{
        await previewSource(f.dataset.source,'file',records);
      }catch(err){f.querySelector('.formIssue').textContent=err.message;}return;
    }
-   if(f.id==='extendView'){const view=ws.views.find(x=>x.id===f.dataset.view);await send('Добавь поле «'+data.get('field')+'» в таблицу «'+view.title+'»');return;}
-   if(f.id==='chooseFilter'){const view=ws.views.find(x=>x.id===f.dataset.view);await send('Покажи таблицу «'+view.title+'» где '+data.get('column')+' = '+data.get('value'));return;}
+   if(f.id==='extendView'){await previewWorkspace({operation:'extend',id:f.dataset.view,field:data.get('field')});return;}
+   if(f.id==='workspaceTitle'){
+     await previewWorkspace({operation:f.dataset.operation,id:f.dataset.view,title:data.get('title'),query:manualSelection?.query});return;
+   }
+   if(f.id==='manualFilter'){
+     const operators=data.getAll('operator'),values=[...f.querySelectorAll('[name="value"]')];
+     const query={filters:data.getAll('column').map((column,i)=>({column,...(operators[i]==='eq'?{}:{op:operators[i]}),
+       values:operators[i]==='empty'?[]:values[i].dataset.multiple!==undefined?values[i].value.split('\n'):[values[i].value]})),
+       ...(data.get('sort')&&{sort:{column:data.get('sort'),direction:data.get('direction')}})};
+     if(f.dataset.edit==='true')await previewWorkspace({operation:'filters',id:f.dataset.view,query});
+     else{
+       const result=await api('views',{action:'query',id:f.dataset.view,query});
+       manualSelection={id:f.dataset.view,query,rows:result.rows};closeModal();render();
+     }
+     return;
+   }
    if(f.id==='saveQuery'){await send('Сохрани выборку как «'+data.get('title')+'»');return;}
    if(f.id==='viewForm'){const view=await api('views',{action:'create',title:data.get('title'),columns:data.get('columns').split(',').map(s=>s.trim()).filter(Boolean),layout:{type:data.get('layout'),column:data.get('group')?.trim()}});await reload();nav('view',view.id);}
-   if(f.id==='rowForm'){await api('views',{action:'row',id:activeView,rowId:f.dataset.row,cells:data.getAll('cell')});await reload();closeModal();render();}
+   if(f.id==='rowForm'){
+     const submission=rowSubmission;
+     const payload=submission.begin({action:'row',id:f.dataset.view,rowId:f.dataset.row,cells:data.getAll('cell')});
+     if(!payload)return;
+     const button=f.querySelector('button.primary');button.disabled=true;
+     try{await api('views',payload);await reload();await refreshManual();submission.finished();if(f.isConnected)closeModal();render();}
+     catch(error){submission.failed();throw error;}
+     finally{button.disabled=false;}
+   }
  }catch(err){toast(err.message);}
 });
 document.addEventListener('keydown',ev=>{

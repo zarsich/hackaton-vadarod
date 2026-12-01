@@ -5,6 +5,7 @@ import {shiftDay} from './analytics/shared.mjs';
 import {extractCells,resolveTitle} from './workspace-language.mjs';
 import {orderRows,selectionEdit} from './workspace-query.mjs';
 import {changeView} from '../workspace.mjs';
+import {applyViewOperation,prepareViewOperation} from './workspace-view-operations.mjs';
 
 const aliases={bitrix:/битрикс|bitrix|\bcrm\b|сделк/iu,onec:/1[сc]|\berp\b/iu,bi:/\bbi\b|план.факт/iu};
 const quoted=text=>text.match(/[«“"]([^»”"]+)[»”"]/)?.[1];
@@ -17,14 +18,14 @@ const rowCommand=/^(?:добавь|запиши|внеси|add)\s/iu;
 const rowCorrection=/^(?:поставщик тот же|(?:поменяй|измени|исправь)\s|ответственн\S*\s+оставь|добавь срок)/u;
 const listViews=/^(?:покажи|открой|перечисли|какие|список)\s+(?:(?:мои|все|есть|доступные)\s+)*(?:таблиц\p{L}*|представлен\p{L}*)[.!?]*$/u;
 const nameReply=/^(?:назови(?: его| ее)?|название)\s+/u;
-const unsupported=/^(?:удали|переименуй|измени фильтр)\s+(?:таблиц|представлен|фильтр)/u;
+const manageView=/^(?:переименуй\s|удали\s+(?:(?:эту|это)\s+)?(?:таблиц|представлен)|измени фильтр|убери условие|добавь сортировку)/u;
 export function businessCommand(text,state,session){
   const s=normalized(text);
   if(/^(?:почему|объясни|why|explain)/u.test(s))return null;
   if(/сводк\S*\s+(?:по\s+)?бизнес|обзор бизнес|business brief|хватит.*(?:по счетам из|из 1[сc]|по календарю)/iu.test(s))return 'brief';
   if(/^(?:подключи|подключить|connect)\s/iu.test(s))return 'connect';
   if(/^(?:сохрани|сохранить|закрепи|save)\s+(?:как\s+|.*(?:выборк|представлен|фильтр|view))/iu.test(s)||session?.businessNaming&&nameReply.test(s))return 'save';
-  if(unsupported.test(s))return 'unsupported';
+  if(manageView.test(s))return 'viewChange';
   if(listViews.test(s))return 'list';
   if(session?.lastQuery&&refine.test(s))return 'refine';
   if(/^(?:добавь|добавить|add)\s+(?:новую?\s+)?(?:колонк|поле|столбец|column)/iu.test(s))return 'extend';
@@ -71,6 +72,48 @@ function resolveCellViews(text,state){
     const result=selectionEdit(text,view);
     return !result.error&&result.filters.length>0&&view.rows.some(row=>result.filters.every(filter=>matchesFilter(view,row,filter)));
   });
+}
+function viewChange(state,session,text,answer,replacePending){
+  const s=normalized(text);
+  const rename=text.match(/^переименуй\s+(.+?)\s+в\s+(.+)$/iu);
+  const filter=text.match(/^измени фильтр\s+(.+?)\s+на\s+(.+)$/iu);
+  const remove=text.match(/^удали\s+(?:таблицу|представление)\s+(.+)$/iu);
+  const operation=rename?'rename':/^удали\s/u.test(s)?'delete':'filters';
+  const name=rename?.[1]??filter?.[1]??remove?.[1];
+  const views=name?resolveTitle(name,state.views):state.views.filter(v=>v.id===(session.workspaceViewId??session.lastQuery?.viewId));
+  if(views.length!==1)return answer('Укажите точное название таблицы или представления.','Цель изменения должна быть однозначной.');
+  const view=views[0],input={operation,id:view.id};
+  if(rename)input.title=rename[2].trim().replace(/^[«“"]|[»”"]$/gu,'');
+  if(operation==='filters'){
+    if(!view.query)return answer('Фильтры можно менять у сохранённого представления.','Сначала сохраните выборку из таблицы.');
+    const displayed=materialize(state,view);
+    let query={filters:view.query.filters,sort:view.query.sort};
+    if(filter){
+      const parsed=selectionEdit('Добавь условие '+filter[2],displayed,{continuation:true});
+      if(parsed.error||!parsed.filters.length)return answer(parsed.error??'Уточните условие.','Фильтры сохранены.');
+      query={...query,filters:parsed.filters};
+    }else if(/^добавь сортировку/u.test(s)){
+      const sort=selectionEdit(text.replace(/^добавь сортировку/iu,'Отсортируй'),displayed).sort;
+      if(!sort)return answer('Укажите существующую колонку для сортировки.','Фильтры сохранены.');
+      query={...query,sort};
+    }else{
+      const term=s.match(/^убери условие по\s+(.+)$/u)?.[1];
+      const pattern=term?.replace(/[ауея]$/u,'');
+      const matching=query.filters.filter(item=>normalized(item.column).replace(/[ауея]$/u,'')===pattern||
+        pattern?.startsWith('ответственн')&&normalized(item.column).startsWith('ответственн'));
+      if(matching.length!==1)return answer('Укажите колонку с одним действующим условием.','Фильтры сохранены.');
+      query={...query,filters:query.filters.filter(item=>item!==matching[0])};
+    }
+    input.query=query;
+  }
+  const proposal=prepareViewOperation(state,input);
+  if(proposal.blocked)return answer('Таблица «'+view.title+'» содержит '+proposal.rowCount+' записей. Сначала удалите зависимые представления.',
+    'Зависимые представления: '+proposal.dependents.join(', ')+'.',proposal);
+  replacePending();session.pending=proposal;
+  const verb={rename:'Переименовать',delete:'Удалить',filters:'Изменить фильтры для'}[operation];
+  return answer(verb+' «'+view.title+'»?',
+    operation==='delete'?(view.query?'Исходная таблица сохранится.':'Будут удалены строки этой таблицы. Банковские данные сохранятся.')
+      :'Изменение вступит в силу после подтверждения.',proposal);
 }
 function accessed(ctx,view){
   const details={method:'GET',path:'/workspace/views/'+view.id,status:200,source:view.title,count:view.rows.length,revision:view.revision??0};
@@ -216,7 +259,7 @@ function proposeRow(state,session,text,command,raw,answer,replacePending){
 export function runBusiness(ctx,session,text,command,answer,replacePending){
   const {state}=ctx;
   if(command==='brief')return report(ctx,answer);
-  if(command==='unsupported')return answer('Эта операция с таблицами через чат пока недоступна.','Существующие таблицы и связанные представления сохранены.');
+  if(command==='viewChange')return viewChange(state,session,text,answer,replacePending);
   if(command==='list'){
     const views=state.views.map(v=>[v.title,v.source==='linked'?'Живая выборка':v.readOnly?'Из интеграции':'Пользовательская таблица']);
     return answer(views.length?'Таблиц и представлений: '+views.length+'.':'У вас пока нет таблиц.',
@@ -302,6 +345,10 @@ export function runBusiness(ctx,session,text,command,answer,replacePending){
 }
 export function confirmBusiness(state,session,sid,pending){
   let view;
+  if(pending.kind==='viewChange'){
+    view=applyViewOperation(state,pending,sid);
+    session.pending=null;return view;
+  }
   if(pending.kind==='source')view=demoSource(state,pending.source);
   else if(pending.kind==='extend'){
     view=state.views.find(v=>v.id===pending.viewId);

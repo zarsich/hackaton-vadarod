@@ -16,6 +16,9 @@ const samePhrase=(a,b)=>{
 };
 export function compareCell(value,filter){
   if(!Array.isArray(filter.values))return false;
+  if(filter.op==='empty')return value==null||String(value).trim()==='';
+  if(filter.op==='ne')return filter.values.every(expected=>fold(value)!==fold(expected));
+  if(filter.op==='contains')return filter.values.some(expected=>fold(value).includes(fold(expected)));
   if(!filter.op)return filter.values.some(expected=>fold(value)===fold(expected));
   const a=minor(value),b=minor(filter.values[0]);
   if(a==null||b==null)return false;
@@ -28,9 +31,9 @@ export function orderRows(view,rows,sort){
   const direction=sort.direction==='desc'?-1:1;
   return [...rows].sort((a,b)=>{
     const x=a.cells[column],y=b.cells[column];
-    if(!x||!y)return Number(!x)-Number(!y);
+    if(fold(x)===''||fold(y)==='')return Number(fold(x)==='')-Number(fold(y)==='');
     const nx=minor(x),ny=minor(y);
-    return direction*(nx!=null&&ny!=null?nx-ny:x.localeCompare(y,'ru'));
+    return direction*(nx!=null&&ny!=null?nx-ny:String(x).localeCompare(String(y),'ru'));
   });
 }
 
