@@ -1,0 +1,13 @@
+.git
+.env
+.env.*
+.runtime
+runtime.env
+models
+*.onnx
+node_modules
+test
+Хакатон
+*.docx
+*.pdf
+*.rar
