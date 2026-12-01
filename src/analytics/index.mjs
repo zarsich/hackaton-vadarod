@@ -1,0 +1,11 @@
+export { FinancialError } from './shared.mjs';
+export { normalizeFinancialData } from './normalize.mjs';
+export { detectRecurringTransactions } from './recurring.mjs';
+export { forecastCashflow } from './forecast.mjs';
+export { explainFinancialResult } from './explain.mjs';
+export { detectCashGaps } from './cashflow.mjs';
+export { simulateFinancialDecision, compareFinancialScenarios } from './simulation.mjs';
+export { calculateSafeSpending } from './spending.mjs';
+export { generateRecommendations } from './recommendations.mjs';
+export { detectFinancialRisks } from './risk.mjs';
+export { analyzeExpenses } from './expenses.mjs';
