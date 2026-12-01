@@ -37,6 +37,8 @@ function compareAccount(data, account, { amountMinor, date, endDate, query }) {
       deficitDate: gaps.firstNegativeDate ?? (hasGap ? data.asOf : null),
       deficitAmount: hasGap ? Math.max(gaps.maxDeficit ?? 0, -forecast.minimumBalance) : 0,
       hasGap, adequacy, maximumSpend: limit?.amount ?? null,
+      baselineCashflows: projection.operations.length,
+      ...(projection.operations.length>0&&{daily:forecast.daily.map(({date,balance})=>({date,balance}))}),
       missingData: [...new Set([...forecast.missingData, ...(availableBalance == null ? ['availableBalance'] : [])])],
       warnings: forecast.warnings,
       facts: forecast.facts,

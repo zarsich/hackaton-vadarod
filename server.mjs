@@ -24,7 +24,17 @@ export function makeServer(dbPath=process.env.SALDO_DB||resolve(base,'.runtime/s
   const modelRequests=new Map();
   const types={'.html':'text/html; charset=utf-8','.css':'text/css','.js':'text/javascript','.webmanifest':'application/manifest+json','.png':'image/png','.webp':'image/webp','.svg':'image/svg+xml'};
   return http.createServer(async(req,res)=>{
-    const send=(code,result)=>{res.writeHead(code,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store'});res.end(JSON.stringify(result));};
+    const started=performance.now(),timing={};
+    const timed=req.method==='POST'&&req.url?.split('?')[0]==='/api/chat';
+    const send=(code,result)=>{
+      const beforeJson=performance.now(),response=JSON.stringify(result);
+      const headers={'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store'};
+      if(timed){
+        timing.json=performance.now()-beforeJson;timing.total=performance.now()-started;
+        headers['Server-Timing']=Object.entries(timing).map(([name,value])=>name+';dur='+value.toFixed(2)).join(', ');
+      }
+      res.writeHead(code,headers);res.end(response);
+    };
     try {
       const url=new URL(req.url,'http://local');
       if(!url.pathname.startsWith('/api/')){
@@ -88,7 +98,8 @@ export function makeServer(dbPath=process.env.SALDO_DB||resolve(base,'.runtime/s
             request=interpretIntent(body.text,client,existing,workspace);
             modelRequests.set(key,request);
           }
-          try{model=await request;}
+          const waiting=performance.now();
+          try{model=await request;timing[model?'model':'local']=performance.now()-waiting;}
           finally{modelRequests.delete(key);}
         }
       }
@@ -103,8 +114,11 @@ export function makeServer(dbPath=process.env.SALDO_DB||resolve(base,'.runtime/s
             if(!session){session={id:randomUUID(),title:body.text.trim().slice(0,55),firstRequest:body.requestId,messages:[],pending:null};state.sessions.unshift(session);}
           }
           if(!session.messages.some(m=>m.requestId===body.requestId)){
+             if(typeof body.workspaceViewId==='string'&&state.views.some(view=>view.id===body.workspaceViewId)){
+               session.workspaceViewId=body.workspaceViewId;
+             }
              session.messages.push({role:'user',content:body.text.trim(),requestId:body.requestId});
-             const ctx={client,state,sid:session.id,trace:[],confirmationTarget:body.expected};
+             const ctx={client,state,sid:session.id,trace:[],confirmationTarget:body.expected,timing};
              if(model){
                const request={method:'POST',path:'DeepSeek /chat/completions',status:model.status};
                 event(state,session.id,'model.request',{...request,intent:model.intent,outcome:model.outcome,chatRequestId:body.requestId});
@@ -112,6 +126,7 @@ export function makeServer(dbPath=process.env.SALDO_DB||resolve(base,'.runtime/s
              }
             const previousSlots=session.slots;
             let reply;
+            const processing=performance.now();
              try{reply=runAgent(ctx,session,body.text,expected,model);}
             catch(e){
               if(e.status===500)session.slots=previousSlots;
@@ -120,6 +135,7 @@ export function makeServer(dbPath=process.env.SALDO_DB||resolve(base,'.runtime/s
               reply={role:'assistant',content:reason+' '+(session.pending?.kind==='payment'?'Проверьте черновик и подтвердите ещё раз.':'Попробуйте повторить запрос или уточнить данные.'),reason:session.reason,trace:ctx.trace,
                 ...(ctx.confirmed===session.pending?.id&&session.pending?.kind==='payment'&&{card:session.pending})};
             }
+            timing.agent=performance.now()-processing;
             session.messages.push({...reply,time:new Date().toISOString()});
           }
           result=session;
@@ -135,7 +151,10 @@ export function makeServer(dbPath=process.env.SALDO_DB||resolve(base,'.runtime/s
          }
         else if(url.pathname==='/api/demo/failure'){state.failNext=body.enabled===true;result={enabled:state.failNext};event(state,null,'demo.failure.configured',result);}
         else requireThat(false,'Метод не найден.',404);
-         write(id,state);db.exec('COMMIT');return send(status,result);
+         const persisting=performance.now();
+         write(id,state);db.exec('COMMIT');
+         if(chat)timing.persist=performance.now()-persisting;
+         return send(status,result);
       }catch(e){db.exec('ROLLBACK');throw e;}
     }catch(e){send(e.status||500,{error:e.status?e.message:'Не удалось обработать запрос.'});}
   }).on('close',()=>db.close());
