@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
+  <meta name="theme-color" content="#f6f7fa">
+  <meta name="description" content="FinPilot — веб-демо банковского агента для бизнеса.">
+  <title>FinPilot — Банковский агент</title>
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <header class="masthead">
+    <button class="brand" type="button" aria-label="FinPilot — к разговору" data-route="chat">
+      <img src="/favicon.svg" alt="" width="34" height="34">
+      <span>FinPilot</span>
+    </button>
+    <div class="masthead-actions">
+      <button class="quiet" type="button" id="restart-demo" hidden>Начать заново</button>
+      <div class="demo-label"><span class="demo-dot"></span>Демо-режим</div>
+    </div>
+  </header>
+  <div class="shell" id="shell">
+    <aside class="sidebar" id="sidebar" hidden aria-label="Рабочее пространство"></aside>
+    <main class="stage" id="stage">
+      <div class="chat" id="chat">
+        <div class="conversation" id="conversation" tabindex="-1">
+          <section class="welcome" id="welcome" aria-labelledby="welcome-title">
+            <div class="welcome-mark" aria-hidden="true">
+              <svg width="61" height="61" viewBox="0 0 64 64" fill="none">
+                <rect x="1" y="1" width="62" height="62" rx="18" fill="#e9edff" stroke="#dbe2ff"/>
+                <path d="M47 16.5 38 47l-7.5-13.5L17 26l30-9.5Z" fill="#254ee8" stroke="#254ee8" stroke-width="2.4" stroke-linejoin="round"/>
+                <path d="m31 33 8-8M18 45l5-5M25 47l2.5-2.5M17 38l2.5-2.5" stroke="#768df3" stroke-width="2.3" stroke-linecap="round"/>
+              </svg>
+            </div>
+            <h1 id="welcome-title">Банковский агент<span>.</span></h1>
+            <p>Проверьте остатки, найдите операцию или подготовьте платёж — текстом или голосом.</p>
+          </section>
+          <section class="thread measure" id="thread" aria-label="Разговор с FinPilot" hidden></section>
+        </div>
+        <div class="dock" id="dock">
+          <div class="measure">
+            <p id="chat-error" class="inline-error" hidden role="alert"></p>
+            <form class="composer" id="composer" aria-label="Сообщение для FinPilot">
+              <label class="sr-only" for="entry">Сообщение для FinPilot</label>
+              <textarea id="entry" rows="2" maxlength="2000" placeholder="Напишите или скажите…" disabled></textarea>
+              <div class="composer-bottom">
+                <span class="composer-hint" id="composer-hint">Enter — отправить · Shift + Enter — новая строка</span>
+                <span id="voice-status" class="voice-status" role="status" hidden></span>
+                <div class="composer-actions">
+                  <button class="voice" type="button" id="voice" aria-label="Голосовой ввод" disabled></button>
+                  <button class="send" type="submit" id="send" aria-label="Отправить сообщение" disabled></button>
+                </div>
+              </div>
+            </form>
+            <div class="start-prompts" id="start-prompts">
+              <h2>С чего начнём?</h2>
+              <div class="prompt-grid" id="prompt-grid"></div>
+            </div>
+            <p class="dock-note" id="dock-note" hidden>Демонстрационные данные · Платежи только в симуляторе</p>
+          </div>
+        </div>
+      </div>
+      <section class="workspace-view" id="workspace-view" hidden tabindex="-1"></section>
+    </main>
+  </div>
+  <footer class="first-footer" id="first-footer">
+    <span>FinPilot <span class="footer-divider">/</span> VADAROD</span>
+    <span>Демонстрационные данные</span>
+  </footer>
+  <div class="toast" id="toast" role="status" hidden></div>
+  <div class="sr-only" id="announcement" role="status" aria-live="polite"></div>
+  <dialog class="bank-dialog" id="bank-dialog" aria-labelledby="bank-title">
+    <header class="bank-heading">
+      <span class="bank-context">Демо-банк</span>
+      <button type="button" class="quiet" id="bank-close">Закрыть</button>
+    </header>
+    <h2 id="bank-title">Подтверждение платежа</h2>
+    <p id="bank-recipient"></p>
+    <div class="sms-preview">
+      <strong>Демо-СМС</strong>
+      <span id="bank-phone"></span>
+      <p id="bank-code-row">Код для демонстрации: <strong id="bank-code"></strong></p>
+    </div>
+    <form id="bank-form">
+      <label for="sms-input">Код из СМС</label>
+      <input id="sms-input" type="text" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" aria-describedby="bank-time" required autofocus>
+      <p id="bank-message" class="bank-error" role="alert" hidden></p>
+      <p class="bank-time" id="bank-time"></p>
+      <button class="primary bank-confirm" type="submit" id="bank-confirm" disabled>Подтвердить платёж</button>
+    </form>
+    <button type="button" class="quiet bank-resend" id="bank-resend" disabled>Отправить код повторно</button>
+  </dialog>
+  <noscript>Для работы FinPilot включите JavaScript.</noscript>
+</body>
+</html>

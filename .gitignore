@@ -1,0 +1,8 @@
+.finpilot/
+finpilot.cookies
+node_modules/
+.DS_Store
+~$*.docx
+.build/
+DerivedData/
+xcuserdata/
