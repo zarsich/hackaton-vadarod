@@ -43,3 +43,11 @@ SALDO_ALLOW_REMOTE_MODEL=1 SALDO_PROVIDER=cheapvibecode npm start
 ```
 
 Модели по умолчанию: `deepseek-flash` и `glm-5.3`. Для переопределения укажите `SALDO_MODEL` с идентификатором модели в выбранном API.
+
+## Нативное приложение
+
+В `mobile/Saldo.xcodeproj` находится SwiftUI-клиент для iPhone с iOS 17+. Он использует тот же локальный сервер, диалоги и данные, что и веб-версия.
+
+- **iPhone Simulator.** Установите Xcode и компонент iOS Simulator. Запустите `mobile/run-iphone.command` через Finder. Скрипт соберёт приложение, установит его на доступный виртуальный iPhone и откроет Saldo.
+- **Физический iPhone.** В Xcode выберите свой Team в Signing & Capabilities, выберите устройство и нажмите Run. Подключитесь к серверу Mac по локальной сети, как описано выше. В настройках нативного приложения задайте адрес вида `http://имя-mac.local:4318`.
+- **Предпросмотр на Mac.** Скрипт `mobile/build-mac-preview.sh` собирает тот же SwiftUI-интерфейс с macOS SDK в `mobile/build/Saldo Mobile.app`. Для этого режима достаточно командных инструментов Apple и запущенного сервера Saldo.

@@ -1,0 +1,35 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {};
+	objectVersion = 56;
+	objects = {
+		A1F685793FCBECF3A25DF1FE = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "BankClient.swift"; sourceTree = "<group>"; };
+		DE19BA7754710418EB2B828F = { isa = PBXBuildFile; fileRef = A1F685793FCBECF3A25DF1FE; };
+		050D6A0A5531BACC58460F06 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "SaldoApp.swift"; sourceTree = "<group>"; };
+		3654AAE187F414BD4CDE2036 = { isa = PBXBuildFile; fileRef = 050D6A0A5531BACC58460F06; };
+		3BDFC85961F3568555DAF488 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "BusinessScreen.swift"; sourceTree = "<group>"; };
+		13C40F795F94BE7BA66805F6 = { isa = PBXBuildFile; fileRef = 3BDFC85961F3568555DAF488; };
+		29548995189C8568B2E5706E = { isa = PBXFileReference; lastKnownFileType = image.png; path = "Orbit.png"; sourceTree = "<group>"; };
+		5B3F5B4198558B2CDFA5391F = { isa = PBXBuildFile; fileRef = 29548995189C8568B2E5706E; };
+		795A02A63DC9C1E86758E98F = { isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = "Assets.xcassets"; sourceTree = "<group>"; };
+		6FE0BBEC37407380D400F491 = { isa = PBXBuildFile; fileRef = 795A02A63DC9C1E86758E98F; };
+		9AC3B5AD93CBC0305C62F78F = { isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = "Info.plist"; sourceTree = "<group>"; };
+		A8792157CB4F27FB949C035F = { isa = PBXFileReference; explicitFileType = wrapper.application; path = Saldo.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		4813494D137E1631BBA301D5 = { isa = PBXGroup; children = (878A52FC5FF6A57D50B7B870, 0A3E27B8CA818264D75C8D81, ); sourceTree = "<group>"; };
+		878A52FC5FF6A57D50B7B870 = { isa = PBXGroup; children = (A1F685793FCBECF3A25DF1FE, 050D6A0A5531BACC58460F06, 3BDFC85961F3568555DAF488, 29548995189C8568B2E5706E, 795A02A63DC9C1E86758E98F, 9AC3B5AD93CBC0305C62F78F, ); path = Saldo; sourceTree = "<group>"; };
+		0A3E27B8CA818264D75C8D81 = { isa = PBXGroup; children = (A8792157CB4F27FB949C035F, ); name = Products; sourceTree = "<group>"; };
+		EBA8DCD606BD0014B899E362 = { isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (DE19BA7754710418EB2B828F, 3654AAE187F414BD4CDE2036, 13C40F795F94BE7BA66805F6, ); runOnlyForDeploymentPostprocessing = 0; };
+		6F5A6034E770ACBFB3F797E6 = { isa = PBXResourcesBuildPhase; buildActionMask = 2147483647; files = (5B3F5B4198558B2CDFA5391F, 6FE0BBEC37407380D400F491, ); runOnlyForDeploymentPostprocessing = 0; };
+		B1B1BDB480C61D075300D9BF = { isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (); runOnlyForDeploymentPostprocessing = 0; };
+		73EBF6644258C120893E685D = { isa = XCBuildConfiguration; name = Debug; buildSettings = { CLANG_ENABLE_MODULES = YES; SDKROOT = iphoneos; IPHONEOS_DEPLOYMENT_TARGET = 17.0; SWIFT_VERSION = 5.0; SWIFT_OPTIMIZATION_LEVEL = "-Onone"; }; };
+		0B0C687DF8B6B8DC790B519C = { isa = XCBuildConfiguration; name = Release; buildSettings = { CLANG_ENABLE_MODULES = YES; SDKROOT = iphoneos; IPHONEOS_DEPLOYMENT_TARGET = 17.0; SWIFT_VERSION = 5.0; }; };
+		187B327489003FCA55B00C62 = { isa = XCConfigurationList; buildConfigurations = (73EBF6644258C120893E685D, 0B0C687DF8B6B8DC790B519C, ); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+		6C7EFF6369083C8E1F2B1994 = { isa = XCBuildConfiguration; name = Debug; buildSettings = { PRODUCT_NAME = Saldo; PRODUCT_BUNDLE_IDENTIFIER = local.saldo.mobile; CODE_SIGN_STYLE = Automatic; INFOPLIST_FILE = Saldo/Info.plist; ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon; TARGETED_DEVICE_FAMILY = 1; SUPPORTED_PLATFORMS = "iphoneos iphonesimulator"; SUPPORTS_MACCATALYST = NO; SWIFT_OPTIMIZATION_LEVEL = "-Onone"; }; };
+		DD75E2CB1C510A828AC72D96 = { isa = XCBuildConfiguration; name = Release; buildSettings = { PRODUCT_NAME = Saldo; PRODUCT_BUNDLE_IDENTIFIER = local.saldo.mobile; CODE_SIGN_STYLE = Automatic; INFOPLIST_FILE = Saldo/Info.plist; ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon; TARGETED_DEVICE_FAMILY = 1; SUPPORTED_PLATFORMS = "iphoneos iphonesimulator"; SUPPORTS_MACCATALYST = NO; }; };
+		DA6C49DB5A7137BA75102BE3 = { isa = XCConfigurationList; buildConfigurations = (6C7EFF6369083C8E1F2B1994, DD75E2CB1C510A828AC72D96, ); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+		A172CEDCAE47474B615C54D5 = { isa = PBXNativeTarget; buildConfigurationList = DA6C49DB5A7137BA75102BE3; buildPhases = (EBA8DCD606BD0014B899E362, B1B1BDB480C61D075300D9BF, 6F5A6034E770ACBFB3F797E6, ); buildRules = (); dependencies = (); name = Saldo; productName = Saldo; productReference = A8792157CB4F27FB949C035F; productType = "com.apple.product-type.application"; };
+		244210E48437B6556980A702 = { isa = PBXProject; attributes = { LastSwiftUpdateCheck = 1640; LastUpgradeCheck = 1640; }; buildConfigurationList = 187B327489003FCA55B00C62; compatibilityVersion = "Xcode 14.0"; developmentRegion = ru; knownRegions = (ru, Base); mainGroup = 4813494D137E1631BBA301D5; productRefGroup = 0A3E27B8CA818264D75C8D81; projectDirPath = ""; projectRoot = ""; targets = (A172CEDCAE47474B615C54D5, ); };
+	};
+	rootObject = 244210E48437B6556980A702;
+}
