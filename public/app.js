@@ -7,7 +7,7 @@ const date=v=>v?new Date(v+'T12:00:00').toLocaleDateString('ru-RU',{day:'numeric
 const cleanName=s=>s.replace('Индивидуальный предприниматель ','ИП ');
 const button=(action,label,icon='',cls='btn',value='')=>`<button class="${cls}" data-action="${action}" data-value="${e(value)}">${icon?I(icon,18):''}${e(label)}</button>`;
 const iconBtn=(action,label,icon,value='')=>`<button class="iconBtn" aria-label="${e(label)}" title="${e(label)}" data-action="${action}" data-value="${e(value)}">${I(icon)}</button>`;
-const badge=(icon,tone='violet')=>`<span class="badge ${tone}">${I(icon,20)}</span>`;
+const badge=(icon,tone='rose')=>`<span class="badge ${tone}">${I(icon,20)}</span>`;
 const titleNames={home:'Ассистент',chat:'Ассистент',views:'Представления',view:'Представления',integrations:'Интеграции',audit:'Журнал действий',sessions:'Чаты'};
 let ws,session=null,page='home',activeView='',busy=false,client=localStorage.getItem('saldo-client')||'2000000020',filter='',draftInput='',failedSend=null;
 let menuOpen=false,lastFocus=null;
@@ -54,7 +54,7 @@ window.addEventListener('hashchange',loadRoute);
 function prompts(){
   const p=ws.parties[0]?.name||'контрагенту';
   return [
-    {icon:'repeat',tone:'violet',title:'Повторить платёж',desc:'По реквизитам из истории',text:'Повтори последний платёж '+p},
+    {icon:'repeat',tone:'rose',title:'Повторить платёж',desc:'По реквизитам из истории',text:'Повтори последний платёж '+p},
     {icon:'trend',tone:'mint',title:'Проверить прогноз',desc:'Хватит ли денег на месяц',text:'Хватит ли денег до конца декабря?'},
     {icon:'users',tone:'peach',title:'Собрать команду',desc:'Создать таблицу сотрудников',text:'Создай представление для сотрудников'}
   ];
@@ -64,7 +64,7 @@ function totals(){
   return {sum:known.reduce((n,a)=>n+Math.round(a.balance*100),0)/100,known:known.length,count:ws.accounts.length,executed:ws.documents.filter(d=>d.status==='Исполнен')};
 }
 function allViews(){
-  return [{id:'accounts',title:'Счета и остатки',icon:'wallet',tone:'violet',sub:'Доступные средства по счетам'},
+  return [{id:'accounts',title:'Счета и остатки',icon:'wallet',tone:'rose',sub:'Доступные средства по счетам'},
     {id:'documents',title:'Операции',icon:'activity',tone:'mint',sub:'История платёжных документов'},
     {id:'parties',title:'Контрагенты',icon:'users',tone:'peach',sub:'Справочник получателей'},
     ...ws.views.map(v=>({...v,icon:v.source==='custom'?'grid':'plug',tone:'blue',sub:v.columns.join(' · ')}))];
@@ -90,9 +90,9 @@ function composer(home=false){
 function home(){
  const {sum,known,count,executed}=totals();
  const name=ws.client.name.startsWith('Индивидуальный')?ws.client.name.split(' ')[3]:null;
- const preview=[{id:'accounts',label:'Доступный остаток',value:known?money(sum):'—',unit:'BYN',icon:'wallet',tone:'violet',note:known+' из '+count+' счетов'},
+ const preview=[{id:'accounts',label:'Доступный остаток',value:known?money(sum):'—',unit:'BYN',icon:'wallet',tone:'rose',note:known+' из '+count+' счетов'},
  {id:'documents',label:'Операции',value:String(ws.documents.length),unit:'',icon:'activity',tone:'mint',note:'Исполнено · '+executed.length},{id:'parties',label:'Контрагенты',value:String(ws.parties.length),unit:'',icon:'users',tone:'peach',note:'В справочнике'}];
- return `<div class="homeWrap"><section class="hero"><div class="heroText"><div class="agentLabel">${I('sparkle',15)} Финансовый ассистент</div><h1>Добрый день${name?',<br><em>'+e(name)+'.</em>':'!'}</h1><p>Что сделаем для вашего бизнеса?</p></div><div class="sculpt"><img src="/orbit.webp" alt=""></div></section>
+ return `<div class="homeWrap"><section class="hero"><div class="heroText"><div class="agentLabel">Бизнес-банк</div><h1><span class="heroIntro">Финансовый ассистент</span><span class="heroWord">Saldo<span class="heroEcho" aria-hidden="true">Saldo</span></span></h1><p>Добрый день${name?', '+e(name):''}! Что сделаем для вашего бизнеса?</p></div></section>
  <div class="composerSlot">${composer(true)}</div>
   <section class="homeSection"><div class="sectionHead"><h2>С чего начнём?</h2></div><div class="cards">${prompts().map((p,i)=>`<button class="promptCard" data-action="prompt" data-value="${i}">${badge(p.icon,p.tone)}<strong>${p.title}</strong><small>${p.desc}</small></button>`).join('')}</div><div class="analysisPrompts" aria-label="Финансовая аналитика">${analysisPrompts.map(text=>button('analyze',text,'','btn',text)).join('')}</div></section>
  <section class="homeSection overview"><div class="sectionHead"><h2>Обзор бизнеса</h2>${button('views','Все представления','grid','textBtn')}</div><div class="metrics">${preview.map(p=>`<button data-action="view" data-value="${p.id}" class="metric"><span class="metricName">${I(p.icon,16)}${p.label}</span><strong>${e(p.value)} <small>${p.unit}</small></strong><span class="metricNote">${e(p.note)}</span></button>`).join('')}</div></section></div>`;
@@ -101,7 +101,7 @@ function detailRow(label,value){return `<div><dt>${e(label)}</dt><dd>${e(value)}
 const riskLabels={high:'Высокий',medium:'Средний',low:'Низкий',insufficient_data:'Недостаточно данных'};
 const minorMoney=value=>value==null?'Нет оценки':money(value/100)+' BYN';
 function riskSummary(risk){
-  return `<section class="paymentRisk" aria-label="Оценка риска платежа">
+  return `<section class="paymentRisk" data-level="${e(risk.level)}" aria-label="Оценка риска платежа">
   <h3>Риск платежа: ${e(riskLabels[risk.level]||riskLabels.insufficient_data)}</h3>
   <dl>${detailRow('Доступно сейчас',minorMoney(risk.available))}${detailRow('Минимум после платежа',minorMoney(risk.minimum))}
   ${risk.firstGap?detailRow('Первый разрыв',date(risk.firstGap)+' · '+minorMoney(risk.deficit)):''}
@@ -120,7 +120,7 @@ function card(c){
   if(c.kind==='analysis')return `<div class="result"><div class="resultTitle">${badge('trend','mint')}<b>${e(c.title)}</b></div><dl>${c.rows.map(([label,value])=>detailRow(label,value)).join('')}</dl>${c.daily?.length?`<details><summary>Остатки по дням</summary><dl>${c.daily.map(point=>detailRow(date(point.date),money(point.balance)+' BYN')).join('')}</dl></details>`:''}<p class="analysisNote">${e(c.explanation)}</p></div>`;
  if(c.kind==='balance')return `<div class="result"><dl>${c.balances.map(a=>detailRow('Счёт •• '+a.accountNumber.slice(-4),money(a.balance)+' BYN')).join('')}</dl></div>`;
  const r=c.row;
-  return `<div class="result"><div class="resultTitle">${badge(c.kind==='receipt'?'check':'doc',c.kind==='receipt'?'mint':'violet')}<div><small>${c.kind==='payment'?'Черновик платежа':e(r.status)}</small><b>${e(r.name)}</b></div></div><div class="bigNum">${money(r.amount)} <small>BYN</small></div><dl>${detailRow('Документ','№ '+r.id+' · '+date(r.date))}${detailRow('Назначение',r.purpose)}${detailRow('Счёт получателя',r.to)}${detailRow('БИК / УНП',r.bic+' / '+r.unp)}${detailRow('Счёт списания',r.from)}</dl>${c.kind==='payment'&&c.risk?.revision===c.id?riskSummary(c.risk):''}${c.kind==='payment'?decision(c,pending):c.kind==='found'?button('repeatFound','Повторить платёж','repeat','btn',r.name+' № '+r.id):''}</div>`;
+  return `<div class="result"><div class="resultTitle">${badge(c.kind==='receipt'?'check':'doc',c.kind==='receipt'?'mint':'rose')}<div><small>${c.kind==='payment'?'Черновик платежа':e(r.status)}</small><b>${e(r.name)}</b></div></div><div class="bigNum">${money(r.amount)} <small>BYN</small></div><dl>${detailRow('Документ','№ '+r.id+' · '+date(r.date))}${detailRow('Назначение',r.purpose)}${detailRow('Счёт получателя',r.to)}${detailRow('БИК / УНП',r.bic+' / '+r.unp)}${detailRow('Счёт списания',r.from)}</dl>${c.kind==='payment'&&c.risk?.revision===c.id?riskSummary(c.risk):''}${c.kind==='payment'?decision(c,pending):c.kind==='found'?button('repeatFound','Повторить платёж','repeat','btn',r.name+' № '+r.id):''}</div>`;
 }
 function decision(c,pending){
  if(!pending)return '<small class="muted">Запрос закрыт</small>';

@@ -14,8 +14,8 @@
   .crumb>b {border-left:1px solid var(--line);padding-left:12px;font-size:.86rem;color:var(--muted);font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
   .mobileBrand {display:flex;align-items:center;gap:6px}
   .mobileBrand img {width:27px;height:27px}
-  .mobileBrand strong {font-size:1.55rem;letter-spacing:-.08em;line-height:1;font-weight:720}
-  .mobileBrand strong span {color:var(--purple)}
+  .mobileBrand strong {text-transform:uppercase;font-size:1.55rem;letter-spacing:-.08em;line-height:1;font-weight:720}
+  .mobileBrand strong span {color:var(--accent)}
   .demo {position:relative;white-space:nowrap}
   .demo::after {content:"";position:absolute;inset:-9px -2px}
   #content {
@@ -26,9 +26,9 @@
   .homeWrap,.chatWrap {padding-inline:max(16px,env(safe-area-inset-left)) max(16px,env(safe-area-inset-right))}
   .homeWrap {padding-block:15px 20px}
   .hero {min-height:164px;border-radius:20px;padding:17px}
-  .hero h1 {font-size:clamp(2rem,8vw,3rem);margin-block:10px 6px}
-  .hero p {font-size:.875rem;max-width:65vw}
-  .sculpt {width:47%;right:-6%;top:1%;bottom:3%}
+  .hero h1 {margin-block:12px 8px}
+  .heroWord {font-size:clamp(3.65rem,15vw,5.25rem)}
+  .hero p {font-size:.875rem;max-width:100%}
   .agentLabel {font-size:.75rem}
   .homeSection {margin-top:20px}
   .promptCard,.listCard {
@@ -41,21 +41,21 @@
   .cards {grid-template-columns:1fr}
   .metrics {grid-template-columns:1fr 1fr}
   .metric:first-child {grid-column:span 2}
-  .metric {background:#faf9fc}
+  .metric {background:var(--surface)}
   #phoneTabs:not(:empty) {
-    display:grid;grid-template-columns:repeat(4,minmax(0,1fr));flex:none;background:white;
+    display:grid;grid-template-columns:repeat(4,minmax(0,1fr));flex:none;background:var(--surface);
     border-top:1px solid var(--line);padding:3px max(5px,env(safe-area-inset-right)) max(3px,env(safe-area-inset-bottom)) max(5px,env(safe-area-inset-left));
   }
   #phoneTabs button {
     display:flex;flex-direction:column;justify-content:center;align-items:center;gap:3px;
     min-height:48px;color:var(--muted);font-size:.77rem;line-height:1.2;font-weight:540;border-radius:12px;
   }
-  #phoneTabs button[aria-current] {background:#f2effa;color:#603dbd}
+  #phoneTabs button[aria-current] {background:var(--hover);color:var(--accent)}
   #phoneTabs button[aria-current] svg {stroke-width:2}
   #mobileDock:not(:empty) {
-    display:block;flex:none;background:white;border-top:1px solid #eeecf2;
+    display:block;flex:none;background:var(--surface);border-top:1px solid var(--line);
     padding:8px max(12px,env(safe-area-inset-right)) 8px max(12px,env(safe-area-inset-left));
-    box-shadow:0 -4px 16px #21113b04;
+    box-shadow:0 -4px 16px #0003;
   }
   #mobileDock .composer {
     display:grid;grid-template-columns:42px minmax(0,1fr) 44px 44px;align-items:end;column-gap:4px;
@@ -73,12 +73,12 @@
     padding:7px 0;font-size:1rem;resize:none;
   }
   #mobileDock #voiceButton {grid-area:1/3;min-height:44px}
-  #mobileDock .send {grid-area:1/4;width:44px;height:44px;border-radius:13px}
+  #mobileDock .send {grid-area:1/4;width:44px;height:44px;border-radius:50%}
   #mobileDock .voiceStatus,#mobileDock #voice-setup {grid-column:1/-1;margin-inline:8px}
   .keyboard-open #phoneTabs {display:none}
   .chatWrap {min-height:0;padding-top:0;padding-bottom:18px}
   .chatWrap>.sectionHead {
-    position:sticky;top:0;z-index:1;margin:0;padding:4px 0;background:#fffffff5;
+    position:sticky;top:0;z-index:1;margin:0;padding:4px 0;background:var(--surface);
   }
   .chatWrap>.sectionHead h2 {
     display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;
@@ -107,13 +107,13 @@
   .tableScroll {overflow:visible;border:0}
   .tableScroll table,.tableScroll tbody {display:block}
   .tableScroll thead {position:absolute;width:1px;height:1px;clip-path:inset(50%);overflow:hidden}
-  .tableScroll tr {display:block;border:1px solid var(--line);border-radius:14px;padding:6px 13px;background:white}
+  .tableScroll tr {display:block;border:1px solid var(--line);border-radius:14px;padding:6px 13px;background:var(--surface)}
   .tableScroll tr+tr {margin-top:10px}
   .tableScroll td {
     display:grid;grid-template-columns:minmax(0,.8fr) minmax(0,1.3fr);gap:10px;align-items:baseline;
     border:0;padding:6px 0;overflow-wrap:anywhere;
   }
-  .tableScroll td+td {border-top:1px solid #f1eff4}
+  .tableScroll td+td {border-top:1px solid var(--line)}
   .fieldLabel {display:block;font-size:.82rem;color:var(--muted)}
   .fieldValue {min-width:0;font-size:.91rem;text-align:right}
   .tableScroll td:first-child .fieldValue {font-weight:620}
@@ -130,7 +130,6 @@
 }
 @media (max-width:359px) {
   .crumb>b {display:none}
-  .hero h1 {font-size:1.85rem}
-  .hero p {max-width:58vw}
-  .sculpt {right:-11%}
+  .heroWord {font-size:3.45rem}
+  .hero p {max-width:100%}
 }
