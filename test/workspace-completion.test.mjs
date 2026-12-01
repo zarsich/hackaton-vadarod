@@ -30,6 +30,20 @@ test('Manual POST retry and concurrent duplicate use one row, independent identi
   assert.equal((await api('workspace')).views[0].rows[0].cells[1],'0');
 });
 
+test('Retry of a saved row still succeeds after adding a column',async t=>{
+  const {api,view}=await setup(t);
+  const registry=await view({action:'create',title:'Закупки',columns:['Товар']});
+  const saved={action:'row',id:registry.id,requestId:'save-before-extension',cells:['Демо']};
+  await view(saved);
+  const proposal=await view({action:'previewChange',operation:'extend',id:registry.id,field:'Статус'});
+  const extended=await view({action:'confirmChange',id:proposal.id});
+  const replay=await view(saved);
+  assert.deepEqual(replay,extended);
+  assert.deepEqual(replay.rows.map(row=>row.cells),[['Демо','']]);
+  await api('views',{...saved,cells:['Другая запись']},undefined,409);
+  await api('views',{...saved,requestId:'new-save'},undefined,400);
+});
+
 test('Rename preserves source identity, filter revisions update live rows, deletion checks dependencies',async t=>{
   const {api,view}=await setup(t);
   const base=await view({action:'create',title:'Закупки',columns:['Товар','Сумма']});

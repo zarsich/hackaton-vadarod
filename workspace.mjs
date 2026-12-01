@@ -51,7 +51,6 @@ export function changeView(state,body){
   requireThat(!v.readOnly,'Это представление обновляется из источника.',409);
   let ledger,digest;
   if(action==='row'){
-    validateCells(v,body.cells);
     if(body.requestId!==undefined){
       requireThat(typeof body.requestId==='string'&&/^[\w-]{1,80}$/u.test(body.requestId),'Неверный идентификатор изменения.');
       ledger=(state.viewRowRequests??={});
@@ -61,6 +60,7 @@ export function changeView(state,body){
         return v;
       }
     }
+    validateCells(v,body.cells);
     if(body.rowId){
       const row=v.rows.find(r=>r.id===body.rowId);requireThat(row,'Строка не найдена.',404);row.cells=body.cells;
     }else v.rows.push({id:randomUUID(),cells:body.cells});
