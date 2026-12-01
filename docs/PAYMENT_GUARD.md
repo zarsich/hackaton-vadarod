@@ -45,7 +45,8 @@ try {
     asOf: dataset.today,
     profile: { ...profile, accounts: profile.accounts.filter(account => account === payer.id) },
     balances: [bank.balance(payer.id)],
-    documents: bank.documents({ docType: 'PAYDOCBY', statusId: STATUS.executed }),
+    documents: bank.documents({ docType: 'PAYDOCBY', statusId: STATUS.executed })
+      .filter(document => fields(document)[DOC.payer] === payer.id),
   });
   const assessment = assessPaymentRisk(snapshot, {
     accountId: payer.id, currency: 'BYN', date: dataset.today, amount,
@@ -72,10 +73,10 @@ try {
     warnings: [{ code: 'ASSESSMENT_UNAVAILABLE' }], missingData: ['riskAssessment'],
   });
 }
-// Return cards: [riskCard, { type: 'payment', id }]
+// Return cards: [riskCard, { type: 'payment', id, revision: fingerprint }]
 ```
 
-In `public/cards.js`, render `payment_risk` immediately before the confirmation controls for its matching `paymentId` and `revision`. Show the risk level, proposed amount, current available balance, first deficit date and maximum deficit if present, and the alternative dates or amounts if requested. Show a missing-data message when inputs are unknown. Treat the current balance and the projected deficit as distinct values. An alternative is a comparison only. An explicit user edit must create or refresh the corresponding payment revision, recalculate the assessment, and require a new confirmation and challenge bound to that revision. Keep funds validation and OTP in `src/session.mjs`. Use an authoritative available-balance field when the bank provides it. The current mock supplies a ledger balance only and must display insufficient data unless the forecast establishes high risk.
+In `src/session.mjs`, add `revision: payment.revision` to each payment view returned by `snapshot`. In `public/cards.js`, render `payment_risk` immediately before the confirmation controls for its matching `paymentId` and `revision`. Show the risk level, proposed amount, current available balance, first deficit date and maximum deficit if present, and the alternative dates or amounts if requested. Show a missing-data message when inputs are unknown. Treat the current balance and the projected deficit as distinct values. An alternative is a comparison only. An explicit user edit must create or refresh the corresponding payment revision, recalculate the assessment, and require a new confirmation and challenge bound to that revision. Keep funds validation and OTP in `src/session.mjs`. Use an authoritative available-balance field when the bank provides it. The current mock supplies a ledger balance only and must display insufficient data unless the forecast establishes high risk.
 
 ## Demo fixture
 
