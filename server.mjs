@@ -117,7 +117,8 @@ export function makeServer(dbPath=process.env.SALDO_DB||resolve(base,'.runtime/s
               if(e.status===500)session.slots=previousSlots;
               const reason=(e.status===500?'Банковский API вернул ошибку 500. ': '')+(e.status?e.message:'Сервис временно недоступен.');
               session.reason=reason+' Шаг остановлен. Отправка не завершена.';
-              reply={role:'assistant',content:reason+' '+(session.pending?.kind==='payment'?'Проверьте черновик и подтвердите ещё раз.':'Попробуйте повторить запрос или уточнить данные.'),reason:session.reason,trace:ctx.trace};
+              reply={role:'assistant',content:reason+' '+(session.pending?.kind==='payment'?'Проверьте черновик и подтвердите ещё раз.':'Попробуйте повторить запрос или уточнить данные.'),reason:session.reason,trace:ctx.trace,
+                ...(ctx.confirmed===session.pending?.id&&session.pending?.kind==='payment'&&{card:session.pending})};
             }
             session.messages.push({...reply,time:new Date().toISOString()});
           }

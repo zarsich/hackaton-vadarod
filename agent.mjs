@@ -8,6 +8,9 @@ import {explainAnalysis,paymentRisk,projectAnalysis,runAnalysis} from './src/sal
 import {consultModel} from './src/chat-model.mjs';
 import {monthEnd,shiftDay} from './src/analytics/shared.mjs';
 import {parseDateRange} from './src/chat-dates.mjs';
+import {parseScenarioLanguage} from './src/scenario-language.mjs';
+import {resolveFinancialTurn} from './src/chat-context.mjs';
+import {analyzeFinancialTurn,describeFinancialTurn} from './src/chat-finance.mjs';
 
 export const staffColumns=templates.find(t=>t.key==='staff').columns;
 const norm=s=>s.toLowerCase().replace(/ё/g,'е').replace(/[«»"“”]/g,'').trim();
@@ -15,7 +18,35 @@ const templateName=p=>p.name.replace(/^(ооо|оао|зао|руп|ип)\s+/i,'
 const moneyText=n=>money(n)+' BYN';
 const yes=/^(?:да|подтверждаю(?: отправку| платеж)?|подтвердить|да,?\s+(?:подтверждаю|отправляй)|yes|confirm)[.!]?$/i;
 const no=/^(?:нет|отмена|отменить|отмени(?: платеж)?|нет,?\s+(?:не отправляй|отмени)|no|cancel)[.!]?$/i;
+const reset=/^(?:начн[её]м заново|начать заново|с начала|сначала)[.!]?$/iu;
 const stripModelCommand=text=>text.trim().replace(/^\/(?:ai|ии)(?:\s+|$)/iu,'');
+// Only fixed banking vocabulary and server-generated markers may leave the server.
+// Unknown names, identifiers and free-form text remain local even on an opted-in deployment.
+const modelWords=new Set((
+  'а и или я мы мой моя мои мне наш на за до по с со в во к из от для не ни нет да это его этот тот '+
+  'можно могу мочь будет если что где когда как какой какая какие сколько почему какой именно '+
+  'купить куплю покупка покупку оборудование потрачу потратить расхода расходы расходов расход '+
+  'поступление поступит поступлений смоделируй моделируй сценарий сценарии сравни сравнить '+
+  'финансовый финансовые финансовых запас ликвидности насколько оценишь оцени посчитай рассчитай '+
+  'обоснуй вывод обосновать объясни причину баланс остаток остатки доступно денег средства '+
+  'хватит изменение меняться прогноз дневной кассовый разрыв дефицит лимит максимум безопасный '+
+  'найди искать покажи платеж платежи платежка операции операцию последнюю последний поставщику '+
+  'контрагенту назначение реквизиты платежа переведи перевод перекинь перечисли оплати оплатить '+
+  'оплата заплати отправь отправить подготовь подготовить создай сделай оформи повтори повторить '+
+  'скопируй документ документы измените измени исправь сумму сумма суммой стоит стоить '+
+  'счет счета счетов счете первым первого второго второй первый любой неважно важно выгодный '+
+  'выгодного больше меньше раз раза два полторы тысячу тысячи тысяч тыс рублей рубля рубль '+
+  'белорусских белорусские буны бунов сегодня завтра послезавтра вчера позавчера через день дня дней '+
+  'неделю неделе месяц месяца месяце следующем текущем прошлом конце конца первом первого числа '+
+  'середине пятницу понедельник вторник среду четверг субботу воскресенье позже раньше лучше '+
+  'создать представление таблицу таблица сотрудник сотрудников команда персонал поля колонки '+
+  'отмена отмени отменить подтверждаю подтверждение отправку проверь привет здравствуйте '+
+  'три четыре пять шесть семь восемь девять десять один одного ноль десять к r byn usd eur rub '+
+  'why balance forecast search yes no confirm cancel repeat transfer '+
+  'январь января февраль февраля март марта апрель апреля май мая июнь июня июль июля август августа '+
+  'сентябрь сентября октябрь октября ноябрь ноября декабрь декабря'
+).split(' '));
+const modelMarker=/^(?:(?:PARTY|DATE)_\d{1,3}|ACCOUNT|CONTACT|COMPANY|DOCUMENT_ID|LABEL|NUMBER|PURPOSE|UNKNOWN|WORKSPACE_(?:BRIEF|CONNECT|SAVE|EXTEND|ROW|CREATE|READ))$/u;
 const analyticIntents=new Set([
   'financial_forecast','detect_recurring_payments','simulate_expense','simulate_income','compare_scenarios',
   'calculate_safe_spending','get_financial_risks','analyze_expenses'
@@ -59,7 +90,7 @@ export async function interpretIntent(text,client,session,state) {
   const parties={};
   const matched=matchParty(s,client.counterparties);
   for(const [index,party] of matched.entries())parties[`PARTY_${index+1}`]=party.unp;
-  let message=text;
+  let message=text.replace(/[\p{L}\p{N}_]+/gu,word=>modelMarker.test(word)?'⟦⟧':word);
   const business=businessCommand(text,state,session);
   if(business)message='WORKSPACE_'+business.toUpperCase();
   else if(purposeAnswer(s,session))message='PURPOSE';
@@ -82,10 +113,14 @@ export async function interpretIntent(text,client,session,state) {
     message=message.replace(/\bDATE\b/gu,()=>`DATE_${++dateIndex}`)
       .replace(/(?<![\p{L}\d_])\d+(?:[ \u00a0]\d{3})*(?:[.,]\d+)?/gu,'NUMBER');
   }
+  message=message.replace(/[\p{L}\p{N}_]+|⟦⟧|[^\p{L}\p{N}_\s,.!?]/gu,word=>
+    modelMarker.test(word)||modelWords.has(norm(word))||/^[,.!?]$/u.test(word)?word:' UNKNOWN ')
+    .replace(/\s+/gu,' ').trim();
   const context={
     pending:session?.pending?.kind, waitingFor:session?.slots?.needPurpose?'payment_purpose'
-      :session?.analysisRequest?.code??session?.slots?.intent,
-    previousTask:session?.retryModel?.intent??(session?.lastLookup?'search':session?.lastScenario?'simulation':undefined)
+      :session?.financialScenario?.missing?.[0]??session?.analysisRequest?.code??session?.slots?.intent,
+    previousTask:session?.financialScenario?.intent??session?.retryModel?.intent
+      ??(session?.lastLookup?'search':session?.lastScenario?'simulation':undefined)
   };
   return consultModel({message,asOf,context},parties);
 }
@@ -99,7 +134,7 @@ function amountIn(s,party) {
 }
 function closePending(state,session) {
   if(session.pending?.kind==='payment'){
-    const doc=state.documents.find(d=>d.id===session.pending.id);
+    const doc=state.documents.find(d=>d.id===session.pending.id&&d.session===session.id);
     if(doc?.status.name==='Черновик')doc.status={id:-1,name:'Отменён'};
   }
   session.pending=null;
@@ -125,7 +160,63 @@ export function runAgent(ctx,session,input,expected,model) {
   };
   const pending=session.pending;
   if(no.test(s)&&session.businessEntry&&!pending){session.businessEntry=null;return answer('Ввод записи отменён.','Строка не была сохранена.');}
+  const previous=session.financialScenario;
+  const retry=retryRequest.test(s);
+  const businessTask=!retry&&businessCommand(text,state,session);
+  const localIntent=classify(s);
+  const patch=parseScenarioLanguage(s,{asOf,previous});
+  const relatedConfirmation=pending&&String(ctx.confirmationTarget??'')===String(pending.id);
+  const turn=businessTask||relatedConfirmation&&(yes.test(s)||no.test(s)) ? null
+    : retry&&previous ? {action:'run',scenario:{...previous}}
+      : resolveFinancialTurn({text:s,previous,patch,localIntent,modelIntent:model?.intent,asOf});
+  if(turn?.action==='cancel'||reset.test(s)) {
+    session.financialScenario=null;
+    session.lastScenario=null;
+    session.analysisRequest=null;
+    session.slots=null;
+    session.lastLookup=null;
+    session.lastRow=null;
+    if(reset.test(s))session.businessEntry=null;
+    session.retry=null;
+    session.retryModel=null;
+    if(pending&&reset.test(s)) {
+      event(state,sid,'action.cancelled',{target:pending.id});
+      closePending(state,session);
+    }
+    return answer('Сценарий закрыт.','Активный сценарий и уточнения сброшены.');
+  }
+  if(turn?.action==='clear')session.financialScenario=null;
+  if(turn?.action==='explain') {
+    return answer(previous.question??previous.answer?.reason??'Сначала завершите расчёт.',
+      'Основание сохранено в текущем сценарии.');
+  }
+  if(turn?.action==='ask') {
+    session.financialScenario={...(previous?.goal===turn.scenario.goal&&{result:previous.result,answer:previous.answer}),
+      ...turn.scenario,question:turn.question};
+    session.analysisRequest=null;
+    session.slots=null;
+    return answer(turn.question,'Для расчёта нужно уточнить указанный параметр.');
+  }
+  if(turn?.action==='run') {
+    const {result:oldResult,answer:oldAnswer,...scenario}=turn.scenario;
+    session.financialScenario=scenario;
+    session.analysisRequest=null;
+    session.slots=null;
+    try {
+      const result=analyzeFinancialTurn(get,root,scenario);
+      const display=describeFinancialTurn(scenario,result);
+      session.financialScenario={...scenario,result,answer:{reason:display.reason}};
+      return answer(display.content,display.reason,display.card);
+    } catch(error) {
+      if(!(error instanceof FinancialError)&&!Number.isInteger(error.status))throw error;
+      const question=error instanceof FinancialError?error.message:'Банковский сервис временно недоступен. Повторите запрос.';
+      const missing=error.code==='UNKNOWN_ACCOUNT'?['account']:undefined;
+      session.financialScenario={...scenario,question,missing};
+      return answer(question,'Расчёт остановлен на запросе данных или проверке параметров.');
+    }
+  }
   if(yes.test(s)||no.test(s)){
+    if(previous&&yes.test(s)&&!relatedConfirmation)return answer('Продолжим финансовый сценарий. Уточните, что пересчитать.','Сценарий использует только чтение данных.');
     if(!pending || (expected!=null && String(expected)!==String(pending.id)))return answer('Этот запрос на подтверждение уже закрыт.','Действующего черновика для этого подтверждения нет.');
     if(yes.test(s)&&session.confirmFromCard===pending.id&&String(ctx.confirmationTarget??'')!==String(pending.id)){
       return answer('Для отправки подтвердите сумму и получателя на карточке платежа.','После просмотра другого отчёта нужно выбрать конкретный черновик.');
@@ -144,16 +235,55 @@ export function runAgent(ctx,session,input,expected,model) {
       session.pending=null;event(state,sid,'view.created',{target:pending.id});
       return answer('Представление «'+pending.title+'» создано. Теперь можно добавлять записи.','Вы подтвердили название и набор колонок.',{kind:'openView',id:pending.id});
     }
+    const shown=session.messages.at(-2)?.card;
+    if(!relatedConfirmation&&(shown?.kind!=='payment'||shown.id!==pending.id)){
+      return answer('Покажите актуальные реквизиты черновика перед подтверждением.',
+        'Ответ относится только к последней показанной редакции платежа.');
+    }
     event(state,sid,'payment.confirmed',{target:pending.id,explicit:input,amount:pending.row.amount,to:pending.row.to});
     ctx.confirmed=pending.id;
     const result=call('POST',root+'/documents/'+pending.id+'/sign');
     session.pending=null;
     return answer('Документ № '+result.id+' принят банком в симуляции.','Вы подтвердили '+moneyText(pending.row.amount)+' для '+pending.row.name+'. Банк проверил средства и зарезервировал сумму. Статус «Принят банком» ещё не подтверждает зачисление.',{kind:'receipt',row:unpack(result)});
   }
-  if(retryRequest.test(s)&&session.retry){
+  if(pending?.kind==='payment'&&/^(?:покажи|какие)\s+(?:актуальные\s+)?реквизиты(?=$|[\s?.!])/u.test(s)){
+    return answer('Актуальные реквизиты черновика.', 'Показана текущая редакция черновика.',pending);
+  }
+  const reviseAmount=/^(?:(?:измени|поменяй|исправь|поставь)\s+сумму|сумма\s+теперь)(?=\s|$)/u;
+  const reviseOther=/^(?:(?:измен[ииять]+|поменяй|исправь|замени)\s+(?:реквизит|получател|контрагент|счет|дат[ау]|назначен|валют)|перенеси\s+платеж)/u;
+  const updateAmount=reviseAmount.test(s)||session.slots?.paymentRevision&&localIntent==='unknown'&&
+    (Object.hasOwn(patch,'amountMinor')||Object.hasOwn(patch,'currency'));
+  if((pending?.kind==='payment'||session.slots?.paymentRevision)&&(updateAmount||reviseOther.test(s))){
+    const previousDraft=pending?.row??session.slots.paymentRevision;
+    if(pending?.kind==='payment'){
+      event(state,sid,'payment.revision.invalidated',{target:pending.id});
+      closePending(state,session);
+    }
+    if(!updateAmount){
+      session.slots=null;
+      return answer('Предыдущий черновик закрыт. Подготовьте новый платёж с актуальными реквизитами.',
+        'Изменение реквизитов требует новой редакции и отдельного подтверждения.');
+    }
+    session.slots={paymentRevision:previousDraft};
+    const value=Object.hasOwn(patch,'amountMinor')?patch.amountMinor:amounts(amountIn(s));
+    if(!Number.isSafeInteger(value)||value<=0||value>1e12||
+      Object.hasOwn(patch,'currency')&&patch.currency!=='BYN'){
+      return answer('Укажите новую положительную сумму в BYN.','Предыдущая редакция закрыта.');
+    }
+    const profile=get(root), party=get(root+'/counterparties').counterparties.find(item=>item.unp===previousDraft.unp);
+    if(!party||!profile.accounts.includes(previousDraft.from)){
+      return answer('Реквизиты черновика больше недоступны. Подготовьте новый платёж.','Счёт и получатель сверяются с профилем клиента.');
+    }
+    const balance=get('/api/v1/accounts/'+previousDraft.from+'/balance');
+    const prepared=prepareDraft(profile,party,previousDraft.from,balance,value/100,previousDraft.purpose);
+    if(session.pending?.kind==='payment')session.slots=null;
+    return prepared;
+  }
+  if(retry&&session.retry){
     text=session.retry;s=norm(text);model=session.retryModel;
   }
-  const business=businessCommand(text,state,session);
+  const business=businessTask||businessCommand(text,state,session);
+  if(business)session.financialScenario=null;
   if(business && business!=='create'){
     if(pending?.kind==='payment')session.confirmFromCard=pending.id;
     session.retry=text;session.retryModel=null;session.slots=null;session.analysisRequest=null;
@@ -360,22 +490,28 @@ export function runAgent(ctx,session,input,expected,model) {
   if(available<value)return answer('На счёте ••'+source.slice(-4)+' доступно '+moneyText(available)+'. Для платежа '+moneyText(value)+' средств недостаточно.','Сравнил сумму с доступным остатком на счёте списания.');
   const purpose=intent==='repeat'?row.purpose:(slots.needPurpose?text:paymentPurpose(text)||slots.purpose);
   if(!purpose)return ask('Укажите назначение платежа для '+party.name+' на '+moneyText(value)+'.','Получатель и сумма известны. Для нового платежа требуется назначение.',{needPurpose:true,amount:value});
-  let risk;
-  try{risk=paymentRisk(get,profile,balance,amounts(value));}
-  catch(error){
-    if(!(error instanceof FinancialError))throw error;
-    risk={level:'insufficient_data',available:amounts(available),alternatives:[]};
+  return prepareDraft(profile,party,source,balance,value,purpose,intent==='repeat'?row:null);
+
+  function prepareDraft(profile,party,source,balance,value,purpose,repeated){
+    const available=Number(balance.balance);
+    if(available<value)return answer('На счёте ••'+source.slice(-4)+' доступно '+moneyText(available)+'. Для платежа '+moneyText(value)+' средств недостаточно.','Сравнил сумму с доступным остатком на счёте списания.');
+    let risk;
+    try{risk=paymentRisk(get,profile,balance,amounts(value));}
+    catch(error){
+      if(!(error instanceof FinancialError))throw error;
+      risk={level:'insufficient_data',available:amounts(available),alternatives:[]};
+    }
+    const id=call('POST',root+'/documents',{docType:'PAYDOCBY'}).id;
+    const attrs={PAYMENT_PURPOSE:purpose,COMMON_COLUMNS_DOC_DATE:asOf.split('-').reverse().join('.'),COMMON_COLUMNS_CUSTOMER_ACCOUNT:source,
+      COMMON_COLUMNS_CONTRAGENT:party.name,COMMON_COLUMNS_CONTRAGENT_IDENTIFICATION_NUMBER:party.unp,
+      COMMON_COLUMNS_CONTRAGENT_ACCOUNT:party.account,COMMON_COLUMNS_CONTRAGENT_BANK_BIC:party.bic,
+      COMMON_COLUMNS_CUSTOMER_UNP:profile.unp,COMMON_COLUMNS_AMOUNT:value.toFixed(2),COMMON_COLUMNS_CUSTOMER_CURRENCY_CODE:'933'};
+    const doc=call('PATCH',root+'/documents/'+id,{attributes:Object.entries(attrs).map(([enumName,value])=>({enumName,value}))});
+    const draft=unpack(doc);
+    session.pending={kind:'payment',id,row:draft,risk:{...risk,revision:id}};
+    const discrepancy=repeated && repeated.to!==party.account?' Счёт в истории отличается от справочника. Проверьте текущий счёт получателя.':'';
+    return answer('Черновик подготовлен. Проверьте реквизиты и подтвердите отправку в демо-банк.'+discrepancy,
+      (repeated?'Сумма и назначение основаны на документе № '+repeated.id+'. ':'Сумма и назначение получены из диалога. ')+
+      'Реквизиты сверены по УНП '+party.unp+'. На счёте списания '+moneyText(available)+'.'+discrepancy,session.pending);
   }
-  const id=call('POST',root+'/documents',{docType:'PAYDOCBY'}).id;
-  const attrs={PAYMENT_PURPOSE:purpose,COMMON_COLUMNS_DOC_DATE:asOf.split('-').reverse().join('.'),COMMON_COLUMNS_CUSTOMER_ACCOUNT:source,
-    COMMON_COLUMNS_CONTRAGENT:party.name,COMMON_COLUMNS_CONTRAGENT_IDENTIFICATION_NUMBER:party.unp,
-    COMMON_COLUMNS_CONTRAGENT_ACCOUNT:party.account,COMMON_COLUMNS_CONTRAGENT_BANK_BIC:party.bic,
-    COMMON_COLUMNS_CUSTOMER_UNP:profile.unp,COMMON_COLUMNS_AMOUNT:value.toFixed(2),COMMON_COLUMNS_CUSTOMER_CURRENCY_CODE:'933'};
-  const doc=call('PATCH',root+'/documents/'+id,{attributes:Object.entries(attrs).map(([enumName,value])=>({enumName,value}))});
-  const draft=unpack(doc);
-  session.pending={kind:'payment',id,row:draft,risk:{...risk,revision:id}};
-  const discrepancy=intent==='repeat' && row.to!==party.account?' Счёт в истории отличается от справочника. Проверьте текущий счёт получателя.':'';
-  return answer('Черновик подготовлен. Проверьте реквизиты и подтвердите отправку в демо-банк.'+discrepancy,
-    (intent==='repeat'?'Сумма и назначение основаны на документе № '+row.id+'. ':'Сумма и назначение получены из диалога. ')+
-    'Реквизиты сверены по УНП '+party.unp+'. На счёте списания '+moneyText(available)+'.'+discrepancy,session.pending);
 }

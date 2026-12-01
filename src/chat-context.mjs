@@ -1,0 +1,104 @@
+import { day, daysBetween, monthEnd } from './analytics/shared.mjs';
+
+const strategies = new Set(['specific', 'any', 'all', 'recommend', 'highest']);
+const payment = /^(?:переведи|перекинь|оплати|заплати|подготовь|отправь|создай платеж|перечисли|повтори)(?!\p{L})/u;
+const search = /^(?:найди|поищи|ищи|покажи|поиск)(?!\p{L})/u;
+const cancel = /^(?:нет(?:,?\s+отмени)?|неа|no|отмени(?:ть| сценарий)?|отмена|забудь|проехали|не надо)[.!?]*$/u;
+const explain = /^(?:а\s+)?(?:почему|объясни|поясни|обоснуй)(?!\p{L})/u;
+const gap = /кассов\p{L}*\s+разрыв|дефицит\p{L}*|нехватк\p{L}*/u;
+const maximum = /безопасн\p{L}*\s+лимит|лимит расход|сколько.{0,30}(?:потрат|трат)|сколько\s+максимум/u;
+const liquidity = /хватит.{0,45}(?:конца\s+месяца|до\s+зарплат)|ликвидност.{0,20}до/u;
+const purchase = /(?:могу|можно|смогу|сможем|хочу|планирую|хватит|потяну|позвол\p{L}*).{0,35}(?:куп|покуп|приобрет|потра[тч]|оплат)|(?:если|смоделируй|сценарий).{0,35}(?:потра[тч]|расход|закуп|куп|покуп|оплат)|^(?:(?:я|мы)\s+)?(?:куплю|купим|потрачу|потратим)(?!\p{L})/u;
+const whatIf = /^(?:а[, ]*если|что будет[, ]*если|лучше|тогда)(?!\p{L})/u;
+const yes = /^(?:да|ага|давай|конечно|ок|окей|угу|yes)[.!?]*$/u;
+
+function sanitizePatch(patch) {
+  const clean = {};
+  if (!patch || typeof patch !== 'object') return clean;
+  if (patch.amountMinor === null || Number.isSafeInteger(patch.amountMinor) && patch.amountMinor > 0) clean.amountMinor = patch.amountMinor;
+  if (patch.currency === null || typeof patch.currency === 'string' && /^[A-Z]{3}$/u.test(patch.currency)) clean.currency = patch.currency;
+  for (const key of ['date', 'endDate']) {
+    if (!Object.hasOwn(patch, key)) continue;
+    try { clean[key] = day(patch[key]); } catch { clean[key] = null; }
+  }
+  if (strategies.has(patch.accountStrategy)) clean.accountStrategy = patch.accountStrategy;
+  if (typeof patch.accountHint === 'string' && /^(?:\d{4,}|BY\d{2}[A-Z0-9]+)$/u.test(patch.accountHint)) clean.accountHint = patch.accountHint;
+  if (Number.isSafeInteger(patch.accountOrdinal) && patch.accountOrdinal > 0) clean.accountOrdinal = patch.accountOrdinal;
+  return clean;
+}
+
+function runScenario(previous, patch, query, asOf) {
+  const { goal, intent, amountMinor = null, currency = 'BYN', date = asOf,
+    endDate, explicitHorizon, accountStrategy = 'any', accountHint = null, accountOrdinal = null } = previous;
+  const scenario = { goal, intent, amountMinor, currency, date, endDate, accountStrategy, accountHint, accountOrdinal,
+    query: query ?? (Object.keys(patch).length ? 'compare' : previous.query ?? 'compare'), ...patch };
+  if (explicitHorizon || Object.hasOwn(patch, 'endDate')) scenario.explicitHorizon = true;
+  if (!scenario.explicitHorizon && (!scenario.endDate || Object.hasOwn(patch, 'date'))) {
+    const horizon = monthEnd(asOf);
+    scenario.endDate = scenario.date && scenario.date > horizon ? scenario.date : horizon;
+  }
+  if (patch.accountHint || patch.accountOrdinal) {
+    scenario.accountStrategy = 'specific';
+    scenario.accountHint = patch.accountHint ?? null;
+    scenario.accountOrdinal = patch.accountOrdinal ?? null;
+  } else if (patch.accountStrategy && (patch.accountStrategy !== 'specific' || patch.accountStrategy !== accountStrategy)) {
+    scenario.accountHint = null;
+    scenario.accountOrdinal = null;
+  }
+  return scenario;
+}
+
+function completeTurn(scenario, asOf) {
+  const questions = {
+    amountMinor: 'Уточните положительную сумму покупки, например «20 тысяч».',
+    currency: 'Уточните валюту расчёта.',
+    date: 'Уточните дату операции. Она должна быть не раньше даты анализа.',
+    endDate: 'Уточните конец прогноза. Он должен включать дату покупки и попадать в следующие 366 дней.',
+    account: 'Уточните счёт или скажите, что счёт неважен.',
+  };
+  const missing = [];
+  if (scenario.intent === 'purchase' && scenario.amountMinor == null) missing.push('amountMinor');
+  if (!scenario.currency) missing.push('currency');
+  if (!scenario.date || scenario.date < asOf || daysBetween(asOf, scenario.date) > 366) missing.push('date');
+  if (!scenario.endDate || scenario.endDate < (scenario.date ?? asOf) ||
+      daysBetween(asOf, scenario.endDate) > 366) missing.push('endDate');
+  if (scenario.accountStrategy === 'specific' && !scenario.accountHint && !scenario.accountOrdinal) missing.push('account');
+  const question = questions[missing[0]];
+  return question ? { action: 'ask', scenario: { ...scenario, missing, question }, question } : { action: 'run', scenario };
+}
+
+export function resolveFinancialTurn({ text, previous, patch, localIntent, modelIntent, asOf }) {
+  const normalized = text.toLowerCase().replace(/ё/gu, 'е').trim();
+  if (!normalized) return null;
+  const clean = sanitizePatch(patch);
+  const patchPresent = Object.keys(clean).length > 0;
+  const query = gap.test(normalized) ? 'gap' : maximum.test(normalized) ? 'maximum' : null;
+  const isPurchase = purchase.test(normalized);
+  const isLiquidity = liquidity.test(normalized);
+  const explicitSearch = search.test(normalized) && !query;
+  const follows = patchPresent && (whatIf.test(normalized) || Boolean(clean.accountStrategy) ||
+    normalized.split(/\s+/u).length <= 4 || modelIntent === 'followup');
+  const distinct = ['payment', 'transfer', 'repeat', 'view'].includes(localIntent) || payment.test(normalized) ||
+    localIntent === 'pay' && !isPurchase || explicitSearch ||
+    localIntent === 'balance' && !isPurchase && !isLiquidity && !(previous && follows);
+  if (distinct) return previous ? { action: 'clear' } : null;
+
+  if (previous) {
+    if (cancel.test(normalized)) return { action: 'cancel' };
+    if (localIntent === 'why' || explain.test(normalized)) return { action: 'explain', scenario: previous };
+    if (yes.test(normalized)) {
+      if (previous.missing?.[0] === 'account' && previous.question) {
+        return { action: 'ask', scenario: previous, question: previous.question };
+      }
+      return completeTurn(runScenario(previous, {}, null, asOf), asOf);
+    }
+    if (query || follows) return completeTurn(runScenario(previous, clean, query, asOf), asOf);
+    if (!isPurchase && !isLiquidity) return localIntent === 'search' ? { action: 'clear' } : null;
+  }
+
+  const modelPurchase = modelIntent === 'simulate_expense' && clean.amountMinor != null &&
+    /(?:если|расход|покуп)/u.test(normalized);
+  if (!isPurchase && !isLiquidity && !query && !modelPurchase) return null;
+  const goal = { goal: text.trim(), intent: isPurchase || modelPurchase ? 'purchase' : 'liquidity' };
+  return completeTurn(runScenario(goal, clean, query, asOf), asOf);
+}
