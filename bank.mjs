@@ -42,7 +42,8 @@ export function bank(ctx, method, path, body={}) {
       const account=p.split('/')[4];
       const balance=accountBalance(client,state,account);
       requireThat(balance!==null,'Для этого счёта нет подтверждённого остатка.',404);
-      result={accountNumber:account,clientId:client.profile.id,currency:{code:'933',alphaCode:'BYN'},balance:balance.toFixed(2)};
+      result={accountNumber:account,clientId:client.profile.id,currency:{code:'933',alphaCode:'BYN'},
+        balance:balance.toFixed(2),availableBalance:balance.toFixed(2),bookBalance:Number(client.balances[account]).toFixed(2)};
     } else if (p===root+'/documents' && method==='GET') {
       let docs=[...client.documents,...state.documents].filter(d=>d.attributes.length);
       docs=docs.filter(d=>{

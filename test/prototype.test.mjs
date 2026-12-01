@@ -4,6 +4,7 @@ import {randomUUID} from 'node:crypto';
 import {mkdtempSync} from 'node:fs';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
+import {createServer} from 'node:http';
 import {makeServer} from '../server.mjs';
 
 // Do not inherit model settings from a configured Saldo instance.
@@ -279,13 +280,14 @@ test('Financial tools run from chat, keep a scenario, and never write payment do
     assert.equal(last(await chat(prompt)).card.kind,'analysis');
   }
   let scenario=await chat('Что будет, если я потрачу 4500 BYN?');
-  assert.match(last(scenario).content,/цифры счёта/);
+  assert.equal(last(scenario).card.comparison.accountComparisons.length,2);
   scenario=await chat(initial.accounts[0].account.slice(-4),scenario.id);
   assert.equal(last(scenario).card.title,'Сценарий расхода');
-  assert.deepEqual(scenario.lastScenario.operation.amount,450000);
+  assert.equal(scenario.financialScenario.amountMinor,450000);
+  assert.equal(last(scenario).card.comparison.accountComparisons.length,1);
   scenario=await chat('Какой безопасный лимит расходов?',scenario.id);
   assert.equal(last(scenario).card.title,'Безопасный лимит расходов');
-  assert.equal(scenario.lastScenario.operation.amount,450000);
+  assert.equal(scenario.financialScenario.amountMinor,450000);
   const income=await chat(`Смоделируй поступление 400 BYN со счёта ${initial.accounts[0].account.slice(-4)}`);
   assert.equal(income.lastScenario.operation.direction,'in');
   const hypothetical=await chat('Что будет, если я подготовлю платёж?');
@@ -404,4 +406,116 @@ test('Open deal selection applies its stage filter to saved views and follows la
   const view=(await api('workspace')).views.find(v=>v.title==='Воронка');
   assert.equal(view.rows.length,2);
   assert.equal((await api('workspace')).views.find(v=>v.source==='bitrix').rows.length,3);
+});
+
+test('Purchase context survives clarification, account selection and independent what-if edits',async t=>{
+  const {chat,api}=await setup(t);
+  const before=await api('workspace');
+  let s=await chat('Я могу купить оборудование послезавтра?');
+  assert.ok(s.financialScenario.missing.includes('amountMinor'));
+  s=await chat('Неважно с какого счёта',s.id);
+  assert.equal(s.financialScenario.date,'2026-12-03');
+  s=await chat('12к бунов',s.id);
+  const original=last(s).card.comparison;
+  assert.equal(original.requestedAmount,1200000);
+  assert.equal(original.currency,'BYN');
+  assert.equal(original.requestedDate,'2026-12-03');
+  assert.equal(original.accountComparisons.length,2);
+  assert.ok(original.recommendedAccount);
+  assert.ok(last(s).trace.every(step=>step.method==='GET'));
+  s=await chat('А если оборудование будет стоить 15000?',s.id);
+  assert.equal(last(s).card.comparison.requestedAmount,1500000);
+  assert.equal(last(s).card.comparison.requestedDate,original.requestedDate);
+  s=await chat('А если перенесу покупку на неделю?',s.id);
+  assert.equal(last(s).card.comparison.requestedDate,'2026-12-10');
+  assert.equal(last(s).card.comparison.requestedAmount,1500000);
+  s=await chat('Почему именно этот счёт?',s.id);
+  assert.match(last(s).content,/Источники/);
+  assert.deepEqual(last(s).trace,[]);
+  s=await chat('Со второго',s.id);
+  assert.equal(last(s).card.comparison.accountComparisons[0].accountId,before.accounts[1].account);
+  const isolated=await chat('Неважно с какого счёта');
+  assert.equal(isolated.financialScenario,undefined);
+  s=await chat('Найди последнюю операцию',s.id);
+  assert.equal(s.financialScenario,null);
+  s=await chat('Я могу купить оборудование за 12к бунов послезавтра? Не важно с какого счета',s.id);
+  assert.equal(last(s).card.comparison.accountComparisons.length,2);
+  s=await chat('Отмени',s.id);
+  assert.equal(s.financialScenario,null);
+  const after=await api('workspace');
+  assert.deepEqual(after.documents,before.documents);
+  assert.deepEqual(after.accounts,before.accounts);
+});
+
+test('Month-end liquidity supports a hypothetical expense, gap, spend limit and explanation',async t=>{
+  const {chat}=await setup(t);
+  let s=await chat('Хватит ли денег до конца месяца?');
+  assert.equal(last(s).card.comparison.endDate,'2026-12-31');
+  s=await chat('А если я потрачу ещё 3500 рублей?',s.id);
+  assert.equal(s.financialScenario.amountMinor,350000);
+  assert.equal(s.financialScenario.endDate,'2026-12-31');
+  s=await chat('Когда возникнет кассовый разрыв?',s.id);
+  assert.equal(last(s).card.title,'Прогноз кассового разрыва');
+  s=await chat('Сколько максимум я могу потратить?',s.id);
+  assert.equal(last(s).card.title,'Безопасный лимит расходов');
+  s=await chat('Почему?',s.id);
+  assert.match(last(s).content,/дополнительный лимит/);
+  assert.deepEqual(last(s).trace,[]);
+});
+
+test('Payment edits invalidate the displayed revision and an analytical yes cannot sign',async t=>{
+  const {chat,api}=await setup(t);
+  let s=await chat('Найди мой последний платёж поставщику');
+  s=await chat('Повтори его',s.id);
+  const old=s.pending.id;
+  s=await chat('Измени сумму на 500 рублей',s.id);
+  const revision=s.pending.id;
+  assert.notEqual(old,revision);
+  assert.equal(s.pending.row.amount,500);
+  s=await chat('Да',s.id,{expected:old});
+  assert.equal(s.pending.id,revision);
+  s=await chat('Покажи реквизиты',s.id);
+  assert.equal(last(s).card.row.amount,500);
+  s=await chat('Нет, отмени',s.id);
+  assert.equal(s.pending,null);
+  s=await chat('Повтори платёж Альфе',s.id);
+  assert.ok(s.pending);
+  s=await chat('Я могу купить оборудование за 12к бунов послезавтра?',s.id);
+  s=await chat('Да',s.id);
+  assert.ok(s.pending);
+  assert.equal((await api('workspace')).audit.some(entry=>entry.path?.endsWith('/sign')),false);
+});
+
+test('Model receives only allowlisted text and cannot turn a purchase question into a payment',async t=>{
+  const {chat,api}=await setup(t);
+  const requests=[];
+  const modelStub=createServer(async (req,res)=>{
+    const chunks=[];
+    for await(const chunk of req)chunks.push(chunk);
+    requests.push(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+    res.setHeader('content-type','application/json');
+    res.end(JSON.stringify({choices:[{message:{content:'{"intent":"pay"}'}}]}));
+  });
+  await new Promise((ok,fail)=>modelStub.once('error',fail).listen(0,'127.0.0.1',ok));
+  t.after(()=>new Promise(r=>modelStub.close(r)));
+  const options={SALDO_ALLOW_REMOTE_MODEL:'1',DEEPSEEK_API_KEY:'synthetic-local-test',SALDO_PROVIDER:'deepseek'};
+  const previous=Object.fromEntries(Object.keys(options).map(key=>[key,process.env[key]]));
+  t.after(()=>Object.entries(previous).forEach(([key,value])=>{
+    if(value===undefined)delete process.env[key];
+    else process.env[key]=value;
+  }));
+  Object.assign(process.env,options);
+  const fetch=globalThis.fetch;
+  t.mock.method(globalThis,'fetch',(url,init)=>fetch(
+    url==='https://api.deepseek.com/chat/completions'?'http://127.0.0.1:'+modelStub.address().port+'/chat/completions':url,
+    init,
+  ));
+  const s=await chat('Могу купить оборудование за 12000 BYN послезавтра? ИвановТест contract-XZ912');
+  assert.equal(last(s).card.comparison.requestedAmount,1200000);
+  assert.equal(s.pending,null);
+  assert.equal(requests.length,1);
+  const remoteInput=JSON.parse(requests[0].messages[1].content);
+  assert.doesNotMatch(remoteInput.message,/ИвановТест|contract|XZ912|12000/u);
+  assert.match(remoteInput.message,/UNKNOWN/u);
+  assert.equal((await api('workspace')).audit.some(entry=>entry.method==='POST'&&entry.kind==='bank.request'),false);
 });
