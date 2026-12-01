@@ -1,4 +1,4 @@
-# FinPilot — сервер банковского агента
+# FinPilot — веб-демо банковского агента
 
 <!-- impeccable:product-schema 1 -->
 

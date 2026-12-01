@@ -208,27 +208,15 @@ td:first-child, th:first-child { padding-left: 15px; }
 td:last-child, th:last-child { padding-right: 15px; }
 tbody tr:last-child td { border-bottom: 0; }
 td.numeric, th.numeric { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
-.document-invoices table { min-width: 438px; }
 .document-transactions table { min-width: 330px; }
 .cell-main { min-width: 0; overflow-wrap: anywhere; }
 .cell-main strong, .cell-main small { display: block; }
 .cell-main strong { font-size: 13px; font-weight: 650; }
 .cell-main small { color: var(--muted); font-size: 11px; }
-.cell-amount strong { display: block; }
 .pill { display: inline-flex; padding: 3px 7px; border-radius: 999px; background: var(--soft); color: var(--muted); font-size: 10px; line-height: 1.4; font-weight: 660; white-space: nowrap; align-self: center; }
 .pill.success { background: var(--green-soft); color: var(--green); }
 .pill.warning { background: var(--amber-soft); color: var(--amber); }
-.total-line, .transaction-totals { border-top: 1px solid var(--line); background: var(--panel); padding: 9px 15px; border-radius: 0 0 var(--radius) var(--radius); }
-.total-line { display: flex; justify-content: space-between; gap: 10px; font-size: 13px; }
-.transaction-totals { display: flex; gap: 22px; }
-.transaction-totals .metric strong { font-size: 16px; }
 .empty-inline { padding: 13px 15px; color: var(--muted); font-size: 13px; }
-.agenda-list { list-style: none; padding: 0 15px; }
-.agenda-list li { display: grid; grid-template-columns: minmax(58px, 78px) 25px minmax(0, 1fr) auto; gap: 7px; align-items: center; padding: 9px 0; }
-.agenda-list li + li { border-top: 1px solid var(--line); }
-.agenda-day { color: var(--muted); font-size: 11px; font-weight: 630; }
-.agenda-icon { color: var(--blue-ink); }
-.agenda-value { font-size: 12px; font-weight: 660; }
 .payment-main { padding: 13px 15px 8px; }
 .payment-main .metric strong { font-size: 29px; }
 .payment-fields { display: grid; grid-template-columns: 113px minmax(0, 1fr); gap: 5px 10px; margin-top: 9px; padding-top: 9px; border-top: 1px solid var(--line); font-size: 12px; }
@@ -351,12 +339,6 @@ td.numeric, th.numeric { text-align: right; white-space: nowrap; font-variant-nu
   .document-header { padding: 10px; }
   .document-heading { gap: 7px; }
   .document-heading h3 { font-size: 14px; }
-  .document-invoices table { min-width: 325px; }
-  .document-invoices th, .document-invoices td { padding-inline: 5px; }
-  .document-invoices :is(th, td):first-child { padding-left: 9px; }
-  .document-invoices :is(th, td):last-child { padding-right: 9px; }
-  .document-invoices td:nth-child(2) { white-space: nowrap; }
-  .document-invoices .cell-main strong { font-size: 12px; }
   .document-icon { width: 28px; height: 28px; }
   .pin-button { min-height: 36px; padding-inline: 6px; font-size: 11px; }
   .pin-button svg { width: 13px; height: 13px; }
@@ -379,7 +361,6 @@ td.numeric, th.numeric { text-align: right; white-space: nowrap; font-variant-nu
   .welcome h1 { font-size: 29px; }
   .metric strong { font-size: 15px; }
   .document-icon { display: none; }
-  .agenda-list { padding-inline: 10px; }
 }
 
 @media (prefers-reduced-motion: reduce) {

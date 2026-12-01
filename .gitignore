@@ -3,6 +3,8 @@ finpilot.cookies
 node_modules/
 .DS_Store
 ~$*.docx
-.build/
-DerivedData/
-xcuserdata/
+__pycache__/
+*.pyc
+.env
+.env.*
+!.env.example
