@@ -1,4 +1,5 @@
 import {icon as I} from './icons.js';
+import {bindServerVoice} from './server-voice.js';
 import {bindVoice} from './voice.js';
 const $=q=>document.querySelector(q);
 const e=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -293,7 +294,8 @@ function render(){
  content.innerHTML=page==='home'?home():page==='chat'?chat():page==='views'?viewList():page==='view'?detailView():page==='integrations'?integrations():page==='sessions'?sessionsPage():audit();
  placeComposer();syncViewport();
  const input=$('#ask');
- if(input)voice=bindVoice({button:$('#voiceButton'),input,status:$('#voiceStatus'),hint:$('#composeHint'),onInput:()=>saveDraft(input.value)});
+ const voiceController=ws.serverVoice&&globalThis.isSecureContext&&navigator.mediaDevices?.getUserMedia&&globalThis.MediaRecorder?bindServerVoice:bindVoice;
+ if(input)voice=voiceController({button:$('#voiceButton'),input,status:$('#voiceStatus'),hint:$('#composeHint'),onInput:()=>saveDraft(input.value)});
 }
 function scrollChat(){requestAnimationFrame(()=>{
  const area=phoneLayout.matches?$('#content'):document.scrollingElement;
