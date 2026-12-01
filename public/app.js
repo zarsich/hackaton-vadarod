@@ -1,7 +1,7 @@
 import { renderCard } from './cards.js';
 import { bindPaymentDialog } from './payment.js';
 import { prompts, sections, widgets } from './shared.js';
-import { button, date, el, icon } from './ui.js';
+import { button, date, el, icon, money } from './ui.js';
 import { bindVoice } from './voice.js';
 
 const byId = id => document.getElementById(id);
@@ -10,6 +10,7 @@ const chat = byId('chat');
 const thread = byId('thread');
 const conversation = byId('conversation');
 const view = byId('workspace-view');
+const rail = byId('workspace-rail');
 const entry = byId('entry');
 const send = byId('send');
 const voiceButton = byId('voice');
@@ -93,9 +94,14 @@ function renderSidebar() {
 function promptButton(suggestion, landing = false) {
   const prompt = button(suggestion.label, {
     className: landing ? 'starter' : 'suggestion',
-    glyph: suggestion.icon, action: () => submit(suggestion.text),
+    glyph: landing ? undefined : suggestion.icon, action: () => submit(suggestion.text),
   });
-  if (landing) prompt.append(icon('diagonal', 15));
+  if (landing) {
+    prompt.setAttribute('aria-label', suggestion.label);
+    prompt.replaceChildren(el('span', 'starter-icon', icon(suggestion.icon, 19)),
+      el('span', 'starter-copy', el('strong', '', suggestion.label), el('small', '', suggestion.caption)),
+      icon('arrow', 15));
+  }
   prompt.disabled = pending || !state;
   return prompt;
 }
@@ -111,10 +117,15 @@ function preserveDetails(node, key) {
 function renderTrace(message) {
   const details = el('details', 'trace',
     el('summary', '', icon('trace', 16), 'Что проверил FinPilot', icon('chevron', 14)),
-    el('ol', '', message.trace.map(({ source, detail }) => el('li', '', el('strong', '', source), el('span', '', detail)))),
+    message.trace?.length ? el('ol', '', message.trace.map(({ source, detail }) => el('li', '', el('strong', '', source), el('span', '', detail)))) : null,
+    evidence('Факты', message.facts), evidence('Допущения', message.assumptions),
   );
   preserveDetails(details, `${message.id}-trace`);
   return details;
+}
+
+function evidence(heading, items) {
+  return items?.length ? el('section', 'evidence-group', el('h4', '', heading), el('ul', '', items.map(item => el('li', '', item)))) : null;
 }
 
 function pin(type) {
@@ -135,7 +146,8 @@ async function pay(id, action) {
 
 function cardNode(card, key, options = {}) {
   const node = renderCard(card, {
-    key, pinned: type => state.workspace.pins.includes(type), pin, pay, payments: state.payments, ...options,
+    key, pinned: type => state.workspace.pins.includes(type), pinAvailable: type => Boolean(state.view[type]),
+    pin, pay, payments: state.payments, ...options,
   });
   for (const [index, detail] of [...(node?.querySelectorAll('details') ?? [])].entries()) {
     preserveDetails(detail, `${key}-${index}`);
@@ -163,12 +175,13 @@ function renderMessages() {
   byId('start-prompts').hidden = showing;
   byId('first-footer').hidden = showing;
   byId('restart-demo').hidden = !messages.length;
+  byId('open-demo-tools').disabled = !state || pending;
   byId('dock-note').hidden = !showing;
   chat.hidden = route !== 'chat';
   chatError.textContent = error;
   chatError.hidden = !error;
   if (!showing) {
-    const starters = [prompts.balance, prompts.cash, prompts.transactions, prompts.rent];
+    const starters = [prompts.repeat, prompts.cash, prompts.transactions, prompts.balance];
     byId('prompt-grid').replaceChildren(...starters.map(suggestion => promptButton(suggestion, true)));
     thread.replaceChildren();
     return;
@@ -184,13 +197,14 @@ function renderMessages() {
     }));
     const suggestions = message.suggestions?.length ?
       el('div', 'suggestions', message.suggestions.map(suggestion => promptButton(suggestion))) : null;
-    const showNextPayment = message.cards?.[0]?.type === 'cash' && suggestions;
-    if (showNextPayment) cards.splice(1, 0, suggestions);
+    const explained = message.text.startsWith('Пояснение:');
     const body = el('div', 'message-body',
       el('header', 'agent-label', 'FinPilot'), el('p', 'agent-text', message.text), cards,
-      message.trace?.length ? renderTrace(message) : null,
+      explained ? evidence('Факты', message.facts) : null,
+      explained ? evidence('Допущения', message.assumptions) : null,
+      message.trace?.length || (!explained && (message.facts?.length || message.assumptions?.length)) ? renderTrace(message) : null,
       message.discovered?.length ? discovery(message.discovered) : null,
-      showNextPayment ? null : suggestions,
+      suggestions,
     );
     const reply = el('article', 'message-agent', el('img', 'agent-avatar'), body);
     const avatar = reply.firstElementChild;
@@ -225,7 +239,7 @@ function renderManage() {
         action: () => mutate('workspace', { action: hidden ? 'restore' : 'hide', target: id }),
       }));
   });
-  const widgetsList = Object.entries(widgets).filter(([, widget]) => space.order.includes(widget.area)).map(([id, widget]) =>
+  const widgetsList = Object.entries(widgets).filter(([id]) => state.view[id]).map(([id, widget]) =>
     el('li', '', el('span', '', icon('pin'), widget.label),
       button(space.pins.includes(id) ? 'Убрать' : 'Закрепить', {
         className: 'quiet', focus: `widget-${id}`, action: () => pin(id),
@@ -233,10 +247,79 @@ function renderManage() {
   return [
     heading('Настроить пространство', 'Управляйте разделами в меню и виджетами на главной.'),
     el('section', 'configuration', el('h2', '', 'Разделы'), el('ul', '', sectionsList)),
-    el('section', 'configuration', el('h2', '', 'Виджеты на главной'), el('ul', '', widgetsList)),
+    widgetsList.length ? el('section', 'configuration', el('h2', '', 'Виджеты на главной'), el('ul', '', widgetsList)) : null,
     el('section', 'reset-area', el('div', '', el('h2', '', 'Начать заново'), el('p', '', 'Сбросит разговор, рабочее пространство и операции в этой демосессии.')),
       button('Сбросить демо', { className: 'secondary danger', action: confirmReset, focus: 'open-reset' })),
   ];
+}
+
+const faultLabels = {
+  documents: 'GET документов', balance: 'GET баланса', profile: 'GET профиля', counterparties: 'GET справочника',
+  create: 'POST черновика', update: 'PATCH реквизитов', sign: 'POST /sign',
+};
+
+function option(value, title) {
+  return Object.assign(el('option', '', title), { value });
+}
+
+function openDemoTools() {
+  if (!state || pending) return;
+  voice.cancel();
+  const dialog = el('dialog', 'reset-dialog demo-dialog');
+  const title = el('h2', '', 'Инструменты демо');
+  title.id = 'demo-tools-title';
+  dialog.setAttribute('aria-labelledby', title.id);
+  const select = el('select', '', Array.from({ length: state.profile.count }, (_, i) => option(i, `Демо-профиль ${i + 1}`)));
+  select.value = String(state.profile.index);
+  const fault = el('select', '', option('', 'Без ошибки'), Object.entries(faultLabels).map(([id, label]) => option(id, label)));
+  fault.value = state.fault ?? '';
+  dialog.append(title,
+    el('label', 'tool-field', el('span', '', 'Демо-профиль'), select),
+    button('Применить профиль и начать заново', {
+      className: 'secondary', action: () => { dialog.close(); mutate('session', { profileIndex: Number(select.value) }, { reset: true }); },
+    }),
+    el('label', 'tool-field', el('span', '', 'Один ответ HTTP 500 на следующем вызове'), fault),
+    button('Применить сбой', {
+      className: 'secondary', action: () => {
+        dialog.close();
+        mutate('demo/fault', { operation: fault.value || null }, { notice: fault.value ? 'Следующий вызов выбранного API вернёт HTTP 500' : 'Симуляция сбоя выключена' });
+      },
+    }),
+    el('div', 'tool-actions',
+      button('Журнал API', { className: 'secondary', glyph: 'trace', action: () => { dialog.close(); openAudit(); } }),
+      button('Закрыть', { className: 'quiet', action: () => dialog.close() })),
+  );
+  showDialog(dialog);
+}
+
+async function openAudit() {
+  const dialog = el('dialog', 'reset-dialog audit-dialog');
+  const title = el('h2', '', 'Журнал API и подтверждений');
+  title.id = 'audit-title';
+  dialog.setAttribute('aria-labelledby', title.id);
+  const log = el('div', 'audit-log', el('p', '', 'Загружаю журнал…'));
+  dialog.append(title, log, el('div', 'tool-actions', button('Закрыть', { className: 'quiet', action: () => dialog.close() })));
+  showDialog(dialog);
+  try {
+    const { events } = await request('audit');
+    const eventNames = {
+      'payment.presented': 'Реквизиты предъявлены', 'payment.approved': 'Черновик одобрен пользователем',
+      'payment.confirmed': 'Пользователь подтвердил отправку кодом', 'payment.declined': 'Пользователь отказался',
+      'payment.code_issued': 'Демо-код выпущен', 'payment.code_rejected': 'Код не принят', 'demo.fault': 'Настройка сбоя',
+    };
+    log.replaceChildren(events.length ? el('ol', '', events.map(event => el('li', '',
+      el('strong', '', event.type === 'bank.api' ? `${event.method} ${event.path} · HTTP ${event.http}` : eventNames[event.type] ?? event.type),
+      el('small', '', [event.at, event.requestId && `запрос ${event.requestId}`, event.statusId && `статус ${event.statusId}`].filter(Boolean).join(' · ')),
+    ))) : el('p', '', 'В этой демосессии ещё нет вызовов банка.'));
+  } catch (failure) {
+    log.textContent = failure.message;
+  }
+}
+
+function showDialog(dialog) {
+  dialog.addEventListener('close', () => dialog.remove(), { once: true });
+  document.body.append(dialog);
+  dialog.showModal();
 }
 
 function confirmReset() {
@@ -269,11 +352,11 @@ function renderView() {
     const cards = pins.map(id => state.view[id]).filter(Boolean);
     const visible = order.filter(id => !hidden.includes(id));
     content = [
-      heading('Главная', state.profile.business ? `Ваш бизнес: ${state.profile.business}` : `Рабочее пространство · ${date(state.today)}, демо-дата`,
+      heading('Главная', `Рабочее пространство · ${date(state.today)}, демо-дата`,
         button('Настроить', { className: 'secondary', glyph: 'sliders', action: () => navigate('manage') })),
       cards.length ? el('div', 'overview-cards', cards.map(card => cardNode(card, `home-${card.type}`, { overview: true }))) :
         el('div', 'workspace-empty', el('span', 'empty-glyph', icon('pin', 24)), el('h2', '', 'Быстрый доступ к важному'),
-          el('p', '', 'Закрепляйте виджеты из разговора. Здесь они будут обновляться вместе с данными.'),
+          el('p', '', 'Закрепляйте виджеты из разговора. Данные в них обновятся после нового запроса.'),
           button('Вернуться к разговору', { className: 'secondary', glyph: 'chat', action: () => navigate('chat') })),
       visible.length ? el('section', 'area-links', el('h2', '', 'Ваши разделы'), visible.map(id => button(sections[id].label, {
         className: 'secondary', glyph: sections[id].icon, action: () => navigate(id),
@@ -282,18 +365,29 @@ function renderView() {
   } else if (route === 'manage') {
     content = renderManage();
   } else {
-    const pages = {
-      finance: ['Остатки, обязательные платежи и банковская выписка.', prompts.transactions, ['balance', 'cash', 'transactions']],
-      clients: ['Выставленные счета и фактические поступления от клиентов.', prompts.invoices, ['invoices', 'directory']],
-      plan: ['Встречи и предстоящие платежи в одном расписании.', prompts.plan, ['agenda']],
-    };
-    const [description, suggestion, cards] = pages[route];
+    const cards = ['balance', 'cash', 'transactions'].filter(id => state.view[id]);
     content = [
-      heading(sections[route].label, description, actionPrompt(suggestion)),
+      heading(sections[route].label, 'Подтверждённые остатки, прогноз по истории и результаты поиска.', actionPrompt(prompts.transactions)),
       el('div', 'overview-cards', cards.map(id => cardNode(state.view[id], `area-${id}`))),
     ];
   }
   view.replaceChildren(...content.filter(Boolean));
+}
+
+function renderRail() {
+  const { balance, cash } = state?.view ?? {};
+  rail.hidden = route !== 'chat' || (!balance && !cash) || state.workspace.hidden.includes('finance');
+  if (rail.hidden) return;
+  const figure = (title, value, currency, caption) => el('div', 'workspace-figure',
+    el('span', '', title), el('strong', 'amount', money(value, currency)), el('small', '', caption));
+  rail.replaceChildren(
+    el('h2', '', 'Рабочее пространство'),
+    el('p', '', 'Сводка из последних ответов агента'),
+    balance ? figure('Подтверждённый остаток', balance.available, balance.currency, `Счетов сверено: ${balance.accounts.length}`) : null,
+    cash ? figure(cash.remaining < 0 ? 'Может не хватить' : 'Может остаться', Math.abs(cash.remaining), cash.currency,
+      `Прогноз до ${date(cash.until)} · по истории платежей`) : null,
+    button('Открыть финансы', { className: 'quiet', glyph: 'arrow', action: () => navigate('finance') }),
+  );
 }
 
 function render() {
@@ -304,6 +398,7 @@ function render() {
   renderSidebar();
   renderMessages();
   renderView();
+  renderRail();
   syncEntry();
   if (scroll) conversation.scrollTop = scroll;
   if (pageScroll) view.scrollTop = pageScroll;
@@ -351,10 +446,7 @@ async function mutate(path, body, { scroll = false, focusLast = false, notice, r
   syncEntry();
   try {
     const value = await request(path, body);
-    state = {
-      today: value.today, messages: value.messages, profile: value.profile,
-      workspace: value.workspace, view: value.view, payments: value.payments,
-    };
+    acceptState(value);
     onSuccess?.(value);
     if (reset) {
       route = 'chat';
@@ -370,6 +462,7 @@ async function mutate(path, body, { scroll = false, focusLast = false, notice, r
     }
     return value;
   } catch (failure) {
+    if (failure.details?.messages) acceptState(failure.details);
     const message = failure.message === 'Failed to fetch' || failure instanceof TypeError ?
       'Связь с FinPilot потеряна. Попробуйте ещё раз.' : failure.message;
     if (onError) onError(message, failure.details);
@@ -385,6 +478,13 @@ async function mutate(path, body, { scroll = false, focusLast = false, notice, r
       thread.querySelector('.message-agent:last-child')?.focus({ preventScroll: true });
     }
   }
+}
+
+function acceptState(value) {
+  state = {
+    today: value.today, messages: value.messages, profile: value.profile, fault: value.fault,
+    workspace: value.workspace, view: value.view, payments: value.payments,
+  };
 }
 
 async function submit(text = entry.value) {
@@ -421,6 +521,9 @@ async function start() {
 }
 
 byId('send').append(icon('up', 20));
+byId('open-demo-tools').append(icon('sliders', 18));
+byId('open-demo-tools').addEventListener('click', openDemoTools);
+byId('restart-demo').prepend(icon('restart', 16));
 byId('restart-demo').addEventListener('click', confirmReset);
 document.querySelector('[data-route="chat"]').addEventListener('click', () => navigate('chat'));
 byId('composer').addEventListener('submit', event => { event.preventDefault(); submit(); });

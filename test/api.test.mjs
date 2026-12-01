@@ -5,170 +5,239 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { createApp } from '../server.mjs';
+import { bankFor, DOC, fields, loadFixtures, minor, STATUS } from '../src/mock-bank.mjs';
+import { newSession } from '../src/session.mjs';
 import { prompts } from '../public/shared.js';
 
-async function fixture(t) {
-  const directory = await mkdtemp(join(tmpdir(), 'finpilot-api-'));
-  let time = 1_779_062_400_000;
-  const server = createApp({ directory, now: () => time });
+const dataset = loadFixtures();
+const find = prompts.repeat.text;
+const repeat = 'Подготовь повтор этого платежа';
+
+async function fixture(t, data = dataset) {
+  const directory = await mkdtemp(join(tmpdir(), 'finpilot-bank-api-'));
+  let time = Date.parse(`${dataset.today}T10:00:00Z`);
+  const server = createApp({ directory, dataset: data, now: () => time });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
-  const address = `http://127.0.0.1:${server.address().port}/api`;
+  const origin = `http://127.0.0.1:${server.address().port}`;
   t.after(async () => {
     await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
     await rm(directory, { recursive: true, force: true });
   });
-
-  function client() {
+  const client = () => {
     let cookie;
-    return async (path, payload) => {
-      const response = await fetch(`${address}/${path}`, {
-        method: payload === undefined ? 'GET' : 'POST',
-        headers: {
-          ...(cookie ? { Cookie: cookie } : {}),
-          ...(payload !== undefined ? { 'Content-Type': 'application/json' } : {}),
-        },
-        body: payload === undefined ? undefined : JSON.stringify(payload),
+    return async (path, body) => {
+      const response = await fetch(`${origin}${path}`, {
+        method: body === undefined ? 'GET' : 'POST',
+        headers: { ...(cookie && { Cookie: cookie }), ...(body !== undefined && { 'Content-Type': 'application/json' }) },
+        body: body === undefined ? undefined : JSON.stringify(body),
       });
       if (response.headers.has('set-cookie')) cookie = response.headers.get('set-cookie').split(';')[0];
       return { status: response.status, body: await response.json() };
     };
-  }
-  return { client, advance: delta => { time += delta; } };
+  };
+  return { client, origin, advance: delta => { time += delta; } };
 }
 
-const draft = async (call, content = prompts.rent.text) => {
-  const { status, body } = await call('chat', { content });
-  assert.equal(status, 200);
-  assert.equal(body.reply.cards[0].type, 'payment');
-  const { id } = body.reply.cards[0];
-  assert.equal(body.payments[id].status, 'draft');
-  return id;
-};
+const chat = (client, content) => client('/api/chat', { content });
+const payment = (client, action, id, code) => client('/api/payment', { action, id, code });
+const getEvents = async client => (await client('/api/audit')).body.events;
 
-test('agent computes balances, filters operations and reconciles invoices with the bank', async t => {
-  const { client } = await fixture(t);
-  const call = client();
-  const start = await call('session');
-  assert.deepEqual(start.body.messages, []);
+async function draft(client) {
+  const search = await chat(client, find);
+  assert.equal(search.body.reply.cards?.[0]?.type, 'transactions');
+  const original = search.body.reply.cards[0].rows[0];
+  assert.ok(original.day && original.amount > 0 && original.purpose);
+  assert.match(search.body.reply.cards[0].source, /GET.*documents/u);
+  const prepared = (await chat(client, repeat)).body;
+  assert.equal(prepared.reply.cards?.[0]?.type, 'payment');
+  const id = prepared.reply.cards[0].id;
+  const row = prepared.payments[id];
+  assert.equal(row.status, 'draft');
+  assert.equal(row.bankStatus.id, STATUS.ready);
+  assert.equal(row.sourceId, original.id);
+  assert.ok(row.amount === original.amount && row.memo === original.purpose && row.party === original.party);
+  return { id, original };
+}
 
-  const balance = await call('chat', { content: prompts.balance.text });
-  assert.equal(balance.body.reply.cards[0].available, 18_560_000);
-  assert.deepEqual(balance.body.workspace.order, ['finance']);
-  const transactions = await call('chat', { content: prompts.transactions.text });
-  const [statement] = transactions.body.reply.cards;
-  assert.equal(statement.type, 'transactions');
-  assert.equal(statement.rows.length, 1);
-  assert.equal(statement.rows[0].amount, -860_000);
-  assert.equal(statement.start, '2026-05-11');
-  const followup = await call('chat', { content: 'А сегодня?' });
-  assert.equal(followup.body.reply.cards[0].rows[0].amount, -1_240_000);
-  assert.equal(followup.body.reply.cards[0].rows.length, 1);
-
-  const forecast = await call('chat', { content: prompts.cash.text });
-  const [cash, invoices] = forecast.body.reply.cards;
-  assert.equal(cash.committed, 19_500_000);
-  assert.equal(cash.remaining, -940_000);
-  assert.equal(cash.expected, 12_600_000);
-  assert.equal(invoices.rows[0].paid, 4_000_000);
-  assert.equal(invoices.rows[0].remaining, 7_200_000);
-  assert.deepEqual(forecast.body.reply.trace.map(step => step.source), ['Банк', 'CRM', 'Учёт']);
-
-  const funds = await call('chat', { content: 'Хватит 45 000 ₽ на резервном счёте?' });
-  assert.equal(funds.body.reply.cards[0].available, 4_280_000);
-  assert.equal(funds.body.reply.cards[0].amount, 4_500_000);
+test('supplied DOCX history is served as a bank array, with enforced status and filters', () => {
+  const state = newSession(dataset);
+  const bank = bankFor(dataset, state, Date.now);
+  const docs = bank.documents({ docType: 'PAYDOCBY', statusId: STATUS.executed });
+  assert.ok(Array.isArray(docs) && docs.length > 1);
+  assert.ok(docs.every(doc => doc.status.id === STATUS.executed && fields(doc)[DOC.currency] === '933'));
+  assert.equal(bank.documents({ dateFrom: '1900-01-01', dateTo: '1900-01-01' }).length, 0);
+  assert.ok(state.audit.every(event => event.type === 'bank.api' && event.requestId));
 });
 
-test('a payment requires approval and a separate valid code; concurrent repeats debit once', async t => {
+test('balance, numerical history forecast, and why use the same local facts', async t => {
+  const { client } = await fixture(t);
+  const call = client();
+  const { body: balance } = await chat(call, prompts.balance.text);
+  const confirmed = balance.reply.cards[0];
+  assert.equal(confirmed.type, 'balance');
+  assert.equal(confirmed.currency, 'BYN');
+  const profile = dataset.profiles[0];
+  const total = dataset.balances.filter(row => row.clientId === profile.id && profile.accounts.includes(row.accountNumber))
+    .reduce((sum, row) => sum + minor(row.balance), 0);
+  assert.equal(confirmed.available, total);
+  const { body: result } = await chat(call, prompts.cash.text);
+  const forecast = result.reply.cards[0];
+  assert.equal(forecast.type, 'cash');
+  assert.equal(forecast.horizon, 7);
+  assert.equal(forecast.projected, Math.round(forecast.spent * 7 / 30));
+  assert.equal(forecast.remaining, total - forecast.projected);
+  const { body: why } = await chat(call, 'Почему ты так решил?');
+  assert.deepEqual(why.reply.assumptions, result.reply.assumptions);
+  assert.deepEqual(why.reply.facts, result.reply.facts);
+  assert.match(why.reply.facts.at(-1), /÷ 30 × 7/u);
+  assert.ok(why.reply.trace.some(step => step.detail.includes('GET /api/v1/clients/{id}/documents')));
+});
+
+test('search → POST → PATCH → explicit confirmation → sign accepts, without executing', async t => {
   const { client } = await fixture(t);
   const call = client();
   const outsider = client();
-  const id = await draft(call);
-  assert.equal((await outsider('payment', { action: 'approve', id })).status, 404);
-  assert.equal((await call('payment', { action: 'verify', id, code: '000000' })).status, 409);
-  assert.equal((await call('payment', { action: 'confirm', id })).status, 400);
-
-  const approval = await call('payment', { action: 'approve', id });
-  const { code } = approval.body.demoSms;
-  assert.match(code, /^[0-9]{6}$/u);
-  assert.equal(approval.body.view.balance.accounts[0].balance, 14_280_000);
-  assert.equal(approval.body.verification.attempts, 3);
-  const premature = await call('chat', { content: 'Подтверждаю платёж' });
-  assert.equal(premature.body.payments[id].status, 'draft');
-  const pasted = await call('chat', { content: `Код из СМС: ${code.slice(0, 3)} ${code.slice(3)}` });
-  assert.equal(pasted.body.messages.some(message => message.text.includes('Код из СМС:')), false);
-  assert.equal(pasted.body.demoSms, undefined);
-  const wrong = await call('payment', { action: 'verify', id, code: '000000' });
-  assert.equal(wrong.status, 422);
-  assert.equal(wrong.body.verification.attempts, 2);
-  assert.equal(wrong.body.demoSms, undefined);
-  const request = { action: 'verify', id, code };
-  const done = await Promise.all([call('payment', request), call('payment', request)]);
-  for (const { status, body } of done) {
-    assert.equal(status, 200);
-    assert.equal(body.payments[id].status, 'paid');
-    assert.equal(body.view.balance.accounts[0].balance, 9_430_000);
-    assert.equal(body.view.cash.due.some(row => row.id === 'rent-may'), false);
-    assert.equal(body.view.transactions.rows.filter(row => row.id === body.payments[id].transactionId).length, 1);
-    assert.equal(body.messages.filter(message => message.text.startsWith('Демо-платёж проведён')).length, 1);
-  }
-  const statement = await call('chat', { content: 'Покажи операцию по последнему платежу' });
-  assert.equal(statement.body.reply.cards[0].rows[0].amount, -4_850_000);
+  const { id } = await draft(call);
+  const { body: before } = await chat(call, prompts.balance.text);
+  assert.equal((await payment(outsider, 'approve', id)).status, 404);
+  assert.equal((await payment(call, 'verify', id, '000000')).status, 409);
+  await chat(call, 'Да');
+  assert.equal((await getEvents(call)).filter(event => event.operation === 'sign').length, 0);
+  const { body: challenge } = await payment(call, 'approve', id);
+  assert.equal(challenge.payments[id].status, 'draft');
+  assert.equal((await getEvents(call)).filter(event => event.operation === 'sign').length, 0);
+  assert.equal((await payment(call, 'verify', id, '000000')).status, 422);
+  await chat(call, `Код из СМС: ${challenge.demoSms.code}`);
+  const checks = await Promise.all([payment(call, 'verify', id, challenge.demoSms.code), payment(call, 'verify', id, challenge.demoSms.code)]);
+  assert.ok(checks.every(result => result.status === 200 && result.body.payments[id].bankStatus.id === STATUS.accepted));
+  const { body: status } = await chat(call, 'Покажи статус документа');
+  assert.equal(status.reply.cards[0].rows[0].status.id, STATUS.accepted);
+  assert.equal(status.reply.cards[0].rows[0].execution, undefined);
+  const { body: after } = await chat(call, prompts.balance.text);
+  assert.equal(after.reply.cards[0].available, before.reply.cards[0].available);
+  const events = await getEvents(call);
+  const chain = events.filter(event => ['create', 'update', 'sign'].includes(event.operation) ||
+    ['payment.presented', 'payment.approved', 'payment.confirmed'].includes(event.type));
+  assert.deepEqual(chain.map(event => event.operation ?? event.type), [
+    'create', 'update', 'payment.presented', 'payment.approved', 'payment.confirmed', 'sign',
+  ]);
+  assert.deepEqual(chain.filter(event => event.http).map(event => [event.method, event.http]), [['POST', 201], ['PATCH', 200], ['POST', 200]]);
+  assert.ok(!JSON.stringify(after.messages).includes(`Код из СМС: ${challenge.demoSms.code}`));
+  assert.ok(events.every(event => !Object.hasOwn(event, 'signature') && !Object.hasOwn(event, 'code') && !Object.hasOwn(event, 'attributes')));
 });
 
-test('codes expire, attempts are retained, and resend invalidates the previous code', async t => {
+test('refusal and expiry never call sign; six-digit code is not leaked on failure', async t => {
   const { client, advance } = await fixture(t);
   const call = client();
-  const id = await draft(call);
-  const first = await call('payment', { action: 'approve', id });
-  assert.equal((await call('payment', { action: 'resend', id })).status, 429);
-  for (let remaining = 2; remaining >= 0; remaining--) {
-    const wrong = await call('payment', { action: 'verify', id, code: '000000' });
-    assert.equal(wrong.status, 422);
-    assert.equal(wrong.body.verification.attempts, remaining);
-  }
-  const reopened = await call('payment', { action: 'approve', id });
-  assert.equal(reopened.body.verification.attempts, 0);
-  assert.equal(reopened.body.demoSms, undefined);
-  assert.equal((await call('payment', { action: 'verify', id, code: first.body.demoSms.code })).status, 429);
-
+  const { id } = await draft(call);
+  const { body: first } = await payment(call, 'approve', id);
+  const wrong = await payment(call, 'verify', id, '000000');
+  assert.equal(wrong.status, 422);
+  assert.equal(wrong.body.demoSms, undefined);
+  assert.equal(wrong.body.verification.attempts, 2);
+  assert.equal((await payment(call, 'resend', id)).status, 429);
   advance(120_000);
-  assert.equal((await call('payment', { action: 'verify', id, code: first.body.demoSms.code })).status, 409);
-  const resent = await call('payment', { action: 'resend', id });
-  assert.notEqual(resent.body.demoSms.code, first.body.demoSms.code);
-  assert.equal(resent.body.verification.attempts, 3);
-  assert.equal((await call('payment', { action: 'verify', id, code: first.body.demoSms.code })).status, 422);
-  assert.equal((await call('payment', { action: 'cancel', id })).body.payments[id].status, 'cancelled');
-  assert.equal((await call('payment', { action: 'verify', id, code: resent.body.demoSms.code })).status, 409);
+  assert.equal((await payment(call, 'verify', id, first.demoSms.code)).status, 409);
+  const { body: resent } = await payment(call, 'resend', id);
+  assert.ok(resent.demoSms.code !== first.demoSms.code);
+  const decline = await chat(call, 'Нет');
+  assert.equal(decline.body.payments[id].status, 'cancelled');
+  assert.equal((await payment(call, 'verify', id, resent.demoSms.code)).status, 409);
+  const events = await getEvents(call);
+  assert.equal(events.filter(event => event.operation === 'sign').length, 0);
+  assert.equal(events.filter(event => event.type === 'payment.declined').length, 1);
 });
 
-test('funds are checked again after approval', async t => {
+test('GET, PATCH and sign failures stay explainable; retries reuse the existing draft', async t => {
   const { client } = await fixture(t);
   const call = client();
-  const late = await draft(call, 'Подготовь платёж Пикселю на 110 000 ₽');
-  const first = await draft(call);
-  const { body: lateApproval } = await call('payment', { action: 'approve', id: late });
-  const { body: firstApproval } = await call('payment', { action: 'approve', id: first });
-  assert.equal((await call('payment', { action: 'verify', id: first, code: firstApproval.demoSms.code })).status, 200);
-  const blocked = await call('payment', { action: 'verify', id: late, code: lateApproval.demoSms.code });
-  assert.equal(blocked.status, 409);
-  assert.match(blocked.body.error, /недостаточно/u);
-  const state = await call('session');
-  assert.equal(state.body.payments[late].status, 'draft');
-  assert.equal(state.body.view.balance.accounts[0].balance, 9_430_000);
+  const fault = operation => call('/api/demo/fault', { operation });
+  await fault('documents');
+  assert.match((await chat(call, find)).body.reply.text, /HTTP 500/u);
+  assert.match((await chat(call, 'Почему?')).body.reply.trace[0].detail, /HTTP 500/u);
+  assert.equal((await chat(call, find)).body.reply.cards[0].type, 'transactions');
+  await fault('update');
+  assert.match((await chat(call, repeat)).body.reply.text, /HTTP 500/u);
+  const id = (await chat(call, 'Повтори подготовку')).body.reply.cards[0].id;
+  const { body: challenge } = await payment(call, 'approve', id);
+  await fault('sign');
+  const rejected = await payment(call, 'verify', id, challenge.demoSms.code);
+  assert.equal(rejected.status, 500);
+  assert.equal(rejected.body.payments[id].status, 'draft');
+  const accepted = await payment(call, 'verify', id, challenge.demoSms.code);
+  assert.equal(accepted.body.payments[id].bankStatus.id, STATUS.accepted);
+  const events = await getEvents(call);
+  assert.deepEqual(events.filter(e => e.type === 'bank.api' && ['create', 'update', 'sign'].includes(e.operation)).map(e => `${e.operation}:${e.http}`), [
+    'create:201', 'update:500', 'update:200', 'sign:500', 'sign:200',
+  ]);
 });
 
-test('reset restores the demo dataset without affecting a different session', async t => {
+test('empty, ambiguous, negative and inconsistent source data do not initiate a payment', async t => {
   const { client } = await fixture(t);
   const call = client();
-  const other = client();
-  await other('chat', { content: prompts.balance.text });
-  const id = await draft(call);
-  const { body: approval } = await call('payment', { action: 'approve', id });
-  await call('payment', { action: 'verify', id, code: approval.demoSms.code });
-  const reset = await call('session', {});
-  assert.deepEqual(reset.body.messages, []);
-  assert.deepEqual(reset.body.payments, {});
-  assert.equal((await call('chat', { content: prompts.balance.text })).body.reply.cards[0].available, 18_560_000);
-  assert.equal((await other('session')).body.messages.length, 2);
+  assert.match((await chat(call, 'Найди платёж за 1900-01-01')).body.reply.text, /не нашёл/u);
+  const ambiguous = await chat(call, 'Найди платёж');
+  assert.ok(ambiguous.body.reply.cards[0].rows.length > 1);
+  assert.equal((await chat(call, 'Выбрать документ №1')).body.reply.cards[0].rows.length, 1);
+  assert.match((await chat(call, 'Переведи денег')).body.reply.text, /Кому и сколько/u);
+  assert.match((await chat(call, '-150 BYN')).body.reply.text, /положительную/u);
+  assert.match((await chat(call, '150 BYN')).body.reply.text, /Кому/u);
+  assert.equal((await getEvents(call)).some(event => event.operation === 'create' || event.operation === 'sign'), false);
+
+  const absentRecipient = client();
+  const missing = dataset.profiles.flatMap((profile, profileIndex) => (dataset.documents[profile.id] ?? []).map(doc => ({ doc, profileIndex })))
+    .find(({ doc }) => {
+      const row = fields(doc);
+      return !dataset.counterparties.some(party => party.unp === row[DOC.unp] || party.name.toLowerCase() === row[DOC.recipient].toLowerCase());
+    });
+  assert.ok(missing);
+  await absentRecipient('/api/session', { profileIndex: missing.profileIndex });
+  await chat(absentRecipient, `Найди платёж №${missing.doc.id}`);
+  assert.match((await chat(absentRecipient, repeat)).body.reply.text, /не найден в справочнике/u);
+  assert.equal((await getEvents(absentRecipient)).some(event => event.operation === 'create'), false);
+
+  const inconsistent = client();
+  await inconsistent('/api/session', { profileIndex: 2 });
+  const result = await chat(inconsistent, prompts.cash.text);
+  assert.match(result.body.reply.text, /не посчитан/u);
+  assert.ok(result.body.reply.facts.some(fact => fact.includes('исключены')));
+});
+
+test('conflicting recipient and payer require two explicit choices before drafting', async t => {
+  const data = structuredClone(dataset);
+  const documents = data.documents[data.profiles[0].id];
+  const original = documents.find(doc => {
+    const row = fields(doc);
+    return data.counterparties.some(party => party.account === row[DOC.account] && party.unp === row[DOC.unp] &&
+      party.name.toLowerCase() === row[DOC.recipient].toLowerCase());
+  });
+  assert.ok(original);
+  const row = fields(original);
+  const correct = data.counterparties.find(party => party.account === row[DOC.account] && party.unp === row[DOC.unp]);
+  const alternate = data.counterparties.find(party => party.account !== correct.account && party.unp !== correct.unp);
+  data.counterparties.push({ ...correct, counterparty_id: 'test-conflict', account: alternate.account });
+  original.attributes.find(entry => entry.enumName === DOC.payer).value = data.profiles[1].accounts[0];
+  const { client } = await fixture(t, data);
+  const call = client();
+  await chat(call, `Найди платёж №${original.id}`);
+  const disputed = (await chat(call, repeat)).body.reply;
+  assert.match(disputed.text, /неоднозначны/u);
+  assert.ok(disputed.suggestions.length >= 2);
+  assert.equal((await getEvents(call)).some(e => e.operation === 'create'), false);
+
+  const payer = (await chat(call, disputed.suggestions[0].text)).body.reply;
+  assert.match(payer.text, /Счёт списания нельзя выбрать/u);
+  assert.equal((await getEvents(call)).some(e => e.operation === 'create'), false);
+  const ready = (await chat(call, payer.suggestions[0].text)).body.reply;
+  assert.equal(ready.cards[0].type, 'payment');
+  assert.ok(ready.facts.some(fact => fact.includes('Счёт списания заменён')));
+});
+
+test('public HTTP serves the demo but does not expose fixtures or bank transport', async t => {
+  const { origin } = await fixture(t);
+  const page = await fetch(origin);
+  assert.match(await page.text(), /Банковский агент/u);
+  assert.equal((await fetch(`${origin}/api/v1/clients/1/documents`)).status, 404);
+  assert.equal((await fetch(`${origin}/src/import-fixtures.py`)).status, 404);
 });

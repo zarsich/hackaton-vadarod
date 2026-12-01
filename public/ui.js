@@ -10,6 +10,7 @@ const paths = {
   up: ['M12 19V5m-6 6 6-6 6 6'],
   mic: ['M12 15a3 3 0 0 0 3-3V6a3 3 0 0 0-6 0v6a3 3 0 0 0 3 3Z', 'M5 11v1a7 7 0 0 0 14 0v-1m-7 8v3'],
   stop: ['M8 7h8a1 1 0 0 1 1 1v8a1 1 0 0 1-1 1H8a1 1 0 0 1-1-1V8a1 1 0 0 1 1-1Z'],
+  restart: ['M3.5 10a8.6 8.6 0 1 1 2.2 7.5', 'M3.5 4.5V10H9'],
   chevron: ['m6 9 6 6 6-6'],
   chat: ['M20 11.5a7.5 7.5 0 0 1-7.5 7.5H8l-4 2v-5a7.5 7.5 0 0 1 6.5-11h2a7.5 7.5 0 0 1 7.5 6.5Z', 'M8 12h8'],
   home: ['m3 10 9-7 9 7v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2Z', 'M9 21v-7h6v7'],
@@ -54,11 +55,16 @@ export function button(text, { className = '', glyph, action, focus, title } = {
   return node;
 }
 
-const currency = new Intl.NumberFormat('ru-RU', { style: 'currency', currency: 'RUB', maximumFractionDigits: 2, minimumFractionDigits: 0 });
+const formatters = new Map();
 const dateLong = new Intl.DateTimeFormat('ru-RU', { day: 'numeric', month: 'long', timeZone: 'UTC' });
 const dateShort = new Intl.DateTimeFormat('ru-RU', { day: 'numeric', month: 'short', timeZone: 'UTC' });
 const dateDay = new Intl.DateTimeFormat('ru-RU', { weekday: 'short', day: 'numeric', month: 'short', timeZone: 'UTC' });
-export const money = value => currency.format(value / 100);
+export function money(value, currency = 'BYN') {
+  if (!formatters.has(currency)) formatters.set(currency, new Intl.NumberFormat('ru-RU', {
+    style: 'currency', currency, currencyDisplay: 'code', maximumFractionDigits: 2, minimumFractionDigits: 0,
+  }));
+  return formatters.get(currency).format(value / 100);
+}
 export const signed = value => `${value > 0 ? '+' : value < 0 ? '−' : ''}${money(Math.abs(value))}`;
 export const date = (iso, compact = false) => (compact ? dateShort : dateLong).format(new Date(`${iso}T00:00:00Z`));
 export const day = iso => dateDay.format(new Date(`${iso}T00:00:00Z`));

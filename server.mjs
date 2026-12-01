@@ -1,12 +1,12 @@
 import { createServer } from 'node:http';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { resolve } from 'node:path';
+import { join, resolve } from 'node:path';
 import { answer } from './src/agent.mjs';
-import { InputError } from './src/connectors.mjs';
-import { changePayment, changeWorkspace, newSession, sessionStore, snapshot } from './src/session.mjs';
+import { bankFor, InputError, loadFixtures, record } from './src/mock-bank.mjs';
+import { changePayment, changeWorkspace, newSession, paymentFailure, sessionStore, snapshot } from './src/session.mjs';
 
-const paths = new Set(['/api/session', '/api/chat', '/api/payment', '/api/workspace']);
+const paths = new Set(['/api/session', '/api/chat', '/api/payment', '/api/workspace', '/api/audit', '/api/demo/fault']);
 const webFiles = new Map([
   ['/', ['index.html', 'text/html']],
   ['/app.js', ['app.js', 'text/javascript']],
@@ -18,7 +18,8 @@ const webFiles = new Map([
   ['/style.css', ['style.css', 'text/css']],
   ['/favicon.svg', ['favicon.svg', 'image/svg+xml']],
 ]);
-const cookieName = 'finpilot_demo';
+const cookieName = 'finpilot_bank_demo';
+const failureOperations = new Set(['profile', 'balance', 'documents', 'counterparties', 'create', 'update', 'sign']);
 
 function json(response, status, value) {
   response.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' });
@@ -45,23 +46,38 @@ async function readBody(request) {
   throw new InputError('Не удалось прочитать запрос.');
 }
 
-function handleMutation(path, state, body, now) {
+function handleMutation(path, state, body, now, dataset) {
   if (path === '/api/chat') {
     const content = typeof body.content === 'string' ? body.content.trim() : '';
     if (!content || content.length > 2000) throw new InputError('Введите сообщение длиной от 1 до 2 000 символов.');
-    return { reply: answer(state, content) };
+    const bank = bankFor(dataset, state, now);
+    return { reply: answer(state, bank, dataset, now, content) };
   }
   if (path === '/api/workspace') changeWorkspace(state, body.action, body.target);
-  if (path === '/api/payment') return changePayment(state, body.action, body.id, body.code, now());
+  if (path === '/api/payment') {
+    const start = state.audit.length;
+    try {
+      return changePayment(state, bankFor(dataset, state, now), now, body);
+    } catch (error) {
+      if (!(error instanceof InputError)) throw error;
+      return paymentFailure(state, error, start);
+    }
+  }
+  if (path === '/api/demo/fault') {
+    if (body.operation !== null && !failureOperations.has(body.operation)) throw new InputError('Выберите известный этап банковского API.');
+    state.fault = body.operation;
+    record(state, now, 'demo.fault', { operation: state.fault });
+  }
   return {};
 }
 
 export function createApp({
-  directory = process.env.FINPILOT_DATA_DIR ?? fileURLToPath(new URL('./.finpilot/', import.meta.url)),
+  directory = process.env.FINPILOT_DATA_DIR ?? join(fileURLToPath(new URL('./.finpilot/', import.meta.url)), 'bank-v2'),
   now = Date.now,
   serveWeb = true,
+  dataset = loadFixtures(process.env.FINPILOT_FIXTURES_DIR),
 } = {}) {
-  const store = sessionStore(directory);
+  const store = sessionStore(directory, dataset);
   return createServer(async (request, response) => {
     response.setHeader('X-Content-Type-Options', 'nosniff');
     response.setHeader('Referrer-Policy', 'same-origin');
@@ -79,13 +95,13 @@ export function createApp({
           return response.end(request.method === 'HEAD' ? undefined : content);
         }
         if (path === '/') {
-          return json(response, 200, { service: 'FinPilot', mode: 'demo', session: '/api/session', chat: '/api/chat', payment: '/api/payment' });
+          return json(response, 200, { service: 'FinPilot', mode: 'demo', session: '/api/session', chat: '/api/chat', payment: '/api/payment', audit: '/api/audit' });
         }
       }
       if (!paths.has(path)) return json(response, 404, { error: 'Адрес не найден.' });
-      const reading = request.method === 'GET' && path === '/api/session';
-      if (!reading && request.method !== 'POST') {
-        response.setHeader('Allow', path === '/api/session' ? 'GET, POST' : 'POST');
+      const reading = request.method === 'GET' && (path === '/api/session' || path === '/api/audit');
+      if (!reading && (request.method !== 'POST' || path === '/api/audit')) {
+        response.setHeader('Allow', path === '/api/session' ? 'GET, POST' : path === '/api/audit' ? 'GET' : 'POST');
         return json(response, 405, { error: 'Метод не поддерживается.' });
       }
       const origin = request.headers.origin ? URL.parse(request.headers.origin) : null;
@@ -97,13 +113,19 @@ export function createApp({
       const id = request.headers.cookie?.split(/;\s*/u).find(part => part.startsWith(`${cookieName}=`))?.slice(cookieName.length + 1);
       const session = store.open(id);
       // All operations after reading the body are synchronous: two requests cannot interleave their commits.
-      const state = !reading && path === '/api/session' ? newSession() : session.state;
-      const result = reading ? {} : handleMutation(path, state, body, now);
+      let state = session.state;
+      if (!reading && path === '/api/session') {
+        const index = body.profileIndex ?? state.profileIndex;
+        if (!Number.isInteger(index) || index < 0 || index >= dataset.profiles.length) throw new InputError('Такого демо-профиля нет.');
+        state = newSession(dataset, index);
+      }
+      const { http = 200, ...result } = reading ? {} : handleMutation(path, state, body, now, dataset);
       if (!reading || session.fresh) store.save(session.id, state);
       if (session.fresh) {
         response.setHeader('Set-Cookie', `${cookieName}=${session.id}; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000`);
       }
-      return json(response, result.error ? 422 : 200, { ...snapshot(state), ...result });
+      if (path === '/api/audit') return json(response, 200, { events: state.audit });
+      return json(response, http, { ...snapshot(state, dataset), ...result });
     } catch (error) {
       if (error instanceof InputError) return json(response, error.status, { error: error.message });
       console.error(error);

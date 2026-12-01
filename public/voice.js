@@ -23,8 +23,8 @@ export function bindVoice({ button, input, status, hint, onInput }) {
   }
 
   button.addEventListener('click', () => {
-    if (!Recognition) {
-      show('Распознавание речи недоступно в браузере. Можно использовать системную диктовку или текст.');
+    if (!Recognition || !('processLocally' in Recognition.prototype)) {
+      show('Локальное распознавание недоступно. Введите запрос текстом.');
       input.focus();
       return;
     }
@@ -37,6 +37,7 @@ export function bindVoice({ button, input, status, hint, onInput }) {
     }
 
     const recognition = new Recognition();
+    recognition.processLocally = true;
     const prefix = input.value.trimEnd();
     active = recognition;
     recognition.lang = 'ru-RU';

@@ -71,7 +71,7 @@ export function bindPaymentDialog({ mutate, returnFocus }) {
           if (action === 'verify') input.select();
         },
         onSuccess(value) {
-          if (action === 'verify' && value.payments[id]?.status === 'paid') dialog.close('paid');
+          if (action === 'verify' && value.payments[id]?.status === 'accepted') dialog.close('accepted');
         },
       });
       if (result && action === 'resend') {
@@ -102,7 +102,7 @@ export function bindPaymentDialog({ mutate, returnFocus }) {
   });
   dialog.addEventListener('close', () => {
     clearInterval(timer);
-    if (dialog.returnValue !== 'paid') returnFocus(id);
+    if (dialog.returnValue !== 'accepted') returnFocus(id);
     input.value = '';
     codeText.textContent = '';
     verification = null;
@@ -114,7 +114,7 @@ export function bindPaymentDialog({ mutate, returnFocus }) {
       id = payment.id;
       codeText.textContent = '';
       byId('bank-recipient').replaceChildren(
-        Object.assign(document.createElement('strong'), { textContent: money(payment.amount) }),
+        Object.assign(document.createElement('strong'), { textContent: money(payment.amount, payment.currency) }),
         document.createTextNode(` · ${payment.party}`),
       );
       input.value = '';

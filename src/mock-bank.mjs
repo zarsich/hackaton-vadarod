@@ -128,10 +128,11 @@ export function bankFor(dataset, state, now) {
       const account = options.account;
       if (!/^[A-Z]{2}[0-9A-Z]{26}$/u.test(account)) fail(400);
       if (!profile.accounts.includes(account)) fail(403);
-      const row = balanceRows.find(item => item.accountNumber === account);
-      if (!row) fail(404);
+      const candidates = balanceRows.filter(item => item.accountNumber === account);
+      if (!candidates.length) fail(404);
+      if (new Set(candidates.map(item => minor(item.balance))).size !== 1) fail(409);
       // The supplied balance table has no currency column. All supplied PAYDOCBY rows are in BYN.
-      return { status: 200, data: { ...row, balance: decimal(minor(row.balance)), currency: { code: '933', alphaCode: 'BYN' } } };
+      return { status: 200, data: { ...candidates[0], balance: decimal(minor(candidates[0].balance)), currency: { code: '933', alphaCode: 'BYN' } } };
     }
     if (method === 'GET' && path === `${prefix}/documents`) {
       const { docType, statusId, dateFrom, dateTo, isFavorite, limit = 20, offset = 0 } = options.query ?? {};
@@ -219,7 +220,7 @@ export function bankFor(dataset, state, now) {
 
   return {
     clientId: id,
-    knownBalances: balanceRows.map(row => row.accountNumber),
+    knownBalances: [...new Set(balanceRows.map(row => row.accountNumber))],
     profile: () => call('profile'),
     balance: account => call('balance', { account }),
     counterparties: query => call('counterparties', { query }),

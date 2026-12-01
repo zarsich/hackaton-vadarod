@@ -1,31 +1,21 @@
 import { randomInt, randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { agendaCard, balanceCard, directoryCard, invoiceCard, addMessage } from './agent.mjs';
-import { cashFlow, connect, InputError, paymentView, resolvePayment } from './connectors.mjs';
-import { createDemo, shiftDay, sum, TODAY } from './demo.mjs';
+import { explainable, explainBankFailure } from './agent.mjs';
+import { BankError, DOC, InputError, STATUS, fields, mask, minor, record } from './mock-bank.mjs';
 import { sections, widgets } from '../public/shared.js';
 
-export function newSession() {
+export function newSession(dataset, profileIndex = 0) {
   return {
-    data: createDemo(),
-    messages: [],
-    payments: {},
-    verification: {},
-    workspace: { order: [], hidden: [], pins: [] },
-    context: {},
-    profile: {},
+    profileIndex, messages: [], payments: {}, verification: {}, attempts: {}, view: {},
+    workspace: { order: [], hidden: [], pins: [] }, context: {}, audit: [], fault: null,
+    bank: { sequence: dataset.lastDocumentId, documents: {}, idempotency: {} },
   };
 }
 
-export function sessionStore(directory) {
+export function sessionStore(directory, dataset) {
   mkdirSync(directory, { recursive: true, mode: 0o700 });
   const file = id => join(directory, `${id}.json`);
-  const save = (id, value) => {
-    const target = file(id);
-    writeFileSync(`${target}.tmp`, JSON.stringify(value), { mode: 0o600 });
-    renameSync(`${target}.tmp`, target);
-  };
   return {
     open(id) {
       if (id && /^[a-f0-9-]{36}$/u.test(id)) {
@@ -35,18 +25,21 @@ export function sessionStore(directory) {
           if (error.code !== 'ENOENT') throw error;
         }
       }
-      return { id: randomUUID(), state: newSession(), fresh: true };
+      return { id: randomUUID(), state: newSession(dataset), fresh: true };
     },
-    save,
+    save(id, value) {
+      const target = file(id);
+      writeFileSync(`${target}.tmp`, JSON.stringify(value), { mode: 0o600 });
+      renameSync(`${target}.tmp`, target);
+    },
   };
 }
 
 export function changeWorkspace(state, action, target) {
+  if (typeof action !== 'string' || typeof target !== 'string') throw new InputError('Укажите действие и виджет.');
   const space = state.workspace;
   if (action === 'pin' || action === 'unpin') {
-    if (!Object.hasOwn(widgets, target) || !space.order.includes(widgets[target].area)) {
-      throw new InputError('Этот виджет ещё недоступен.', 404);
-    }
+    if (!Object.hasOwn(widgets, target) || !state.view[target]) throw new InputError('Этот виджет ещё недоступен.', 404);
     if (action === 'pin' && !space.pins.includes(target)) space.pins.push(target);
     if (action === 'unpin') space.pins = space.pins.filter(item => item !== target);
     return;
@@ -58,116 +51,139 @@ export function changeWorkspace(state, action, target) {
   if (action === 'restore') space.hidden = space.hidden.filter(item => item !== target);
 }
 
-const codeLifetime = 120_000;
+const lifetime = 120_000;
 const resendDelay = 15_000;
 const seriesLifetime = 360_000;
 
-function challengeView(challenge, now) {
+function challengeView(challenge, time) {
   return {
-    phone: '•• 42', expiresAt: challenge.issuedAt + codeLifetime,
-    resendAt: challenge.issuedAt + resendDelay, attempts: challenge.attempts, sends: challenge.sends,
-    retryAt: challenge.firstSentAt + seriesLifetime, serverTime: now,
+    phone: '•• 42', expiresAt: challenge.expiresAt, resendAt: challenge.issuedAt + resendDelay,
+    attempts: challenge.attempts, sends: challenge.sends, retryAt: challenge.firstSentAt + seriesLifetime, serverTime: time,
   };
 }
 
-function demoDelivery(challenge, now) {
-  const view = challengeView(challenge, now);
+function demoDelivery(challenge, time) {
   return {
-    verification: view,
-    ...(view.attempts > 0 && now < view.expiresAt ? { demoSms: { phone: view.phone, code: challenge.code } } : {}),
+    verification: challengeView(challenge, time),
+    ...(challenge.attempts > 0 && time < challenge.expiresAt ? { demoSms: { phone: '•• 42', code: challenge.code } } : {}),
   };
 }
 
-function issueCode(now, existing) {
-  const code = String(randomInt(100_000, 1_000_000));
+function issueCode(time, existing, revision) {
+  const value = String(randomInt(100_000, 1_000_000));
+  const code = value === existing?.code ? String(value === '999999' ? 100000 : Number(value) + 1) : value;
   return {
-    code: code === existing?.code ? String(code === '999999' ? 100000 : Number(code) + 1) : code,
-    issuedAt: now, firstSentAt: existing?.firstSentAt ?? now, attempts: 3, sends: (existing?.sends ?? 0) + 1,
+    code, revision, issuedAt: time, expiresAt: time + lifetime, firstSentAt: existing?.firstSentAt ?? time,
+    attempts: 3, sends: (existing?.sends ?? 0) + 1,
   };
 }
 
-export function changePayment(state, action, id, code, now = Date.now()) {
-  if (!['approve', 'resend', 'verify', 'cancel'].includes(action) || typeof id !== 'string') {
-    throw new InputError('Неизвестное действие с платежом.');
-  }
-  const payment = Object.hasOwn(state.payments, id) ? state.payments[id] : null;
-  if (!payment) throw new InputError('Черновик платежа не найден.', 404);
-  state.verification ??= {};
-  const services = connect(state.data);
+const actions = new Set(['approve', 'resend', 'verify', 'cancel']);
+const paymentId = value => String(value).match(/^[0-9]{1,15}$/u)?.[0];
+
+export function changePayment(state, bank, now, { action, id: rawId, code }) {
+  const id = paymentId(rawId);
+  if (!actions.has(action) || !id) throw new InputError('Неизвестное действие с документом.');
+  const payment = state.payments[id];
+  if (!payment) throw new InputError('Черновик не найден.', 404);
+  const document = state.bank.documents[id];
+  const start = state.audit.length;
+  const at = now();
   if (action === 'cancel') {
-    if (resolvePayment(state, services, id, 'cancel')) {
-      delete state.verification[id];
-      addMessage(state, 'assistant', 'Черновик отменён. Денег со счёта не списано.', {
-        cards: [{ type: 'payment', id }],
-      });
-    }
+    if (payment.status === 'cancelled') return {};
+    if (payment.status !== 'draft') throw new InputError('Банк уже принял этот документ.', 409);
+    payment.status = 'cancelled';
+    delete state.attempts[payment.revision];
+    delete state.verification[id];
+    record(state, now, 'payment.declined', { documentId: payment.id, channel: 'card' });
+    explainable(state, start, 'Отправка отменена. Банк не получил запрос на подписание.', { cards: [{ type: 'payment', id: payment.id }] });
     return {};
   }
-  if (action === 'verify' && payment.status === 'paid') return {};
-  if (payment.status !== 'draft') throw new InputError('Этот черновик больше недоступен.', 409);
-
+  if (action === 'verify' && (typeof code !== 'string' || !/^[0-9]{6}$/u.test(code))) throw new InputError('Введите шесть цифр из СМС.');
+  if (action === 'verify' && payment.status === 'accepted') return {};
+  if (payment.status !== 'draft' || document.status.id !== STATUS.ready) throw new InputError('Этот документ не готов к подписанию.', 409);
+  if (!state.audit.some(event => event.type === 'payment.presented' && event.documentId === payment.id && event.revision === payment.revision)) {
+    throw new InputError('Сначала получите карточку с актуальными реквизитами.', 409);
+  }
   const current = state.verification[id];
   if (action === 'verify') {
-    if (!current) throw new InputError('Сначала одобрите черновик и получите код.', 409);
-    if (now >= current.issuedAt + codeLifetime) throw new InputError('Срок действия кода истёк. Запросите новый.', 409);
+    if (!current || current.revision !== payment.revision) throw new InputError('Сначала подтвердите реквизиты и получите код.', 409);
+    if (at >= current.expiresAt) throw new InputError('Срок действия кода истёк. Запросите новый.', 409);
     if (!current.attempts) throw new InputError('Попытки закончились. Запросите новый код.', 429);
-    if (typeof code !== 'string' || !/^[0-9]{6}$/u.test(code)) throw new InputError('Введите шесть цифр из СМС.');
     if (code !== current.code) {
       current.attempts--;
+      record(state, now, 'payment.code_rejected', { documentId: payment.id, attempts: current.attempts });
       return {
-        verification: challengeView(current, now),
+        http: 422, verification: challengeView(current, at),
         error: current.attempts ? `Неверный код. Осталось попыток: ${current.attempts}.` : 'Попытки закончились. Запросите новый код.',
       };
     }
-    if (resolvePayment(state, services, id, 'confirm')) {
+    checkFunds(bank, document, payment);
+    record(state, now, 'payment.confirmed', { documentId: payment.id, revision: payment.revision, channel: 'OTP_SMS' });
+    current.confirmed = true;
+    try {
+      const response = bank.sign(payment.id, payment.key, code);
+      payment.status = 'accepted';
+      delete state.attempts[payment.revision];
       delete state.verification[id];
-      addMessage(state, 'assistant', 'Демо-платёж проведён. Операция появилась в выписке, остаток на счёте обновлён.', {
-        cards: [{ type: 'payment', id }],
-        trace: [
-          { source: 'Банк', detail: 'Код из СМС проверен; остаток проверен повторно' },
-          { source: 'Банк', detail: 'Демо-списание добавлено в выписку' },
-          ...(payment.obligationId ? [{ source: 'Учёт', detail: 'Обязательство закрыто' }] : []),
-        ],
-        suggestions: [{ label: 'Показать операцию', text: 'Покажи операцию по последнему платежу', icon: 'receipt' }],
+      explainable(state, start, `Документ подписан. Статус: «${response.status.name}». Это не подтверждение исполнения или списания.`, {
+        cards: [{ type: 'payment', id: payment.id }],
+        facts: ['Код проверен и факт подтверждения записан перед POST /sign.', `Банк вернул HTTP 200 и статус ${response.status.id}. Баланс и история исполненных платежей не изменились.`],
+        suggestions: [{ label: 'Показать статус документа', text: 'Покажи статус документа', icon: 'receipt' }],
       });
+    } finally {
+      if (state.verification[id]) delete state.verification[id].confirmed;
     }
     return {};
   }
-
-  const view = paymentView(services, payment);
-  if (view.closed) throw new InputError('Обязательство уже закрыто.', 409);
-  if (!view.sufficient) throw new InputError('На выбранном счёте недостаточно денег для оплаты.', 409);
   if (action === 'resend') {
-    if (!current) throw new InputError('Сначала одобрите черновик.', 409);
-    if (now < current.issuedAt + resendDelay) throw new InputError('Подождите 15 секунд перед повторной отправкой.', 429);
+    if (!current) throw new InputError('Сначала подтвердите реквизиты.', 409);
+    if (at < current.issuedAt + resendDelay) throw new InputError('Подождите 15 секунд перед повторной отправкой.', 429);
+  } else {
+    checkFunds(bank, document, payment);
+    record(state, now, 'payment.approved', { documentId: payment.id, revision: payment.revision, channel: 'card' });
   }
-  const active = current && now < current.firstSentAt + seriesLifetime ? current : null;
-  if (active && action === 'approve') return demoDelivery(active, now);
+  const active = current && at < current.firstSentAt + seriesLifetime ? current : null;
+  if (active && action === 'approve') return demoDelivery(active, at);
   if (active?.sends >= 3) throw new InputError('Лимит отправок исчерпан. Дождитесь окончания паузы.', 429);
-  const next = issueCode(now, active);
+  const next = issueCode(at, active, payment.revision);
   state.verification[id] = next;
-  return demoDelivery(next, now);
+  record(state, now, 'payment.code_issued', { documentId: payment.id, send: next.sends });
+  return demoDelivery(next, at);
 }
 
-export function snapshot(state) {
-  const services = connect(state.data);
-  const view = {};
-  if (state.workspace.order.includes('finance')) {
-    const rows = services.bank.transactions();
-    view.balance = balanceCard(services);
-    view.cash = { type: 'cash', ...cashFlow(services, TODAY, shiftDay(TODAY, 6)) };
-    view.transactions = {
-      type: 'transactions', rows, inflow: sum(rows.filter(row => row.amount > 0), 'amount'),
-      outflow: -sum(rows.filter(row => row.amount < 0), 'amount'),
-    };
-  }
-  if (state.workspace.order.includes('clients')) {
-    view.invoices = invoiceCard(services);
-    view.directory = directoryCard(services);
-  }
-  if (state.workspace.order.includes('plan')) view.agenda = agendaCard(services);
+function checkFunds(bank, document, payment) {
+  const values = fields(document);
+  const row = bank.balance(values[DOC.payer]);
+  payment.available = minor(row.balance);
+  if (!(payment.available >= minor(values[DOC.amount]))) throw new InputError('На выбранном счёте недостаточно средств. Запрос на подписание не отправлен.', 409);
+}
+
+export function paymentFailure(state, error, start) {
+  if (!(error instanceof BankError)) return { http: error.status, error: error.message };
+  const message = explainBankFailure(error);
+  explainable(state, start, message, {
+    facts: error.operation === 'sign'
+      ? ['В этой mock-среде банк вернул ошибку до принятия документа. Исполнение не подтверждено. Можно повторить подписание в том же окне.']
+      : ['Банковская проверка не завершена. Отправка не подтверждена.'],
+  });
+  return { http: error.status, error: message };
+}
+
+export function snapshot(state, dataset) {
+  const payments = Object.fromEntries(Object.values(state.payments).map(payment => {
+    const doc = state.bank.documents[payment.id];
+    const values = fields(doc);
+    const amount = minor(values[DOC.amount]);
+    return [payment.id, {
+      id: payment.id, status: payment.status, bankStatus: doc.status, amount, currency: 'BYN',
+      party: values[DOC.recipient], details: mask(values[DOC.account]), account: mask(values[DOC.payer]),
+      memo: values[DOC.purpose], available: payment.available, sufficient: payment.available >= amount,
+      sourceId: payment.sourceId, number: values[DOC.number],
+    }];
+  }));
   return {
-    today: TODAY, messages: state.messages, profile: state.profile, workspace: state.workspace, view,
-    payments: Object.fromEntries(Object.values(state.payments).map(row => [row.id, paymentView(services, row)])),
+    today: dataset.today, messages: state.messages, profile: { index: state.profileIndex, count: dataset.profiles.length },
+    workspace: state.workspace, view: state.view, payments, fault: state.fault,
   };
 }
