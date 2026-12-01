@@ -97,13 +97,12 @@ test('Session and draft survive server restart, idempotent first message and pro
   assert.equal((await b.api('v1/accounts/'+s.pending.row.from+'/balance')).balance,'19830.00');
 });
 
-test('Chat uses only the explicitly enabled model provider and falls back on failure',async t=>{
-  const {chat,server}=await setup(t);
+test('Chat uses and logs DeepSeek for ordinary messages and keeps sensitive input local',async t=>{
+  const {api,chat,server}=await setup(t);
   const config={
-    SALDO_PROVIDER:'deepseek', SALDO_ALLOW_REMOTE_MODEL:'0',
-    DEEPSEEK_API_KEY:'fake-deepseek-key', CHEAPVIBECODE_API_KEY:'fake-cheapvibecode-key'
+    SALDO_ALLOW_REMOTE_MODEL:'0', DEEPSEEK_API_KEY:'fake-deepseek-key'
   };
-  const keys=[...Object.keys(config),'SALDO_MODEL'];
+  const keys=[...Object.keys(config),'SALDO_MODEL','SALDO_PROVIDER'];
   const original=keys.map(key=>process.env[key]);
   t.after(()=>keys.forEach((key,i)=>{
     if(original[i]===undefined)delete process.env[key];
@@ -111,6 +110,7 @@ test('Chat uses only the explicitly enabled model provider and falls back on fai
   }));
   Object.assign(process.env,config);
   delete process.env.SALDO_MODEL;
+  delete process.env.SALDO_PROVIDER;
 
   const fetch=globalThis.fetch;
   const requests=[];
@@ -119,7 +119,7 @@ test('Chat uses only the explicitly enabled model provider and falls back on fai
     if(url.startsWith('http://127.0.0.1:'+server.address().port+'/'))return fetch(url,options);
     requests.push({url,headers:options.headers,body:JSON.parse(options.body)});
     const message={content};
-    return Promise.resolve(Response.json(url.endsWith('/api/chat')?{message}:{choices:[{message}]},{status}));
+    return Promise.resolve(Response.json({choices:[{message}]},{status}));
   });
   const text='Оценишь финансовый запас?';
   assert.match(last(await chat(text)).content,/Могу найти/);
@@ -133,29 +133,39 @@ test('Chat uses only the explicitly enabled model provider and falls back on fai
   assert.equal(deepseek.headers.Authorization,'Bearer fake-deepseek-key');
   assert.equal(deepseek.body.model,'deepseek-flash');
   assert.deepEqual(deepseek.body.messages.slice(1),[{role:'user',content:text}]);
+  assert.deepEqual(last(s).trace[0],{method:'POST',path:'DeepSeek /chat/completions',status:200});
 
-  process.env.SALDO_PROVIDER='cheapvibecode';
   process.env.SALDO_MODEL='custom-model';
   content='```json\n{"intent":"why"}\n```';
   assert.equal(last(await chat('Обоснуй вывод',s.id)).content,last(s).reason);
-  assert.equal(requests[1].url,'https://ru.cheapvibecode.ru/v1/chat/completions');
-  assert.equal(requests[1].headers.Authorization,'Bearer fake-cheapvibecode-key');
+  assert.equal(requests[1].url,deepseek.url);
+  assert.equal(requests[1].headers.Authorization,deepseek.headers.Authorization);
   assert.equal(requests[1].body.model,'custom-model');
   await chat('Да',s.id);
-  await chat('Баланс',s.id);
+  await chat('Найди платёж Альфе');
+  await chat('Найди платёж за 11.11.2026');
   assert.equal(requests.length,2);
+
+  content='{"intent":"unknown","reply":"Здравствуйте! Могу помочь проверить финансы."}';
+  assert.match(last(await chat('Привет')).content,/Здравствуйте/);
+  assert.equal(last(await chat('Баланс')).card.kind,'balance');
+  assert.equal(requests[3].body.messages[1].content,'Баланс');
+  assert.equal(requests.length,4);
 
   status=503;
   assert.match(last(await chat(text)).content,/Могу найти/);
-  assert.equal(requests.length,3);
-  delete process.env.CHEAPVIBECODE_API_KEY;
-  assert.match(last(await chat(text)).content,/Могу найти/);
-  assert.equal(requests.length,3);
+  assert.equal(last(await chat('Баланс')).card.kind,'balance');
+  assert.equal(requests.length,6);
 
-  delete process.env.SALDO_PROVIDER;
   status=200;
   content='{"intent":"balance"}';
-  assert.equal(last(await chat(text)).card.kind,'balance');
-  assert.equal(requests[3].url,'http://127.0.0.1:11434/api/chat');
-  assert.equal(requests[3].headers.Authorization,undefined);
+  for(const provider of ['cheapvibecode','ollama']){
+    process.env.SALDO_PROVIDER=provider;
+    assert.match(last(await chat(text)).content,/Могу найти/);
+  }
+  process.env.SALDO_PROVIDER='deepseek';
+  delete process.env.DEEPSEEK_API_KEY;
+  assert.match(last(await chat(text)).content,/Могу найти/);
+  assert.equal(requests.length,6);
+  assert.deepEqual((await api('workspace')).audit.filter(entry=>entry.kind==='model.request').map(entry=>entry.status),[503,503,200,200,200,200]);
 });

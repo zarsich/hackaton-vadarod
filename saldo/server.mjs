@@ -53,7 +53,12 @@ export function makeServer(dbPath=process.env.SALDO_DB||resolve(base,'.runtime/s
       requireThat(body && typeof body==='object','Некорректный запрос.');
       const chat=url.pathname==='/api/chat';
       if(chat)requireThat(typeof body.text==='string'&&body.text.trim()&&body.text.length<=2000&&typeof body.requestId==='string'&&body.requestId.length<=80,'Введите сообщение длиной до 2000 символов.');
-      const model=chat?await interpretIntent(body.text):null;
+      let model=null;
+      if(chat){
+        const existing=read(id).sessions.find(s=>body.sessionId?s.id===body.sessionId:s.firstRequest===body.requestId);
+        requireThat(!body.sessionId||existing,'Чат не найден.',404);
+        if(!existing?.messages.some(m=>m.requestId===body.requestId))model=await interpretIntent(body.text,client,existing);
+      }
       db.exec('BEGIN IMMEDIATE');
       try {
         const state=read(id);let result;
@@ -65,8 +70,13 @@ export function makeServer(dbPath=process.env.SALDO_DB||resolve(base,'.runtime/s
             if(!session){session={id:randomUUID(),title:body.text.trim().slice(0,55),firstRequest:body.requestId,messages:[],pending:null};state.sessions.unshift(session);}
           }
           if(!session.messages.some(m=>m.requestId===body.requestId)){
-            session.messages.push({role:'user',content:body.text.trim(),requestId:body.requestId});
-            const ctx={client,state,sid:session.id,trace:[]};
+             session.messages.push({role:'user',content:body.text.trim(),requestId:body.requestId});
+             const ctx={client,state,sid:session.id,trace:[]};
+             if(model){
+               const request={method:'POST',path:'DeepSeek /chat/completions',status:model.status};
+               event(state,session.id,'model.request',request);
+               ctx.trace.push(request);
+             }
             const previousSlots=session.slots;
             let reply;
             try{reply=runAgent(ctx,session,body.text,body.expected,model);}

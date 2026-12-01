@@ -18,50 +18,42 @@ function classify(s) {
   if (/найди|покажи.*плат|операци|плат[её]ж|расход|поиск|истори|search|find|last payment/.test(s)) return 'search';
   return 'unknown';
 }
-const remoteProviders = {
-  deepseek: {
-    url: 'https://api.deepseek.com/chat/completions',
-    key: 'DEEPSEEK_API_KEY',
-    model: 'deepseek-flash',
-    options: {thinking:{type:'disabled'},response_format:{type:'json_object'}}
-  },
-  cheapvibecode: {
-    url: 'https://ru.cheapvibecode.ru/v1/chat/completions',
-    key: 'CHEAPVIBECODE_API_KEY',
-    model: 'glm-5.3'
-  }
-};
-
-// The classifier receives only the current utterance, never workspace data or chat history.
-export async function interpretIntent(text) {
+// DeepSeek receives only eligible user text, never banking responses or chat history.
+export async function interpretIntent(text,client,session) {
   const s=norm(text);
-  if(classify(s)!=='unknown'||yes.test(s)||no.test(s))return null;
-  const provider=process.env.SALDO_PROVIDER||'ollama';
-  const local=provider==='ollama';
-  const remote=Object.hasOwn(remoteProviders,provider)?remoteProviders[provider]:null;
-  const apiKey=remote&&process.env[remote.key]?.trim();
-  const model=process.env.SALDO_MODEL?.trim()||remote?.model;
-  if(!model||(!local&&(!apiKey||process.env.SALDO_ALLOW_REMOTE_MODEL!=='1')))return null;
+  if(yes.test(s)||no.test(s)||session?.slots?.needPurpose)return null;
+  if(/\p{N}|(?:^|\s)(?:ооо|оао|зао|руп|ип)\s|(?:назначение|за что)\s*[:—-]/u.test(s))return null;
+  if(client&&(s.includes(norm(client.profile.name))||matchParty(s,client.counterparties).length))return null;
+  const {SALDO_PROVIDER='deepseek',SALDO_ALLOW_REMOTE_MODEL,DEEPSEEK_API_KEY,SALDO_MODEL}=process.env;
+  const apiKey=DEEPSEEK_API_KEY?.trim();
+  if(SALDO_PROVIDER!=='deepseek'||SALDO_ALLOW_REMOTE_MODEL!=='1'||!apiKey)return null;
 
   const messages=[
-    {role:'system',content:'Classify a business banking request. Return only a JSON object with an intent of balance, forecast, search, pay, repeat, view, why, or unknown. Do not execute actions.'},
+    {role:'system',content:'Classify the message for a business banking assistant. Return a JSON object with an intent of balance, forecast, search, pay, repeat, view, why, or unknown. For unknown only, include a short reply in the user’s language. Greet the user or briefly guide them to supported banking tasks. You have no banking data or tools; do not invent facts or claim any action was performed.'},
     {role:'user',content:text}
   ];
-  const headers={'Content-Type':'application/json'};
-  if(apiKey)headers.Authorization='Bearer '+apiKey;
-  const options=local?{format:'json',options:{temperature:0}}:{max_tokens:256,...remote.options};
+  let status='нет ответа';
   try {
-    const url=local?'http://127.0.0.1:11434/api/chat':remote.url;
-    const response=await fetch(url,{method:'POST',redirect:'error',headers,
-      signal:AbortSignal.timeout(6000),body:JSON.stringify({model,messages,stream:false,...options})});
-    if(!response.ok)return null;
+    const response=await fetch('https://api.deepseek.com/chat/completions',{
+      method:'POST',redirect:'error',
+      headers:{'Content-Type':'application/json',Authorization:'Bearer '+apiKey},
+      signal:AbortSignal.timeout(6000),
+      body:JSON.stringify({
+        model:SALDO_MODEL?.trim()||'deepseek-flash',messages,stream:false,max_tokens:256,
+        thinking:{type:'disabled'},response_format:{type:'json_object'}
+      })
+    });
+    status=response.status;
+    if(!response.ok)return {status};
     const result=await response.json();
-    const content=local?result.message?.content:result.choices?.[0]?.message?.content;
-    if(typeof content!=='string')return null;
+    const content=result.choices?.[0]?.message?.content;
+    if(typeof content!=='string')return {status};
     const json=content.trim().replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/i,'$1');
-    const intent=JSON.parse(json)?.intent;
-    return ['balance','forecast','search','pay','repeat','view','why'].includes(intent)?intent:null;
-  }catch{return null;}
+    const parsed=JSON.parse(json);
+    if(['balance','forecast','search','pay','repeat','view','why'].includes(parsed?.intent))return {status,intent:parsed.intent};
+    const reply=parsed?.intent==='unknown'&&typeof parsed.reply==='string'?parsed.reply.trim().slice(0,450):'';
+    return {status,reply};
+  }catch{return {status};}
 }
 function matchParty(text,parties) {
   return parties.filter(p=>{
@@ -98,7 +90,7 @@ function viewProposal(text){
   const title=text.match(/[«“"]([^»”"]+)[»”"]/)?.[1] || text.split(/\s+(?:с колонк|с полями|поля|columns)/i)[0].replace(/^.*?(?:представление|таблицу|view|управлять)\s*/i,'').replace(/[.!?]+$/,'').trim();
   return {title:(staff&&!/[«“"]/.test(text)?'Сотрудники':title||'Моя таблица').slice(0,70),columns:fields?[...new Set(fields[1].split(/[,;]/).map(x=>x.trim()).filter(Boolean))].map(c=>c.slice(0,48)).slice(0,10):staff?staffColumns:['Название','Статус','Заметка']};
 }
-export function runAgent(ctx,session,input,expected,modelIntent) {
+export function runAgent(ctx,session,input,expected,model) {
   const {client,state,sid}=ctx;
   let text=input.trim(),s=norm(text),intent=classify(s);
   const root='/api/v1/clients/'+client.profile.id;
@@ -131,10 +123,10 @@ export function runAgent(ctx,session,input,expected,modelIntent) {
   }
   let slots=session.slots||{};
   if(session.slots && (intent==='unknown'||intent===slots.intent))intent=slots.intent;else slots={};
-  if(intent==='unknown'&&modelIntent)intent=modelIntent;
+  if(intent==='unknown'&&model?.intent)intent=model.intent;
   if(intent==='why')return {role:'assistant',content:session.reason||'Сначала задайте вопрос о финансах или создайте представление.',trace:session.messages.findLast(m=>m.role==='assistant'&&m.trace?.length)?.trace||[]};
   session.retry=text;
-  if(intent==='unknown')return answer('Могу найти операцию, подготовить платёж, рассчитать остаток или создать таблицу. Что хотите сделать?','Не удалось однозначно определить задачу.');
+  if(intent==='unknown')return answer(model?.reply||'Могу найти операцию, подготовить платёж, рассчитать остаток или создать таблицу. Что хотите сделать?','Банковское действие по сообщению не определено.');
   if(pending)closePending(state,session);
   session.slots=null;
   if(intent==='view'){
