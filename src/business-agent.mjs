@@ -1,11 +1,14 @@
 import {randomUUID} from 'node:crypto';
 import {asOf,bank,event,money,amounts} from '../bank.mjs';
-import {catalog,cents,demoSource,materialize,normalized,templateFor,validateCells,validDay,matchesFilter,ensureNewTitle} from './business-sources.mjs';
-import {shiftDay} from './analytics/shared.mjs';
-import {extractCells,resolveTitle} from './workspace-language.mjs';
+import {catalog,cents,demoSource,materialize,normalized,templateFor,validateCells,matchesFilter,ensureNewTitle} from './business-sources.mjs';
+import {add,shiftDay} from './analytics/shared.mjs';
+import {normalizeMockBankSnapshot} from './analytics/mock-bank-adapter.mjs';
+import {readExecutedHistory} from './chat-finance.mjs';
+import {extractCells,resolveTitle,splitWorkspaceClauses,stripQuotes} from './workspace-language.mjs';
 import {orderRows,selectionEdit} from './workspace-query.mjs';
 import {changeView} from '../workspace.mjs';
 import {applyViewOperation,prepareViewOperation} from './workspace-view-operations.mjs';
+import {registryPreview,collectFinancialSources,potentialCrmReceipts} from './business-financial-sources.mjs';
 
 const aliases={bitrix:/битрикс|bitrix|\bcrm\b|сделк/iu,onec:/1[сc]|\berp\b/iu,bi:/\bbi\b|план.факт/iu};
 const quoted=text=>text.match(/[«“"]([^»”"]+)[»”"]/)?.[1];
@@ -22,6 +25,7 @@ const manageView=/^(?:переименуй\s|удали\s+(?:(?:эту|это)\s
 export function businessCommand(text,state,session){
   const s=normalized(text);
   if(/^(?:почему|объясни|why|explain)/u.test(s))return null;
+  if(/^(?:учитывай|учти|подключи)\s+.*(?:таблиц|реестр|представлен|[«“"]).*(?:финансов|прогноз)/iu.test(s))return 'financialRegistry';
   if(/сводк\S*\s+(?:по\s+)?бизнес|обзор бизнес|business brief|хватит.*(?:по счетам из|из 1[сc]|по календарю)/iu.test(s))return 'brief';
   if(/^(?:подключи|подключить|connect)\s/iu.test(s))return 'connect';
   if(/^(?:сохрани|сохранить|закрепи|save)\s+(?:как\s+|.*(?:выборк|представлен|фильтр|view))/iu.test(s)||session?.businessNaming&&nameReply.test(s))return 'save';
@@ -127,53 +131,54 @@ function report(ctx,answer){
     try{balances.push(bank(ctx,'GET','/api/v1/accounts/'+a+'/balance'));}
     catch(err){if(err.status!==404)throw err;missing.push(a);}
   }
-  const bankTotal=balances.reduce((n,a)=>n+amounts(a.balance),0);
+  const bankTotal=add(...balances.map(a=>amounts(a.balance)));
   const metrics=[['Доступно по известным счетам',balances.length?format(bankTotal):'Нет данных']];
   const facts=['Банк: '+(balances.map(a=>'••'+a.accountNumber.slice(-4)+' '+money(a.balance)+' BYN').join(', ')||'нет остатков')+'.'];
   let conclusion='Сводка бизнеса на семь дней';
   const links=[],available=new Set(state.views.map(v=>v.source));
   const until=shiftDay(asOf,6);
-  const erp=state.views.find(v=>v.source==='onec');
-  const calendars=state.views.filter(v=>v.template==='calendar');
-  // Use one register to avoid counting the same obligation in ERP and a manual calendar.
-  const obligations=erp??(calendars.length===1?calendars[0]:null);
-  if(obligations){
-    accessed(ctx,obligations);links.push(obligations);
-    const col=label=>obligations.columns.indexOf(label);
-    const due=col('Срок'),status=col('Статус'),amount=col('Сумма, BYN');
-    let subtotal=0,unknown=0;const dueRows=[];
-    for(const r of obligations.rows){
-      const d=r.cells[due],st=normalized(r.cells[status]),n=cents(r.cells[amount]);
-      if(st==='оплачен')continue;
-      if(st!=='к оплате'||!validDay(d)||n===null){unknown++;continue;}
-      if(d<=until){subtotal+=n;dueRows.push(r.cells[0]+' ('+format(n)+')');}
+  const hasRegistry=state.views.some(view=>view.source==='onec'||view.template==='calendar'||
+    Object.hasOwn(state.financialRegistries??{},view.id));
+  if(hasRegistry){
+    const root='/api/v1/clients/'+profile.id;
+    const history=readExecutedHistory(path=>bank(ctx,'GET',path),root);
+    const transactions=balances.length?
+      normalizeMockBankSnapshot({asOf,profile,balances,documents:history.documents}).transactions:[];
+    const combined=collectFinancialSources(state,profile,transactions);
+    const due=combined.events.filter(e=>e.currency==='BYN'&&e.date<=until);
+    const out=add(...due.filter(e=>e.direction==='out').map(e=>e.amount));
+    const incoming=add(...due.filter(e=>e.direction==='in').map(e=>e.amount));
+    const sources=new Set(combined.sources.map(source=>source.id));
+    for(const view of state.views.filter(item=>sources.has(item.id))){
+      accessed(ctx,view);links.push(view);
     }
-    const incomplete=[due,status,amount].includes(-1)||unknown>0;
-    metrics.push(['К оплате до '+until+(incomplete?' · известно':''),format(subtotal)]);
-    metrics.push(['Остаток после обязательств',balances.length&&!missing.length&&!incomplete?format(bankTotal-subtotal):'Недостаточно данных']);
-    facts.push(obligations.title+': взяты неоплаченные строки со сроком до '+until+' включительно, в том числе просроченные. Найдено '+dueRows.length+': '+(dueRows.slice(0,10).join(', ')||'нет')+'.');
-    if(balances.length&&!missing.length&&!incomplete){
-      const net=bankTotal-subtotal;
-      conclusion=net>=0?'После учтённых обязательств останется '+format(net)+'.':'До конца недели по реестру не хватает '+format(-net)+'.';
-      facts.push('Расчёт: '+format(bankTotal)+' − '+format(subtotal)+' = '+format(net)+'.');
-    }
-    if(incomplete)facts.push('Не хватает полей или корректных значений срока, статуса либо суммы; пропущено строк: '+unknown+'.');
-    if(erp&&calendars.length)facts.push('Ручной календарь отдельно не прибавлен, чтобы избежать дублей с 1С.');
+    const incomplete=missing.length||!history.complete||combined.excluded.length||combined.warnings.length;
+    const remaining=add(bankTotal,-out,incoming);
+    metrics.push(['К оплате до '+until+(incomplete?' · известно':''),format(out)],
+      ['Остаток после учтённых потоков',balances.length&&!missing.length?format(remaining):'Недостаточно данных']);
+    if(incoming)metrics.push(['Подтверждённые в реестре поступления',format(incoming)]);
+    if(balances.length&&!missing.length)conclusion='По учтённым операциям к концу недели '+(remaining>=0?
+      'останется '+format(remaining)+'.':'не хватает '+format(-remaining)+'.');
+    facts.push('Операции до '+until+' включают просроченные обязательства: '+(due.slice(0,10)
+      .map(row=>row.sourceTitle+' · '+(row.reference||row.date)+' ('+format(row.amount)+')').join(', ')||'нет')+'.');
+    const unallocated=due.filter(e=>!e.accountId).length;
+    if(unallocated)facts.push('В общем расчёте без привязки к счёту: '+unallocated+'.');
+    if(!history.complete)facts.push('Банковская история получена частично. Не все связи можно проверить.');
+    if(combined.warnings.length)facts.push('Совпадения или расхождения требуют сверки: '+combined.warnings.length+'.');
+    if(combined.excluded.length)facts.push('Исключено строк с неполными или неподтверждёнными данными: '+combined.excluded.length+'.');
   }else{
     metrics.push(['К оплате до '+until,'Нет единого реестра']);
-    facts.push(calendars.length>1?'Найдено несколько календарей. Для сводки нужен один реестр обязательств.':'Добавьте платёжный календарь или подключите счета 1С.');
+    facts.push('Добавьте платёжный календарь, сопоставьте пользовательский реестр или подключите счета 1С.');
     if(state.views.some(v=>v.source==='custom'&&v.template!=='calendar')){
       facts.push('Пользовательские таблицы без финансовой схемы не учтены. Для расчёта нужна явная привязка суммы, валюты, даты и статуса оплаты. Статус работы сам по себе ничего не говорит об оплате.');
     }
   }
-  const crm=state.views.find(v=>v.source==='bitrix');
-  if(crm){
+  const pipeline=potentialCrmReceipts(state);
+  if(pipeline){
+    const crm=state.views.find(view=>view.id===pipeline.source.id);
     accessed(ctx,crm);links.push(crm);
-    const open=crm.rows.filter(r=>['новая','в работе','переговоры','согласование'].includes(normalized(r.cells[1])));
-    const valid=open.map(r=>cents(r.cells[2]));
-    const other=crm.rows.filter(r=>!['новая','в работе','переговоры','согласование','закрыта','проиграна'].includes(normalized(r.cells[1])));
-    metrics.push(['Открытые сделки CRM',valid.includes(null)||other.length?'Недостаточно данных':format(valid.reduce((a,b)=>a+b,0))]);
-    facts.push(crm.title+': '+open.length+' открытых сделок. Воронка не является поступлением на счёт.');
+    metrics.push(['Открытые сделки CRM · потенциал',pipeline.excluded?'Недостаточно данных':format(add(...pipeline.rows.map(row=>row.amount)))]);
+    facts.push(crm.title+': '+pipeline.rows.length+' открытых сделок с суммой. Их можно включить в отдельный сценарий с датой.');
   }
   const bi=state.views.find(v=>v.source==='bi');
   if(bi){
@@ -183,7 +188,7 @@ function report(ctx,answer){
     facts.push(bi.title+': отчёт о продажах за '+month+' показан отдельно от банковских денег.');
   }
   if(missing.length)facts.push('Нет подтверждённых остатков по '+missing.length+' счетам.');
-  facts.push('Расчёт на '+asOf+'. Предполагается, что указанные обязательства ещё не зарезервированы банком. Будущие поступления и прочие расходы не учтены.');
+  facts.push('Расчёт на '+asOf+'. Учтены известные остатки и операции из подключённых реестров. По записям без явной связи с банком резерв проверить нельзя.');
   return answer(conclusion,facts.join(' '),{kind:'businessReport',metrics,
     sources:links.map(v=>({id:v.id,title:v.title,stamp:v.updatedAt??null,origin:v.origin??'manual'})),missing:catalog.filter(x=>!available.has(x.id)).map(x=>x.label)});
 }
@@ -260,6 +265,21 @@ export function runBusiness(ctx,session,text,command,answer,replacePending){
   const {state}=ctx;
   if(command==='brief')return report(ctx,answer);
   if(command==='viewChange')return viewChange(state,session,text,answer,replacePending);
+  if(command==='financialRegistry'){
+    const found=findViews(state,text,session);
+    if(found.length!==1)return answer('Укажите исходную таблицу для финансового прогноза.','Для подключения нужен один пользовательский реестр.');
+    const view=found[0],overrides=Object.create(null);
+    const explicit=text.match(/(?:^|\s)с полями\s+(.+)$/iu)?.[1];
+    if(explicit)for(const clause of splitWorkspaceClauses(explicit)){
+      const pair=clause.match(/^(\w+)\s*=\s*(.+)$/u);
+      if(!pair)return answer('Укажите сопоставление так: amount = Сумма, currency = Валюта.','Сопоставление не изменено.');
+      overrides[pair[1]]=stripQuotes(pair[2]);
+    }
+    const preview=registryPreview(view,ctx.client.profile,overrides);
+    replacePending();session.pending={kind:'financialRegistry',id:randomUUID(),viewId:view.id,title:view.title,...preview};
+    return answer('Учитывать «'+view.title+'» в финансовом прогнозе?',
+      'Запланированных записей: '+preview.eligible+'. Без счёта: '+preview.unallocated+'. Исключено: '+preview.excluded.length+'.',session.pending);
+  }
   if(command==='list'){
     const views=state.views.map(v=>[v.title,v.source==='linked'?'Живая выборка':v.readOnly?'Из интеграции':'Пользовательская таблица']);
     return answer(views.length?'Таблиц и представлений: '+views.length+'.':'У вас пока нет таблиц.',
@@ -349,6 +369,18 @@ export function confirmBusiness(state,session,sid,pending){
     view=applyViewOperation(state,pending,sid);
     session.pending=null;return view;
   }
+  if(pending.kind==='financialRegistry'){
+    view=state.views.find(v=>v.id===pending.viewId);
+    if(!view||view.source!=='custom'||view.readOnly||(view.revision??0)!==pending.revision||
+      Object.values(pending.mapping).some(column=>!view.columns.includes(column))){
+      session.pending=null;throw Object.assign(Error('Реестр изменился. Подготовьте предпросмотр заново.'),{status:409});
+    }
+    (state.financialRegistries??={})[view.id]=pending.mapping;
+    view.revision=(view.revision??0)+1;
+    session.pending=null;
+    event(state,sid,'workspace.confirmed',{operation:pending.kind,target:view.id,proposal:pending.id});
+    return view;
+  }
   if(pending.kind==='source')view=demoSource(state,pending.source);
   else if(pending.kind==='extend'){
     view=state.views.find(v=>v.id===pending.viewId);
@@ -372,7 +404,10 @@ export function confirmBusiness(state,session,sid,pending){
     }
     const action=pending.operation==='removeRow'?'removeRow':'row';
     changeView(state,{action,id:view.id,rowId:pending.rowId,cells:pending.cells});
-    if(action==='row')session.lastEntry={viewId:view.id,columns:[...view.columns],cells:[...pending.cells]};
+    if(action==='row'){
+      session.lastEntry={viewId:view.id,columns:[...view.columns],cells:[...pending.cells]};
+      session.workspaceViewId=view.id;
+    }
   }else {
     ensureNewTitle(state,pending.title);
     view={id:pending.id,title:pending.title,columns:pending.columns,layout:pending.layout,rows:[],source:'linked',query:pending.query,readOnly:true};

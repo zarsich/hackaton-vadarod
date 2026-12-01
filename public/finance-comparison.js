@@ -14,7 +14,7 @@ function graph(points,formatDate,format,escape){
     financeText(formatDate(points[0].date)+' — '+formatDate(points.at(-1).date)+' · '+format(min)+' — '+format(max),escape)+'</figcaption></figure>';
 }
 
-export function renderComparison(card,{escape,money,formatDate,button,active=false}){
+function renderAccounts(card,{escape,money,formatDate,button,active=false}){
   const c=card.comparison;
   const format=value=>value==null?'—':money(value/100)+' '+c.currency;
   const item=(label,value)=>'<div><dt>'+escape(label)+'</dt><dd>'+financeText(format(value),escape)+'</dd></div>';
@@ -52,4 +52,23 @@ export function renderComparison(card,{escape,money,formatDate,button,active=fal
   return '<section class="financeAccounts result" aria-label="Сравнение счетов"><div class="resultTitle"><b>'+escape(card.title)+'</b></div>'+
     amount+legend+'<ul class="financeAccounts__list"'+scale+'>'+list+'</ul>'+
     (card.explanation?'<p class="financeAccounts__exp">'+escape(card.explanation)+'</p>':'')+actions+details+'</section>';
+}
+
+export function renderComparison(card,options){
+  const {escape,money,formatDate}=options;
+  const c=card.comparison;
+  const format=value=>value==null?'—':money(value/100)+'\u00a0'+c.currency;
+  const item=(label,value)=>'<div><dt>'+escape(label)+'</dt><dd>'+escape(format(value))+'</dd></div>';
+  const overall=c.aggregate;
+  const combined=overall?'<div class="financeAccounts__item"><strong>Общая ликвидность</strong><dl>'+
+    item('Обязательства',overall.scheduledOut)+item('Подтверждённые в реестре поступления',overall.scheduledIn)+
+    (overall.crmScenarioIn?item('Потенциальная выручка CRM',overall.crmScenarioIn)+item('Остаток без CRM',overall.baselineFinal):'')+
+    item('Остаток к концу периода',overall.final)+item('Минимальный остаток',overall.minimum)+'</dl>'+
+    graph(overall.daily,formatDate,format,escape)+'</div>':'';
+  const sources=c.workspaceSources?.sources?.length?'<details><summary>Источники прогноза</summary><ul><li>Банк · доступные остатки и исполненные документы</li>'+
+    c.workspaceSources.sources.map(source=>'<li>'+escape(source.title+
+      (source.origin==='demo'?' · демо':source.origin==='file'?' · файл':source.origin==='api'?' · API':' · реестр')+
+      (source.stamp?' · '+formatDate(source.stamp.slice(0,10)):''))+'</li>').join('')+'</ul></details>':'';
+  return renderAccounts(card,options)+(combined||sources?
+    '<section class="financeAccounts result" aria-label="Общий финансовый прогноз">'+combined+sources+'</section>':'');
 }

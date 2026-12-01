@@ -34,9 +34,11 @@ function normalizeAccount(raw, clientId, warn) {
 function normalizeMovement(raw, clientId, accounts, asOf, historical) {
   const { id, accountId, currency, direction, date, executionDate, counterparty, purpose, category, sourceId } = record(raw);
   if (raw.clientId !== clientId) fail('FOREIGN_OPERATION', 'Operation ownership does not match the snapshot client.');
-  const account = accounts.get(textId(accountId));
-  if (!account) fail('UNKNOWN_ACCOUNT', 'Operation has no verified account in the snapshot.');
-  if (currencyCode(currency) !== account.currency) fail('CURRENCY_MISMATCH', 'Operation currency differs from account currency.');
+  const unassigned=!historical&&accountId===null;
+  const account=unassigned?null:accounts.get(textId(accountId));
+  if(!unassigned&&!account)fail('UNKNOWN_ACCOUNT','Operation has no verified account in the snapshot.');
+  const currencyValue=currencyCode(currency);
+  if(account&&currencyValue!==account.currency)fail('CURRENCY_MISMATCH','Operation currency differs from account currency.');
   if (direction !== 'in' && direction !== 'out') fail('INVALID_DIRECTION', 'Expected in or out.');
   day(date);
   if (historical && (day(executionDate) < date || executionDate > asOf)) {
@@ -45,7 +47,7 @@ function normalizeMovement(raw, clientId, accounts, asOf, historical) {
   if (!historical && date < asOf) fail('PAST_OBLIGATION', 'A future obligation cannot have a date before analysis.');
   return {
     id: textId(id), ...(sourceId !== undefined && { sourceId: textId(sourceId) }),
-    clientId, accountId, currency, direction, amount: amount(raw.amount, { positive: true }), date,
+    clientId, accountId:unassigned?null:accountId, currency, direction, amount: amount(raw.amount, { positive: true }), date,
     ...(historical && { executionDate }), status: historical ? 'executed' : 'scheduled',
     ...(optionalText(counterparty) && { counterparty: optionalText(counterparty) }),
     ...(optionalText(purpose) && { purpose: optionalText(purpose) }),
