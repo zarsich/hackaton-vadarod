@@ -4,7 +4,7 @@ import {
   detectFinancialRisks, detectRecurringTransactions, FinancialError, forecastCashflow, simulateFinancialDecision,
 } from './analytics/index.mjs';
 import { normalizeMockBankSnapshot } from './analytics/mock-bank-adapter.mjs';
-import { shiftDay } from './analytics/shared.mjs';
+import { daysBetween, shiftDay } from './analytics/shared.mjs';
 
 const tools = {
   financial_forecast: 'Дневной прогноз',
@@ -72,7 +72,8 @@ function scenarioInput(text) {
   const offset = /послезавтра/u.test(text) ? 2 : /завтра/u.test(text) ? 1 : /через неделю/u.test(text) ? 7
     : Number(text.match(/через\s+(\d{1,3})\s*(?:день|дня|дней)/u)?.[1] ?? 0);
   const date = dateText?.split('.').reverse().join('-') ?? shiftDay(asOf, offset);
-  const raw = [...text.matchAll(amountPattern)].at(-1)?.[1];
+  const raw = [...text.matchAll(amountPattern)].at(-1)?.[1]
+    ?? text.match(/(?:потрачу|потратим|поступит|зачислят|пополн(?:ю|им)|сумм[ау])\s+([-−]?\d+(?:[ \u00a0]\d{3})*(?:[.,]\d+)?)(?![\d./-])/iu)?.[1];
   const value = raw && /^\d+(?:[.,]\d{1,2})?$/u.test(raw.replace(/\s/gu, ''))
     ? amounts(raw.replace(/\s/gu, '').replace(',', '.')) : null;
   return { date, value };
@@ -93,7 +94,7 @@ export function explainAnalysis(name, result) {
     if (!rows.length) rows = [['Прогноз', 'Предупреждений по имеющимся данным нет']];
   } else if (name === 'analyze_expenses') {
     rows = [
-      ['Текущий период', `${format(result.current.total)} · ${result.current.count} оп.`],
+      ['Текущий период', `${result.current.startDate} — ${result.current.endDate} · ${format(result.current.total)} · ${result.current.count} оп.`],
       ['Предыдущий период', `${format(result.previous.total)} · ${result.previous.count} оп.`],
       ['Изменение', result.delta === null ? 'Недостаточно данных для сравнения' : format(result.delta)],
     ];
@@ -127,7 +128,7 @@ export function explainAnalysis(name, result) {
   return { title, rows, daily, explanation };
 }
 
-export function runAnalysis({ get, profile, name, period, text, previousScenario }) {
+export function runAnalysis({ get, profile, name, period, days, endDate, expenseRange, text, previousScenario }) {
   const single = ['simulate_expense', 'simulate_income', 'calculate_safe_spending'].includes(name);
   const simulation = name === 'simulate_expense' || name === 'simulate_income';
   const followup = name === 'calculate_safe_spending' || name === 'get_financial_risks';
@@ -147,8 +148,8 @@ export function runAnalysis({ get, profile, name, period, text, previousScenario
   const scenario = followup && previousScenario?.operation.accountId === accounts[0] && accounts.length === 1
     ? previousScenario : null;
   const activePeriod = period ?? scenario?.period;
-  const horizon = activePeriod === 'week' ? 7 : activePeriod === 'month-end' ? 'month-end' : 30;
-  const options = { horizon, ...(accounts.length === 1 && { accountId: accounts[0] }) };
+  const horizon = days ?? (activePeriod === 'week' ? 7 : activePeriod === 'month-end' ? 'month-end' : 30);
+  const options = { ...(endDate?{endDate}:{horizon}), ...(accounts.length === 1 && { accountId: accounts[0] }) };
   if (scenario) options.operations = [scenario.operation];
 
   let result;
@@ -170,7 +171,9 @@ export function runAnalysis({ get, profile, name, period, text, previousScenario
   } else if (name === 'get_financial_risks') {
     result = detectFinancialRisks(data, options);
   } else {
-    result = analyzeExpenses(data, { ...options, days: activePeriod === 'week' ? 7 : 30 });
+    const through=expenseRange?.dateTo??(expenseRange?asOf:undefined);
+    const length=expenseRange?.dateFrom?1+daysBetween(expenseRange.dateFrom,through):days??(activePeriod==='week'?7:30);
+    result = analyzeExpenses(data, { ...options, days:length, ...(through&&{endDate:through}) });
   }
   return { result, nextScenario };
 }

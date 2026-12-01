@@ -2,15 +2,22 @@ import {randomUUID} from 'node:crypto';
 import {bank,unpack,money,event,asOf,amounts} from './bank.mjs';
 import {FinancialError} from './src/analytics/index.mjs';
 import {explainAnalysis,paymentRisk,projectAnalysis,runAnalysis} from './src/saldo-analysis.mjs';
+import {consultModel} from './src/chat-model.mjs';
+import {monthEnd,shiftDay} from './src/analytics/shared.mjs';
+import {parseDateRange} from './src/chat-dates.mjs';
 
 export const staffColumns=['Имя','Должность','Команда','Статус'];
 const norm=s=>s.toLowerCase().replace(/ё/g,'е').replace(/[«»"“”]/g,'').trim();
 const templateName=p=>p.name.replace(/^(ооо|оао|зао|руп|ип)\s+/i,'');
 const moneyText=n=>money(n)+' BYN';
-const yes=/^(да|подтверждаю|подтвердить|yes|confirm)[.!]?$/i;
-const no=/^(нет|отмена|отменить|no|cancel)[.!]?$/i;
+const yes=/^(?:да|подтверждаю(?: отправку| платеж)?|подтвердить|да,?\s+(?:подтверждаю|отправляй)|yes|confirm)[.!]?$/i;
+const no=/^(?:нет|отмена|отменить|отмени(?: платеж)?|нет,?\s+(?:не отправляй|отмени)|no|cancel)[.!]?$/i;
 const stripModelCommand=text=>text.trim().replace(/^\/(?:ai|ии)(?:\s+|$)/iu,'');
-const readIntents={balance:'bank_balance',forecast:'basic_forecast',search:'find_transactions'};
+const analyticIntents=new Set([
+  'financial_forecast','detect_recurring_payments','simulate_expense','simulate_income','compare_scenarios',
+  'calculate_safe_spending','get_financial_risks','analyze_expenses'
+]);
+const retryRequest=/^(повтори запрос|попробуй снова|retry)[.!]?$/i;
 
 function classify(s) {
   if (/почему|объясни|основани|why|explain/.test(s)) return 'why';
@@ -22,68 +29,60 @@ function classify(s) {
   if (/найди|покажи.*плат|операци|плат[её]ж|расход|поиск|истори|search|find|last payment/.test(s)) return 'search';
   return 'unknown';
 }
-export function modelStatus() {
-  const {SALDO_PROVIDER='deepseek',SALDO_ALLOW_REMOTE_MODEL,DEEPSEEK_API_KEY,SALDO_MODEL}=process.env;
-  return {
-    provider:'deepseek',model:SALDO_MODEL?.trim()||'deepseek-flash',
-    configured:SALDO_PROVIDER==='deepseek'&&SALDO_ALLOW_REMOTE_MODEL==='1'&&Boolean(DEEPSEEK_API_KEY?.trim()),
-    dataPolicy:'restricted'
-  };
+function matchParty(text,parties) {
+  return parties.filter(p=>{
+    const word=norm(templateName(p));
+    const stem=word.length>3 ? word.replace(/[а-я]$/u,'') : word;
+    return text.includes(norm(p.name)) || text.split(/[^а-яa-z0-9-]+/u).some(w=>w===word || (stem.length>=3&&w.startsWith(stem)&&w.length<=word.length+2)) || (p.unp&&text.includes(p.unp));
+  });
+}
+const explicitPurpose=/(?:назначение(?: платежа)?|за что)\s*[:—-]?\s*(.+)$/iu;
+const shortPurpose=/\s(?:за\s+(?:товар|услуг|работ|аренд|поставк|сырь|материал|упаковк|закупк)\S*|по\s+(?:договор|счет)\S*)(.*)$/iu;
+const obviousTask=/^(?:найди|покажи|баланс|прогноз|почему|объясни|переведи|повтори|создай|сравни)(?:\s|[?.!]|$)/iu;
+const purposeAnswer=(text,session)=>session?.slots?.needPurpose&&!obviousTask.test(text)&&!yes.test(text)&&!no.test(text);
+const accountReference=text=>text.match(/(?:сч[её]т[а-я]*\s*(?:номер\s+)?[•*№]?\s*)(by\d{2}[a-z0-9]+|\d{4,})/iu)?.[1].toUpperCase();
+function paymentPurpose(text) {
+  const explicit=text.match(explicitPurpose)?.[1];
+  const short=text.match(shortPurpose)?.[0].trim();
+  const generic=/(?:подготовь|оформи|оплат|перекинь|переведи|перечисли|заплати)/iu.test(text)
+    ? text.match(/\s(за\s+[\p{L}].+)$/iu)?.[1]:undefined;
+  const date=generic?parseDateRange(generic,asOf):{};
+  return explicit||short||(!date.dateFrom&&!date.dateTo&&!date.error?generic:undefined);
 }
 
 export async function interpretIntent(text,client,session) {
   text=stripModelCommand(text);
   const s=norm(text);
-  const config=modelStatus();
-  if(!config.configured||!s||yes.test(s)||no.test(s)||session?.slots||session?.analysisRequest)return null;
-  const local=classify(s);
-  const {names,period}=projectAnalysis(s);
-  if(local==='why'||(!names.length&&['pay','repeat','view'].includes(local)))return null;
-  const sensitive=/\p{N}|(?:^|\s)(?:ооо|оао|зао|руп|ип)\s|(?:назначение|за что)\s*[:—-]/u.test(s)
-    ||(client&&(s.includes(norm(client.profile.name))||matchParty(s,client.counterparties).length));
-  if(sensitive&&!names.length)return null;
-  const candidates=names.length?names:readIntents[local]?[readIntents[local]]:[];
-
-  // Send only abstract cues for recognized banking requests, including numeric what-if amounts.
-  const messages=[
-    {role:'system',content:candidates.length
-      ? 'Saldo has already parsed a banking request. The input JSON lists applicable read-only tool names in the intents array. Select one name exactly as written. If there is one name, select it; otherwise choose the most specific tool, using the order as a tie-breaker. Return only {"tool":"selected_name"}. Do not request the original text or any arguments.'
-      : 'Classify the message for a business banking assistant. Return JSON with an intent of balance, forecast, search, why, or unknown. For unknown only, include a short reply in the user’s language. You have no banking data or tools; do not invent facts or claim any action was performed.'},
-    {role:'user',content:candidates.length?JSON.stringify({intents:candidates,...(period&&{period})}):text}
-  ];
-  let status='нет ответа';
-  try {
-    const response=await fetch('https://api.deepseek.com/chat/completions',{
-      method:'POST',redirect:'error',
-      headers:{'Content-Type':'application/json',Authorization:'Bearer '+process.env.DEEPSEEK_API_KEY.trim()},
-      signal:AbortSignal.timeout(6000),
-      body:JSON.stringify({
-        model:config.model,messages,stream:false,max_tokens:256,
-        thinking:{type:'disabled'},response_format:{type:'json_object'}
-      })
+  const parties={};
+  const matched=matchParty(s,client.counterparties);
+  for(const [index,party] of matched.entries())parties[`PARTY_${index+1}`]=party.unp;
+  let message=text;
+  if(purposeAnswer(s,session))message='PURPOSE';
+  else {
+    const purpose=paymentPurpose(message);
+    if(purpose)message=message.replace(purpose,'PURPOSE');
+    const companyParts=new Set(client.profile.name.split(/[\s«»"“”]+/u).filter(word=>word.length>=3).map(norm));
+    const partyParts=matched.map(party=>norm(templateName(party)).split(/\s+/u));
+    message=message.replace(/[\p{L}\d-]+/gu,word=>{
+      if(companyParts.has(norm(word)))return 'COMPANY';
+      const index=matched.findIndex((party,i)=>partyParts[i].includes(norm(word))||matchParty(norm(word),[party]).length);
+      return index<0?word:`PARTY_${index+1}`;
     });
-    status=response.status;
-    if(!response.ok)return {status};
-    const result=await response.json();
-    const content=result.choices?.[0]?.message?.content;
-    if(typeof content!=='string')return {status};
-    const json=content.trim().replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/i,'$1');
-    const parsed=JSON.parse(json);
-    if(candidates.length){
-      const tool=Object.keys(parsed??{}).length===1&&candidates.includes(parsed?.tool)?parsed.tool:undefined;
-      return {status,tool};
-    }
-    if(['balance','forecast','search','why'].includes(parsed?.intent))return {status,intent:parsed.intent};
-    const reply=parsed?.intent==='unknown'&&typeof parsed.reply==='string'?parsed.reply.trim().slice(0,450):'';
-    return {status,reply};
-  }catch{return {status};}
-}
-function matchParty(text,parties) {
-  return parties.filter(p=>{
-    const word=norm(templateName(p));
-    const stem=word.length>3 ? word.replace(/[а-я]$/u,'') : word;
-    return text.includes(norm(p.name)) || text.split(/[^а-яa-z0-9-]+/u).some(w=>w===word || (stem.length>=3&&w.startsWith(stem)&&w.length<=word.length+2)) || text.includes(p.unp);
-  });
+    message=message.replace(/\b[^\s@]+@[^\s@]+\.[^\s@]+\b/gu,'CONTACT')
+      .replace(/\b(?:BY\d{2}[A-Z0-9]+|[A-Z]{4}BY[A-Z0-9]{2,5})\b/giu,'ACCOUNT')
+      .replace(/([№#]\s*)\d+/gu,'$1DOCUMENT_ID')
+      .replace(/«[^»]+»|“[^”]+”|"[^"]+"/gu,value=>value.match(/PARTY_\d+/u)?.[0]??'LABEL')
+      .replace(/\b(?:\d{4}-\d{2}-\d{2}|\d{1,2}\.\d{1,2}\.\d{2,4}|\d{1,2}\/\d{1,2}\/\d{2,4})\b/gu,'DATE');
+    let dateIndex=0;
+    message=message.replace(/\bDATE\b/gu,()=>`DATE_${++dateIndex}`)
+      .replace(/(?<![\p{L}\d_])\d+(?:[ \u00a0]\d{3})*(?:[.,]\d+)?/gu,'NUMBER');
+  }
+  const context={
+    pending:session?.pending?.kind, waitingFor:session?.slots?.needPurpose?'payment_purpose'
+      :session?.analysisRequest?.code??session?.slots?.intent,
+    previousTask:session?.retryModel?.intent??(session?.lastLookup?'search':session?.lastScenario?'simulation':undefined)
+  };
+  return consultModel({message,asOf,context},parties);
 }
 function amountIn(s,party) {
   const clean=(party?s.replaceAll(party.unp,''):s).replace(/(?:№|#)\s*\d+|\d{2}\.\d{2}\.\d{4}|\d{4}-\d{2}-\d{2}/g,'').split(/назначение|за что/)[0];
@@ -92,13 +91,6 @@ function amountIn(s,party) {
   if(!found)return undefined;
   const raw=found[1].replace(/\s/g,'').replace(',','.');
   return /^\d+(\.\d{1,2})?$/.test(raw)&&Number(raw)>0&&Number(raw)<=1e10?Number(raw):null;
-}
-function dateQuery(s) {
-  const dates=[...s.matchAll(/\b(\d{2})\.(\d{2})\.(\d{4})\b/g)].map(m=>[m[3],m[2],m[1]].join('-'));
-  if(dates.length)return {dateFrom:dates[0],dateTo:dates[1]||dates[0]};
-  if(/ноябр|прошл.*месяц/i.test(s))return {dateFrom:'2026-11-01',dateTo:'2026-11-30'};
-  if(/декабр|этом месяце/i.test(s))return {dateFrom:'2026-12-01',dateTo:'2026-12-31'};
-  return {};
 }
 function closePending(state,session) {
   if(session.pending?.kind==='payment'){
@@ -115,7 +107,7 @@ function viewProposal(text){
 }
 export function runAgent(ctx,session,input,expected,model) {
   const {client,state,sid}=ctx;
-  let text=stripModelCommand(input),s=norm(text),intent=classify(s);
+  let text=stripModelCommand(input),s=norm(text);
   const root='/api/v1/clients/'+client.profile.id;
   const call=(method,path,body)=>bank(ctx,method,path,body);
   const get=path=>call('GET',path);
@@ -141,16 +133,48 @@ export function runAgent(ctx,session,input,expected,model) {
     session.pending=null;
     return answer('Документ № '+result.id+' принят банком в симуляции.','Вы подтвердили '+moneyText(pending.row.amount)+' для '+pending.row.name+'. Банк проверил средства и зарезервировал сумму. Статус «Принят банком» ещё не подтверждает зачисление.',{kind:'receipt',row:unpack(result)});
   }
-  if(/^(повтори запрос|попробуй снова|retry)$/i.test(s)&&session.retry){
-    text=session.retry;s=norm(text);intent=classify(s);
+  if(retryRequest.test(s)&&session.retry){
+    text=session.retry;s=norm(text);model=session.retryModel;
   }
+  const local=classify(s);
+  let intent=model?.intent&&!['unknown','followup'].includes(model.intent)?model.intent:local;
+  if(local==='why')intent='why';
+  if(purposeAnswer(s,session))intent=session.slots.intent;
+  const explicitTask=local!=='unknown'&&local!=='search';
+  if(['confirm','cancel'].includes(intent)){
+    if(pending)return answer('Чтобы отправить или отменить черновик, нажмите кнопку под ним или дайте однозначное подтверждение.',
+      'Модель не может подтвердить или отменить платёж за пользователя.');
+    intent=local;
+  }
+  if(['pay','repeat','view'].includes(intent)&&intent!==local&&intent!==session.slots?.intent){
+    const textRequestsDraft=/перекинь|оплатить|платежку|сделай платеж|оформи|перечисл|сформируй|скопируй|дублируй|продублируй|(?:сделай|заведи|добавь).*(?:таблиц|список)/u.test(s);
+    if(!textRequestsDraft)intent=local;
+  }
+  const purposeText=intent==='pay'?paymentPurpose(s):undefined;
+  const dateQuery=parseDateRange(purposeText?s.replace(purposeText,''):s,asOf);
+  const dateHint=Boolean(dateQuery.dateFrom||dateQuery.dateTo||dateQuery.error);
+  const dateFollowup=(dateHint||model?.dateFrom||model?.dateTo)&&session.lastLookup&&(
+    local==='unknown' || /^(?:а|теперь|тогда)(?:\s|,)/u.test(s)
+  );
+  const datesFromModel=model?.dateFrom||model?.dateTo
+    ?{dateFrom:model.dateFrom,dateTo:model.dateTo}:null;
+  const historySummary=intent==='analyze_expenses'&&(dateHint||datesFromModel)&&
+    !/(?:анализ|структур|разбивк|сравни|крупнейш|категори)/u.test(s);
+  if(historySummary)intent='search';
+  if(dateFollowup&&['unknown','search'].includes(intent))intent=session.lastLookup.intent;
   const analysis=projectAnalysis(s);
-  const followup=session.analysisRequest&&!analysis.names.length&&intent==='unknown'&&/\d/u.test(s);
+  const followup=session.analysisRequest&&!analysis.names.length&&/\d/u.test(s)&&(
+    intent==='unknown'||model?.intent==='followup'||analyticIntents.has(intent)
+  );
+  const explicitHorizon=(dateHint&&!dateQuery.error?(dateQuery.dateTo??dateQuery.dateFrom):undefined)??model?.endDate;
+  const days=Number(s.match(/(?:на|через)\s+(\d{1,3})\s+д(?:ень|ня|ней)/u)?.[1])||model?.days;
+  if(intent==='forecast'&&(dateQuery.error||analysis.period==='week'||days||['week','month'].includes(model?.period)||
+    explicitHorizon&&explicitHorizon!==monthEnd(asOf)))intent='financial_forecast';
   if(analysis.simulation&&!analysis.names.length&&intent!=='why'){
     return answer('Для сценария уточните: это расход или поступление?',
       'Сценарий изменяет только расчётный прогноз.');
   }
-  if((analysis.names.length||followup)&&intent!=='why'){
+  if((analysis.names.length||followup||analyticIntents.has(intent))&&intent!=='why'){
     const accountReply=followup&&['ACCOUNT_REQUIRED','UNKNOWN_ACCOUNT'].includes(session.analysisRequest.code)&&/^(?:\d{4,}|by\d{2}[a-z0-9]+)$/u.test(s);
     const query=followup?`${session.analysisRequest.text} ${accountReply?'счёт ':''}${s}`:s;
     const {names,period}=projectAnalysis(query);
@@ -158,12 +182,18 @@ export function runAgent(ctx,session,input,expected,model) {
       return answer('Укажите один вариант: сценарий расхода или сценарий поступления.',
         'В одном сценарии можно смоделировать одну дополнительную операцию.');
     }
-    const name=names.includes(model?.tool)?model.tool:names[0];
+    const name=analyticIntents.has(intent)?intent:names[0];
     session.retry=query;
+    session.retryModel={...model,intent:name};
     session.analysisRequest=null;
     session.slots=null;
     try{
-      const {result,nextScenario}=runAnalysis({get,profile:get(root),name,period,text:query,previousScenario:session.lastScenario});
+      if(dateQuery.error)throw new FinancialError('INVALID_DATE',dateQuery.error);
+      const {result,nextScenario}=runAnalysis({
+        get,profile:get(root),name,period:period??model?.period,text:query,previousScenario:session.lastScenario,
+        days,endDate:name==='financial_forecast'?explicitHorizon:undefined,
+        expenseRange:name==='analyze_expenses'?(dateHint?dateQuery:datesFromModel):undefined
+      });
       if(nextScenario||name==='financial_forecast'||name==='compare_scenarios')session.lastScenario=nextScenario??null;
       const {title,rows,daily,explanation}=explainAnalysis(name,result);
       return answer(title+'.',rows.map(([label,value])=>`${label}: ${value}.`).join(' ')+' '+explanation,
@@ -175,7 +205,8 @@ export function runAgent(ctx,session,input,expected,model) {
         ACCOUNT_REQUIRED:error.message, UNKNOWN_ACCOUNT:error.message, AMOUNT_REQUIRED:error.message,
         MISSING_BALANCE:'Для расчёта нет подтверждённого остатка по выбранным счетам.',
         OUTSIDE_HORIZON:'Дата операции выходит за период прогноза. Укажите дату внутри периода.',
-        INVALID_DATE:'Укажите корректную дату в формате ГГГГ-ММ-ДД.'
+        INVALID_HORIZON:'Горизонт прогноза должен быть между датой сценария и следующими 366 днями.',
+        INVALID_DATE:dateQuery.error??'Укажите корректную дату в формате ГГГГ-ММ-ДД.'
       };
       return answer(details[error.code]??'На этих данных не удалось построить расчёт.',
         'Анализ выполняется на подтверждённых банковских данных; платежи и остатки не менялись.');
@@ -183,12 +214,14 @@ export function runAgent(ctx,session,input,expected,model) {
   }
   if(intent!=='unknown'&&intent!=='why')session.analysisRequest=null;
   let slots=session.slots||{};
-  if(session.slots && (intent==='unknown'||intent===slots.intent))intent=slots.intent;else slots={};
-  if(intent==='unknown'&&model?.intent)intent=model.intent;
-  if(intent==='why')return {role:'assistant',content:session.reason||'Сначала задайте вопрос о финансах или создайте представление.',trace:session.messages.findLast(m=>m.role==='assistant'&&m.trace?.length)?.trace||[]};
+  if(session.slots&&(intent==='unknown'||intent===slots.intent||(!explicitTask&&model?.intent==='followup')))intent=slots.intent;
+  else slots={};
+  if(intent==='why')return {role:'assistant',content:session.reason||'Сначала задайте вопрос о финансах или создайте представление.',
+    trace:[...ctx.trace,...(session.messages.findLast(m=>m.role==='assistant'&&m.reason)?.trace??[]).filter(step=>step.path!=='DeepSeek /chat/completions')]};
   session.retry=text;
+  session.retryModel={...model,intent};
   if(intent==='unknown')return answer(model?.reply||'Могу найти операцию, подготовить платёж, рассчитать остаток или создать таблицу. Что хотите сделать?','Банковское действие по сообщению не определено.');
-  if(pending)closePending(state,session);
+  if(pending&&['repeat','pay','view'].includes(intent))closePending(state,session);
   session.slots=null;
   if(intent==='view'){
     const v=viewProposal(text);
@@ -198,60 +231,103 @@ export function runAgent(ctx,session,input,expected,model) {
   if(intent==='balance'||intent==='forecast'){
     if(intent==='forecast')session.lastScenario=null;
     const profile=get(root), balances=[];
-    for(const a of profile.accounts){
+    const hint=accountReference(s);
+    const selected=hint?profile.accounts.filter(account=>account.endsWith(hint)):profile.accounts;
+    if(hint&&selected.length!==1)return answer('Не удалось однозначно определить счёт. Укажите его номер из раздела «Счета и остатки».',
+      'Запрос остатков ограничивается счетами выбранной компании.');
+    for(const a of selected){
       try{balances.push(get('/api/v1/accounts/'+a+'/balance'));}catch(e){if(e.status!==404)throw e;}
     }
-    const missing=profile.accounts.length-balances.length;
+    const missing=selected.length-balances.length;
     const total=balances.reduce((n,x)=>n+amounts(x.balance),0)/100;
     const gap=missing?' По '+missing+' сч. отсутствует остаток. Общий баланс неизвестен.':'';
     if(!balances.length)return answer('В наборе нет доступных остатков для этого клиента. Выберите другую демо-компанию.','Профиль содержит '+profile.accounts.length+' сч. с подтверждённым балансом по 0 счетам.');
     const facts='Остатки банковского API: '+balances.map(x=>'••'+x.accountNumber.slice(-4)+' — '+moneyText(x.balance)).join(', ')+'.'+gap;
     if(intent==='balance')return answer('Доступно по известным счетам '+moneyText(total)+'.'+gap,facts,{kind:'balance',balances});
-    const docs=get(root+'/documents?statusId=17041&dateFrom=2026-11-01&dateTo=2026-11-30&limit=100').documents.map(unpack);
-    if(!docs.length)return answer('Известный остаток — '+moneyText(total)+'. Истории исполненных платежей за ноябрь недостаточно для прогноза.',facts+' В истории нет исполненных ноябрьских документов.');
+    const previousEnd=shiftDay(`${asOf.slice(0,7)}-01`,-1);
+    const previousStart=`${previousEnd.slice(0,7)}-01`;
+    const docs=get(`${root}/documents?statusId=17041&dateFrom=${previousStart}&dateTo=${previousEnd}&limit=100`).documents.map(unpack);
+    if(!docs.length)return answer('Известный остаток — '+moneyText(total)+'. Истории за прошлый месяц недостаточно для прогноза.',facts+' В истории нет исполненных документов за прошлый месяц.');
     const spend=docs.reduce((n,x)=>n+amounts(x.amount),0)/100;
-    const explanation=facts+' В ноябре исполнено '+docs.length+' платежей на '+moneyText(spend)+'. Допущение: расходы декабря повторят ноябрьские, поступления равны нулю. График будущих платежей отсутствует. Уже принятые в симуляции документы зарезервированы отдельно.';
-    return answer('Если в декабре повторятся ноябрьские расходы, '+(total>=spend?'средств на известных счетах хватит.':'возникнет дефицит средств.')+gap,explanation,{kind:'forecast',total,spend,left:(amounts(total)-amounts(spend))/100});
+    const explanation=facts+' За прошлый месяц исполнено '+docs.length+' платежей на '+moneyText(spend)+'. Допущение: расходы текущего месяца повторят прошлые, поступления равны нулю. График будущих платежей отсутствует. Уже принятые в симуляции документы зарезервированы отдельно.';
+    return answer('Если повторятся расходы прошлого месяца, '+(total>=spend?'средств на известных счетах хватит.':'возникнет дефицит средств.')+gap,explanation,{kind:'forecast',total,spend,left:(amounts(total)-amounts(spend))/100});
   }
   const parties=get(root+'/counterparties').counterparties;
   const matched=matchParty(s,parties);
   if(matched.length>1){session.slots={intent};return answer('Выберите одного получателя: '+matched.map(p=>p.name).join(', ')+'.','В запросе нашлось несколько контрагентов.');}
-  let party=matched[0]||slots.party;
+  const modelParty=parties.find(p=>p.unp===model?.party);
+  let party=matched[0]||modelParty||slots.party||(dateFollowup?session.lastLookup.party:undefined);
   const refersLast=/повтори(?:ть)?(?: его| этот| последний| плат[её]ж| последнюю)?[.!]?$/i.test(s)||/этот|его|same|that payment/i.test(s);
   if(!party&&refersLast&&session.lastRow)party=parties.find(p=>p.unp===session.lastRow.unp);
-  const parsed=slots.needPurpose?undefined:amountIn(s,party);
+  const parsed=slots.needPurpose?undefined:amountIn(purposeText?s.replace(purposeText,''):s,party);
   const amount=parsed===undefined?slots.amount:parsed;
   const ask=(message,why,extra={})=>{session.slots={...slots,intent,party,amount,...extra};return answer(message,why);};
+  if(intent==='pay'&&!slots.needPurpose&&(dateQuery.error||(dateHint&&
+    (dateQuery.dateFrom!==asOf||dateQuery.dateTo!==asOf))))return answer(
+    dateQuery.error??'Saldo может подготовить платёж на дату сценария '+asOf+'. Для другой даты могу посчитать сценарий без отправки.',
+    'Назначенная пользователем дата не заменяется датой сценария автоматически.'
+  );
   if((intent==='pay'||intent==='repeat') && /(?:usd|eur|rub|доллар|евро|российск)/i.test(s))return ask('Демо-банк готовит платежи в BYN. Укажите сумму в BYN.','Указанная валюта отличается от валюты документа.',{amount:undefined});
   if((intent==='pay'||intent==='repeat') && amount===null)return ask('Укажите положительную сумму в BYN с точностью до копейки.','Сумма должна быть больше нуля и содержать не более двух знаков после запятой.',{amount:undefined});
-  const dates={...slots.dates,...dateQuery(s)};
-  const general=/^(?:(?:покажи|найди|повтори|повторить|история|все|последн[а-я]*|мой|мои|мне|платеж[а-я]*|операци[а-я]*|расход[а-я]*|по|счет[а-я]*|за|в|от|до|ноябр[а-я]*|декабр[а-я]*|прошл[а-я]*|месяц[а-я]*|\d+[.\d]*|[.?!])\s*)+$/u.test(s);
-  if(!party && (intent==='pay'||(!general&&!/^(?:найди|повтори) (?:платеж|операцию) №\s*\d+[.!]?$/.test(s)))){
+  if(intent!=='pay'&&dateQuery.error)return ask(dateQuery.error,'Банковский поиск не запускался: период нужно уточнить.');
+  const dates=dateHint?{dateFrom:dateQuery.dateFrom,dateTo:dateQuery.dateTo}:datesFromModel??slots.dates??{};
+  const requestedId=s.match(/(?:№|#|(?:документ|платеж)\s+(?:номер\s+)?)(?:\s*)(\d{5,})/u)?.[1];
+  const unknownRecipient=model?.unknownParty||/(?:несуществующ|неизвестн\w* (?:кому|получател|контрагент)|(?:ооо|зао|оао)\s+)/u.test(s);
+  if(!matched.length&&!modelParty&&unknownRecipient)party=undefined;
+  if(!party&&(intent==='pay'||unknownRecipient)){
     return ask((intent==='pay'&&amount===undefined?'Укажите сумму и получателя. ':'Уточните контрагента. ')+(parties.length?'В справочнике: '+parties.map(p=>p.name).join(', ')+'.':'Справочник этого клиента пуст.'),'Без однозначного получателя нельзя выбрать реквизиты.',{dates});
   }
-  const params=new URLSearchParams({docType:'PAYDOCBY',limit:'100',...dates});
+  const params=new URLSearchParams({docType:'PAYDOCBY',limit:'100'});
+  const accountHint=accountReference(s);
+  const accountMatches=accountHint?client.profile.accounts.filter(account=>account.endsWith(accountHint)):[];
+  if(accountHint&&accountMatches.length!==1)return ask('Уточните номер счёта из раздела «Счета и остатки».',
+    'Указанный счёт не удалось однозначно сопоставить с выбранной компанией.');
+  const account=accountMatches[0]??(dateFollowup?session.lastLookup.account:undefined);
+  const selected=intent==='search'||intent==='repeat'
+    ? requestedId||(!matched.length&&refersLast&&intent==='repeat'?session.lastRow?.id:null):null;
+  if(selected)params.set('id',selected);
+  if(account&&intent!=='pay')params.set('account',account);
+  if(dates.dateFrom)params.set('dateFrom',dates.dateFrom);
+  if(dates.dateTo)params.set('dateTo',dates.dateTo);
   if(party)params.set('unp',party.unp);
   if(intent!=='search')params.set('statusId','17041');
   const docs=get(root+'/documents?'+params).documents.map(unpack);
-  const requestedId=s.match(/(?:№|#)\s*(\d+)/)?.[1];
-  const selected=intent==='repeat'?(requestedId||(!matched.length&&refersLast?session.lastRow?.id:null)):null;
-  const row=selected?docs.find(d=>String(d.id)===String(selected)):docs[0];
+  const row=docs[0];
   if(intent==='search'||intent==='repeat'){
-    if(!row)return ask('Операций по этим условиям не найдено. Попробуйте другого контрагента или другой период.','Поиск банковских документов вернул 0 совпадений.',{dates:{}});
+    const range=dates.dateFrom&&dates.dateTo?' за период '+dates.dateFrom+' — '+dates.dateTo
+      :dates.dateFrom?' с '+dates.dateFrom:dates.dateTo?' по '+dates.dateTo:'';
+    const list=intent==='search'&&!selected&&(historySummary||model?.list||dateFollowup&&session.lastLookup.list||
+      /сколько.{0,20}(?:потрат|ушло)|все (?:платеж|операци)|расход|трат[ыа]|покажи (?:платежи|операции)/u.test(s));
+    session.lastLookup={intent,party,list,account};
+    if(!row)return ask(`Операций${range} не найдено. Попробуйте другого контрагента или другой период.`,'Поиск банковских документов вернул 0 совпадений.',{dates:{}});
     session.lastRow=row;
-    if(intent==='search')return answer('Последняя найденная операция — '+row.name+', '+moneyText(row.amount)+'.','В документах банка найдено '+docs.length+' совпадений. Выбрана самая поздняя дата, '+row.date+', документ № '+row.id+'.',{kind:'found',row});
+    if(list){
+      for(let offset=docs.length;docs.length&&offset%100===0;offset+=100){
+        params.set('offset',String(offset));
+        const page=get(root+'/documents?'+params).documents.map(unpack);
+        docs.push(...page);
+        if(page.length<100)break;
+      }
+      const executed=docs.filter(doc=>doc.status==='Исполнен');
+      const total=executed.reduce((sum,doc)=>sum+amounts(doc.amount),0)/100;
+      const rows=docs.slice(0,12).map(doc=>[`${doc.date} · ${doc.name}`,`${moneyText(doc.amount)} · ${doc.status}`]);
+      return answer(`Найдено операций${range}: ${docs.length}. Исполнено на ${moneyText(total)}.`,
+        'Итог включает только исполненные документы. В карточке показаны до 12 последних операций.',
+        {kind:'analysis',title:'История операций',rows,explanation:'Суммы и статусы получены из банковского API.'});
+    }
+    if(intent==='search')return answer('Найдена операция'+range+' — '+row.name+', '+moneyText(row.amount)+'.','В документах банка найдено '+docs.length+' совпадений. Выбран документ № '+row.id+' от '+row.date+'.',{kind:'found',row});
     party=parties.find(p=>p.unp===row.unp);
   }
   if(!party)return ask('Не удалось сверить получателя со справочником. Уточните контрагента.','УНП операции отсутствует в справочнике.');
   const value=intent==='repeat'?(amount??row.amount):amount;
   if(value==null || value<=0)return ask('Какую сумму в BYN подготовить для '+party.name+'?', 'Сумма обязательна для черновика.');
   const profile=get(root);
-  const source=row && profile.accounts.includes(row.from)?row.from:profile.accounts[0];
+  const source=account??(row&&profile.accounts.includes(row.from)?row.from:profile.accounts[0]);
   if(!source)return answer('У компании нет доступного счёта для платежа.','В профиле клиента отсутствуют счета.');
   const balance=get('/api/v1/accounts/'+source+'/balance');
   const available=Number(balance.balance);
   if(available<value)return answer('На счёте ••'+source.slice(-4)+' доступно '+moneyText(available)+'. Для платежа '+moneyText(value)+' средств недостаточно.','Сравнил сумму с доступным остатком на счёте списания.');
-  const purpose=intent==='repeat'?row.purpose:(text.match(/(?:назначение|за что)\s*[:—-]?\s*(.+)$/i)?.[1]||slots.purpose||(slots.needPurpose?text:null));
+  const purpose=intent==='repeat'?row.purpose:(slots.needPurpose?text:paymentPurpose(text)||slots.purpose);
   if(!purpose)return ask('Укажите назначение платежа для '+party.name+' на '+moneyText(value)+'.','Получатель и сумма известны. Для нового платежа требуется назначение.',{needPurpose:true,amount:value});
   let risk;
   try{risk=paymentRisk(get,profile,balance,amounts(value));}

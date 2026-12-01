@@ -5,7 +5,8 @@ import {mkdirSync,readFileSync,existsSync,statSync} from 'node:fs';
 import {dirname,extname,resolve,sep} from 'node:path';
 import {fileURLToPath,pathToFileURL} from 'node:url';
 import {fixtures,bank,event,requireThat} from './bank.mjs';
-import {runAgent,interpretIntent,modelStatus} from './agent.mjs';
+import {runAgent,interpretIntent} from './agent.mjs';
+import {modelStatus} from './src/chat-model.mjs';
 import {newState,snapshot,changeView} from './workspace.mjs';
 
 const base=dirname(fileURLToPath(import.meta.url)),publicDir=resolve(base,'public');
@@ -15,6 +16,7 @@ export function makeServer(dbPath=process.env.SALDO_DB||resolve(base,'.runtime/s
   db.exec('PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS workspaces(client TEXT PRIMARY KEY, payload TEXT NOT NULL)');
   const read=id=>JSON.parse(db.prepare('SELECT payload FROM workspaces WHERE client=?').get(id)?.payload||'null')||newState();
   const write=(id,state)=>db.prepare('INSERT OR REPLACE INTO workspaces VALUES(?,?)').run(id,JSON.stringify(state));
+  const modelRequests=new Map();
   const types={'.html':'text/html; charset=utf-8','.css':'text/css','.js':'text/javascript','.webmanifest':'application/manifest+json','.png':'image/png','.webp':'image/webp','.svg':'image/svg+xml'};
   return http.createServer(async(req,res)=>{
     const send=(code,result)=>{res.writeHead(code,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store'});res.end(JSON.stringify(result));};
@@ -33,7 +35,7 @@ export function makeServer(dbPath=process.env.SALDO_DB||resolve(base,'.runtime/s
          if(url.pathname==='/api/workspace')return send(200,snapshot(client,state));
          if(url.pathname==='/api/ai/status'){
            const last=state.audit.findLast(entry=>entry.kind==='model.request');
-           return send(200,{...modelStatus(),last:last?{status:last.status,time:last.time,tool:last.tool}:null});
+            return send(200,{...modelStatus(),last:last?{status:last.status,time:last.time,intent:last.intent,outcome:last.outcome}:null});
          }
         if(url.pathname.startsWith('/api/sessions/')){
           const session=state.sessions.find(s=>s.id===url.pathname.split('/').pop());requireThat(session,'Чат не найден.',404);return send(200,session);
@@ -58,10 +60,22 @@ export function makeServer(dbPath=process.env.SALDO_DB||resolve(base,'.runtime/s
       const chat=url.pathname==='/api/chat';
       if(chat)requireThat(typeof body.text==='string'&&body.text.trim()&&body.text.length<=2000&&typeof body.requestId==='string'&&body.requestId.length<=80,'Введите сообщение длиной до 2000 символов.');
       let model=null;
+      let expected=body.expected;
       if(chat){
         const existing=read(id).sessions.find(s=>body.sessionId?s.id===body.sessionId:s.firstRequest===body.requestId);
         requireThat(!body.sessionId||existing,'Чат не найден.',404);
-        if(!existing?.messages.some(m=>m.requestId===body.requestId))model=await interpretIntent(body.text,client,existing);
+        const draft=existing?.pending?.id;
+        expected=draft!=null&&(expected==null||String(expected)===String(draft))?draft:'';
+        if(!existing?.messages.some(m=>m.requestId===body.requestId)){
+          const key=JSON.stringify([id,body.sessionId??null,body.requestId]);
+          let request=modelRequests.get(key);
+          if(!request){
+            request=interpretIntent(body.text,client,existing);
+            modelRequests.set(key,request);
+          }
+          try{model=await request;}
+          finally{modelRequests.delete(key);}
+        }
       }
       db.exec('BEGIN IMMEDIATE');
       try {
@@ -78,12 +92,12 @@ export function makeServer(dbPath=process.env.SALDO_DB||resolve(base,'.runtime/s
              const ctx={client,state,sid:session.id,trace:[]};
              if(model){
                const request={method:'POST',path:'DeepSeek /chat/completions',status:model.status};
-               event(state,session.id,'model.request',{...request,...(model.tool&&{tool:model.tool})});
+                event(state,session.id,'model.request',{...request,intent:model.intent,outcome:model.outcome,chatRequestId:body.requestId});
                ctx.trace.push(request);
              }
             const previousSlots=session.slots;
             let reply;
-            try{reply=runAgent(ctx,session,body.text,body.expected,model);}
+             try{reply=runAgent(ctx,session,body.text,expected,model);}
             catch(e){
               if(e.status===500)session.slots=previousSlots;
               const reason=(e.status===500?'Банковский API вернул ошибку 500. ': '')+(e.status?e.message:'Сервис временно недоступен.');

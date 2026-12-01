@@ -100,7 +100,7 @@ test('Session and draft survive server restart, idempotent first message and pro
   assert.equal((await b.api('v1/accounts/'+s.pending.row.from+'/balance')).balance,'19830.00');
 });
 
-test('DeepSeek selects allowed read-only tools without seeing bank parameters',async t=>{
+test('DeepSeek handles all chat turns without authorizing payments or seeing bank parameters',async t=>{
   const {api,chat,server}=await setup(t);
   const config={
     SALDO_ALLOW_REMOTE_MODEL:'0', DEEPSEEK_API_KEY:'fake-deepseek-key'
@@ -121,6 +121,7 @@ test('DeepSeek selects allowed read-only tools without seeing bank parameters',a
   t.mock.method(globalThis,'fetch',(url,options)=>{
     if(url.startsWith('http://127.0.0.1:'+server.address().port+'/'))return fetch(url,options);
     requests.push({url,headers:options.headers,body:JSON.parse(options.body)});
+    if(status===null)return Promise.reject(new Error('Network unavailable'));
     const message={content};
     return Promise.resolve(Response.json({choices:[{message}]},{status}));
   });
@@ -135,7 +136,8 @@ test('DeepSeek selects allowed read-only tools without seeing bank parameters',a
   assert.equal(deepseek.url,'https://api.deepseek.com/chat/completions');
   assert.equal(deepseek.headers.Authorization,'Bearer fake-deepseek-key');
   assert.equal(deepseek.body.model,'deepseek-flash');
-  assert.deepEqual(deepseek.body.messages.slice(1),[{role:'user',content:text}]);
+  const payload=index=>JSON.parse(requests[index].body.messages[1].content);
+  assert.deepEqual(payload(0),{message:text,asOf:'2026-12-01',context:{}});
   assert.deepEqual(last(s).trace[0],{method:'POST',path:'DeepSeek /chat/completions',status:200});
 
   process.env.SALDO_MODEL='custom-model';
@@ -144,36 +146,66 @@ test('DeepSeek selects allowed read-only tools without seeing bank parameters',a
   assert.equal(requests[1].url,deepseek.url);
   assert.equal(requests[1].headers.Authorization,deepseek.headers.Authorization);
   assert.equal(requests[1].body.model,'custom-model');
-  await chat('Да',s.id);
-  await chat('Найди платёж Альфе');
-  await chat('Найди платёж за 11.11.2026');
-  assert.equal(requests.length,2);
+  content='{"intent":"search","party":"PARTY_1","dateFrom":"2026-10-01","dateTo":"2026-10-31"}';
+  const found=await chat('Найди платёж Альфе за 11.11.2026');
+  assert.equal(last(found).card.row.id,20095192);
+  assert.match(payload(2).message,/PARTY_1.*DATE_1/);
+  assert.doesNotMatch(payload(2).message,/Альф|11\.11\.2026/u);
 
   content='{"intent":"unknown","reply":"Здравствуйте! Могу помочь проверить финансы."}';
   assert.match(last(await chat('Привет')).content,/Здравствуйте/);
   assert.equal(last(await chat('Баланс')).card.kind,'balance');
-  assert.deepEqual(JSON.parse(requests[3].body.messages[1].content),{intents:['bank_balance']});
-  assert.equal(requests.length,4);
+  assert.equal(payload(4).message,'Баланс');
 
-  content='{"tool":"financial_forecast"}';
-  const selected=await chat('/ии Дневной прогноз кассового разрыва на неделю');
-  assert.equal(last(selected).card.title,'Дневной прогноз');
-  assert.deepEqual(JSON.parse(requests[4].body.messages[1].content),
-    {intents:['get_financial_risks','financial_forecast'],period:'week'});
+  content='{"intent":"financial_forecast","days":9}';
+  const selected=await chat('Как будет меняться запас ликвидности?');
+  assert.equal(last(selected).card.daily.length,10);
   const statusResponse=await api('ai/status');
-  assert.equal(statusResponse.last.tool,'financial_forecast');
+  assert.equal(statusResponse.last.intent,'financial_forecast');
   assert.equal(statusResponse.configured,true);
-  content='{"tool":"simulate_income"}';
+  content='{"intent":"simulate_expense"}';
   assert.equal(last(await chat('Что будет, если я потрачу 4500 BYN со счёта 0010?')).card.title,'Сценарий расхода');
-  assert.deepEqual(JSON.parse(requests[5].body.messages[1].content),{intents:['simulate_expense']});
+  assert.doesNotMatch(payload(6).message,/4500|0010/u);
+
+  content='{"intent":"pay"}';
+  let draft=await chat('Перекинь Альфе 125,50 BYN');
+  assert.match(last(draft).content,/назначение/);
+  content='{"intent":"followup"}';
+  draft=await chat('За услуги по договору 2026',draft.id);
+  assert.equal(payload(8).message,'PURPOSE');
+  assert.equal(draft.pending.row.amount,125.5);
+  assert.equal(draft.pending.row.purpose,'За услуги по договору 2026');
+  const before=await api('workspace');
+  assert.equal(before.accounts[0].balance,24950);
+  content='{"intent":"confirm"}';
+  draft=await chat('Наверное, можно отправить',draft.id);
+  assert.ok(draft.pending);
+  assert.equal((await api('workspace')).audit.some(entry=>entry.path?.endsWith('/sign')),false);
+  const id=draft.pending.id,key=randomUUID();
+  const [approved,duplicate]=await Promise.all([
+    chat('Да, подтверждаю',draft.id,{expected:id,requestId:key}),
+    chat('Да, подтверждаю',draft.id,{expected:id,requestId:key}),
+  ]);
+  assert.equal(last(approved).card.kind,'receipt');
+  assert.equal(last(duplicate).card.kind,'receipt');
+  assert.equal(requests.filter(({body})=>JSON.parse(body.messages[1].content).message==='Да, подтверждаю').length,1);
+  assert.equal((await api('workspace')).audit.filter(entry=>entry.path?.endsWith('/sign')).length,1);
+
+  content='not JSON';
+  assert.equal(last(await chat('Баланс')).card.kind,'balance');
+  assert.equal((await api('ai/status')).last.outcome,'invalid');
+  status=null;
+  assert.equal(last(await chat('Покажи платёж за 12/11')).card.row.id,20095193);
+  assert.equal((await api('ai/status')).last.outcome,'unavailable');
 
   status=503;
   assert.match(last(await chat(text)).content,/Могу найти/);
   assert.equal(last(await chat('Баланс')).card.kind,'balance');
-  assert.equal(requests.length,8);
+  assert.equal((await api('ai/status')).last.outcome,'http_error');
 
   status=200;
   content='{"intent":"balance"}';
+  const callCount=requests.length;
   for(const provider of ['cheapvibecode','ollama']){
     process.env.SALDO_PROVIDER=provider;
     assert.match(last(await chat(text)).content,/Могу найти/);
@@ -181,8 +213,28 @@ test('DeepSeek selects allowed read-only tools without seeing bank parameters',a
   process.env.SALDO_PROVIDER='deepseek';
   delete process.env.DEEPSEEK_API_KEY;
   assert.match(last(await chat(text)).content,/Могу найти/);
-  assert.equal(requests.length,8);
-  assert.deepEqual((await api('workspace')).audit.filter(entry=>entry.kind==='model.request').map(entry=>entry.status),[503,503,200,200,200,200,200,200]);
+  assert.equal(requests.length,callCount);
+});
+
+test('Payment history uses the selected calendar period and remembers the counterparty on a date correction',async t=>{
+  const {chat,api}=await setup(t);
+  let result=await chat('Найди платёж Альфе за 11.11.2026');
+  assert.equal(last(result).card.row.id,20095192);
+  result=await chat('А за 2026-11-12?',result.id);
+  assert.equal(last(result).card.row.id,20095193);
+  assert.match(last(result).content,/2026-11-12/);
+  const history=await chat('Все операции с 11 по 12 ноября 2026');
+  assert.equal(last(history).card.rows.length,2);
+  assert.match(last(history).content,/2026-11-11.*2026-11-12/);
+  for(const [prompt,expected] of [
+    ['Покажи расходы за прошлую неделю',/2026-11-23.*2026-11-29/],
+    ['Найди операции за октябрь 2026',/2026-10-01.*не найдено/],
+    ['Покажи платежи за 31.02.2026',/нет в календаре/],
+    ['Найди платежи с 2026-11-20 по 2026-11-05',/Начало периода позже/],
+  ])assert.match(last(await chat(prompt)).content,expected);
+  assert.equal(last(await chat('Найди платёж №20095192')).card.row.id,20095192);
+  assert.equal((await chat('Переведи 50 BYN Альфе завтра')).pending,null);
+  assert.equal((await api('workspace')).audit.some(entry=>entry.path?.endsWith('/sign')),false);
 });
 
 test('Financial tools run from chat, keep a scenario, and never write payment documents',async t=>{

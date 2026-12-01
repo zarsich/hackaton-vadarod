@@ -47,7 +47,9 @@ export function bank(ctx, method, path, body={}) {
       let docs=[...client.documents,...state.documents].filter(d=>d.attributes.length);
       docs=docs.filter(d=>{
         const row=unpack(d);
-        return (!q.has('statusId')||String(d.status.id)===q.get('statusId')) &&
+        return (!q.has('id')||String(d.id)===q.get('id')) &&
+          (!q.has('account')||row.from===q.get('account')) &&
+          (!q.has('statusId')||String(d.status.id)===q.get('statusId')) &&
           (!q.has('docType')||d.docType===q.get('docType')) && (!q.has('isFavorite')||String(d.isFavorite)===q.get('isFavorite')) &&
           (!q.has('dateFrom')||row.date>=q.get('dateFrom')) && (!q.has('dateTo')||row.date<=q.get('dateTo')) &&
           (!q.has('unp')||row.unp===q.get('unp'));
