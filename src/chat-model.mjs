@@ -28,43 +28,65 @@ function iso(value) {
   try { return day(value); } catch { return undefined; }
 }
 
-export function modelStatus() {
-  const { SALDO_PROVIDER = 'deepseek', SALDO_ALLOW_REMOTE_MODEL, DEEPSEEK_API_KEY, SALDO_MODEL } = process.env;
-  return {
-    provider: 'deepseek',
-    model: SALDO_MODEL?.trim() || 'deepseek-flash',
-    configured: SALDO_PROVIDER === 'deepseek' && SALDO_ALLOW_REMOTE_MODEL === '1' && Boolean(DEEPSEEK_API_KEY?.trim()),
-    dataPolicy: 'restricted',
-  };
+function compatibleEndpoint(baseURL) {
+  try {
+    const url = new URL(baseURL);
+    const loopback = ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname);
+    if ((url.protocol !== 'https:' && !(loopback && url.protocol === 'http:')) ||
+        url.username || url.password || url.search || url.hash) return null;
+    url.pathname = url.pathname.replace(/\/+$/u, '') + '/chat/completions';
+    return url.href;
+  } catch {
+    return null;
+  }
 }
 
-export async function consultModel(input, parties) {
-  const { model, configured } = modelStatus();
+function modelConfig(localModelTest) {
+  const { SALDO_PROVIDER = 'deepseek', SALDO_ALLOW_REMOTE_MODEL, DEEPSEEK_API_KEY, SALDO_MODEL,
+    SALDO_OPENAI_BASE_URL, SALDO_OPENAI_API_KEY } = process.env;
+  const compatible = SALDO_PROVIDER === 'openai-compatible';
+  const provider = compatible ? 'openai-compatible' : 'deepseek';
+  const model = SALDO_MODEL?.trim() || (compatible ? '' : 'deepseek-flash');
+  const endpoint = compatible ? compatibleEndpoint(SALDO_OPENAI_BASE_URL) : 'https://api.deepseek.com/chat/completions';
+  const key = (compatible ? SALDO_OPENAI_API_KEY : DEEPSEEK_API_KEY)?.trim();
+  const allowed = compatible ? localModelTest : SALDO_PROVIDER === 'deepseek';
+  const configured = Boolean(allowed && SALDO_ALLOW_REMOTE_MODEL === '1' && endpoint && key && model);
+  return { provider, model, configured, endpoint, key };
+}
+
+export function modelStatus(localModelTest = false) {
+  const { provider, model, configured } = modelConfig(localModelTest);
+  return { provider, model, configured, dataPolicy: 'restricted' };
+}
+
+export async function consultModel(input, parties, localModelTest = false) {
+  const { provider, model, configured, endpoint, key } = modelConfig(localModelTest);
   if (!configured) return null;
+  const path = (provider === 'deepseek' ? 'DeepSeek' : 'OpenAI-compatible') + ' /chat/completions';
   let status = 'нет ответа';
   try {
-    const response = await fetch('https://api.deepseek.com/chat/completions', {
+    const response = await fetch(endpoint, {
       method: 'POST',
       redirect: 'error',
-      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + process.env.DEEPSEEK_API_KEY.trim() },
+      headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + key },
       signal: AbortSignal.timeout(6000),
       body: JSON.stringify({
         model, stream: false, max_tokens: 300, temperature: 0,
-        thinking: { type: 'disabled' }, response_format: { type: 'json_object' },
+        ...(provider === 'deepseek' && { thinking: { type: 'disabled' }, response_format: { type: 'json_object' } }),
         messages: [{ role: 'system', content: instructions }, { role: 'user', content: JSON.stringify(input) }],
       }),
     });
     status = response.status;
-    if (!response.ok) return { status, outcome: 'http_error' };
+    if (!response.ok) return { path, status, outcome: 'http_error' };
     const { choices } = await response.json();
     const content = choices?.[0]?.message?.content;
-    if (typeof content !== 'string') return { status, outcome: 'invalid' };
+    if (typeof content !== 'string') return { path, status, outcome: 'invalid' };
     const result = JSON.parse(content.trim().replace(/^```(?:json)?\s*([\s\S]*?)\s*```$/i, '$1'));
-    if (!intents.has(result?.intent)) return { status, outcome: 'invalid' };
+    if (!intents.has(result?.intent)) return { path, status, outcome: 'invalid' };
     const { intent, party, period, days, list, reply } = result;
     const dateFrom = iso(result.dateFrom), dateTo = iso(result.dateTo);
     return {
-      status, outcome: 'parsed', intent,
+      path, status, outcome: 'parsed', intent,
       party: Object.hasOwn(parties, party) ? parties[party] : undefined,
       unknownParty: party === 'unrecognized',
       dateFrom: dateFrom && (!dateTo || dateFrom <= dateTo) ? dateFrom : undefined,
@@ -76,6 +98,6 @@ export async function consultModel(input, parties) {
       reply: intent === 'unknown' && typeof reply === 'string' ? reply.trim().slice(0, 400) : undefined,
     };
   } catch {
-    return { status, outcome: status === 'нет ответа' ? 'unavailable' : 'invalid' };
+    return { path, status, outcome: status === 'нет ответа' ? 'unavailable' : 'invalid' };
   }
 }

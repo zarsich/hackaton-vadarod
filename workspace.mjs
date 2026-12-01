@@ -4,10 +4,10 @@ import {configuredSource} from './src/business-connectors.mjs';
 import {catalog,templates,demoSource,materialize,validateCells,layoutFor,ensureNewTitle} from './src/business-sources.mjs';
 import {applyViewOperation,prepareViewOperation,queryWorkspace} from './src/workspace-view-operations.mjs';
 export const newState=()=>({sessions:[],views:[],documents:[],audit:[],nextDoc:21000000,failNext:false});
-export function snapshot(client,state){
+export function snapshot(client,state,clients=fixtures){
   const profile=client.profile;
   const documents=[...client.documents,...state.documents].filter(d=>d.attributes.length).map(unpack).sort((a,b)=>b.date.localeCompare(a.date)||b.id-a.id);
-  return {client:profile,companies:Object.values(fixtures).map(x=>({id:x.profile.id,name:x.profile.name})),
+  return {client:profile,companies:Object.values(clients).map(x=>({id:x.profile.id,name:x.profile.name})),
     accounts:profile.accounts.map(account=>({account,balance:accountBalance(client,state,account)})),
     documents,parties:client.counterparties,sessions:state.sessions.map(({id,title,messages})=>({id,title,count:messages.length})),
     views:state.views.map(v=>materialize(state,v)),deletedViewIds:state.deletedViewIds??[],
