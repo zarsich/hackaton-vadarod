@@ -6,6 +6,9 @@ import {dirname,extname,resolve,sep} from 'node:path';
 import {fileURLToPath,pathToFileURL} from 'node:url';
 import {fixtures,bank,event,requireThat} from './bank.mjs';
 import {runAgent,interpretIntent} from './agent.mjs';
+import {instrumentRuntime,browserOwner,localAccess} from './src/instruments/runtime.mjs';
+import {bankRows} from './src/instruments/providers.mjs';
+import {looksSecret} from './src/instruments/planner.mjs';
 import {modelStatus} from './src/chat-model.mjs';
 import {compareDraftRisk} from './src/saldo-analysis.mjs';
 import {fetchSource} from './src/business-connectors.mjs';
@@ -19,6 +22,7 @@ export function makeServer(dbPath=process.env.SALDO_DB||resolve(base,'.runtime/s
   db.exec('PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS workspaces(client TEXT PRIMARY KEY, payload TEXT NOT NULL)');
   const read=id=>JSON.parse(db.prepare('SELECT payload FROM workspaces WHERE client=?').get(id)?.payload||'null')||newState();
   const write=(id,state)=>db.prepare('INSERT OR REPLACE INTO workspaces VALUES(?,?)').run(id,JSON.stringify(state));
+  const instruments=instrumentRuntime(db);
   const modelRequests=new Map();
   const types={'.html':'text/html; charset=utf-8','.css':'text/css','.js':'text/javascript','.webmanifest':'application/manifest+json','.png':'image/png','.webp':'image/webp','.svg':'image/svg+xml'};
   return http.createServer(async(req,res)=>{
@@ -33,6 +37,7 @@ export function makeServer(dbPath=process.env.SALDO_DB||resolve(base,'.runtime/s
           'Content-Security-Policy':"default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'"});res.end(req.method==='HEAD'?undefined:readFileSync(file));return;
       }
       const id=String(req.headers['x-client-id']||'2000000020'),client=fixtures[id];requireThat(client,'Компания не найдена.',404);
+      const owner=browserOwner(req,res)+':'+id;
       if(req.method==='GET'){
         const state=read(id);
          if(url.pathname==='/api/workspace')return send(200,snapshot(client,state));
@@ -62,6 +67,19 @@ export function makeServer(dbPath=process.env.SALDO_DB||resolve(base,'.runtime/s
       const raw=Buffer.concat(chunks).toString('utf8');
       let body;try{body=JSON.parse(raw);}catch{requireThat(false,'Проверьте формат запроса.');}
       requireThat(body && typeof body==='object','Некорректный запрос.');
+      const toolContext={readBank(resource){
+        db.exec('BEGIN IMMEDIATE');
+        const state=read(id);let result,failure;
+        try{result=bankRows(resource,{client,state,sid:null,trace:[]});}catch(err){failure=err;}
+        try{write(id,state);db.exec('COMMIT');}catch(err){db.exec('ROLLBACK');throw err;}
+        if(failure)throw failure;return result;
+      }};
+      if(url.pathname.startsWith('/api/instruments/')){
+        const op=url.pathname.slice('/api/instruments/'.length);
+        requireThat(op!=='chat-read','Используйте чат.',404);
+        return send(200,await instruments(op,body,owner,toolContext,localAccess(req)));
+      }
+      if(url.pathname==='/api/chat'&&typeof body.text==='string')requireThat(!looksSecret(body.text),'Похоже на ключ доступа. Введите его через форму подключения инструмента.');
       if(url.pathname==='/api/sources/preview'&&body.mode==='api')body.records=await fetchSource(body.source,client.profile.id);
       const chat=url.pathname==='/api/chat';
       if(chat)requireThat(typeof body.text==='string'&&body.text.trim()&&body.text.length<=2000&&typeof body.requestId==='string'&&body.requestId.length<=80,'Введите сообщение длиной до 2000 символов.');
@@ -74,10 +92,12 @@ export function makeServer(dbPath=process.env.SALDO_DB||resolve(base,'.runtime/s
         const draft=existing?.pending?.id;
         expected=draft!=null&&(expected==null||String(expected)===String(draft))?draft:'';
         if(!existing?.messages.some(m=>m.requestId===body.requestId)){
-          const key=JSON.stringify([id,body.sessionId??null,body.requestId]);
+          const key=JSON.stringify([owner,body.sessionId??null,body.requestId]);
           let request=modelRequests.get(key);
           if(!request){
-            request=interpretIntent(body.text,client,existing,workspace);
+            const previous=existing?.messages.findLast(m=>m.role==='assistant')?.card;
+            request=instruments('chat-read',{text:body.text,previous:previous?.kind==='instrumentAnswer'?previous.id:null},owner,toolContext,localAccess(req))
+              .then(reply=>reply?{instrumentReply:reply}:interpretIntent(body.text,client,existing,workspace));
             modelRequests.set(key,request);
           }
           try{model=await request;}
@@ -97,7 +117,7 @@ export function makeServer(dbPath=process.env.SALDO_DB||resolve(base,'.runtime/s
           if(!session.messages.some(m=>m.requestId===body.requestId)){
              session.messages.push({role:'user',content:body.text.trim(),requestId:body.requestId});
              const ctx={client,state,sid:session.id,trace:[],confirmationTarget:body.expected};
-             if(model){
+             if(model&&!model.instrumentReply){
                const request={method:'POST',path:'DeepSeek /chat/completions',status:model.status};
                 event(state,session.id,'model.request',{...request,intent:model.intent,outcome:model.outcome,chatRequestId:body.requestId});
                ctx.trace.push(request);

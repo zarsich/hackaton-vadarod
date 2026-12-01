@@ -82,3 +82,15 @@ dialog pre{overflow:auto;padding:12px;background:var(--canvas);font-size:.85rem}
 .recordGroup h2{font-size:1rem}.recordGroup header span{font-size:.8rem;color:var(--accent);padding:3px 8px;background:var(--tint);border-radius:20px}
 .recordGroup article{padding:12px;border-radius:12px;background:var(--surface)}.recordGroup article+article{margin-top:8px}.recordGroup dl{margin:6px 0}
 #viewForm label[hidden]{display:none}
+
+.toolGrid,.toolShelf{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(185px,100%),1fr));gap:12px;margin:14px 0 28px}
+.toolTile,.toolSaved,.toolPanel,.toolConnection{border:1px solid var(--line);border-radius:16px;background:var(--surface);padding:16px}
+.toolTile{display:grid;gap:8px;justify-items:start;text-align:left}.toolTile .badge{margin-bottom:6px}.toolTile strong{font-size:1.12rem}.toolTile small,.toolMeta,.toolConnection small,.toolTotals small,.toolGroup h3 small{color:var(--muted)}
+.toolSaved{display:flex;align-items:center;text-align:left;gap:9px}.toolConnection,.toolBar,.toolPanel header{display:flex;gap:10px;justify-content:space-between;align-items:center}.toolConnection{margin:8px 0}.toolConnection .actions{margin:0}.toolConnection small,.toolTotals strong{display:block}
+.toolPanel{margin:12px 0}.toolPanel header span{font-size:.85rem;color:var(--accent)}.toolTotals{display:flex;flex-wrap:wrap;gap:12px;margin-top:12px}.toolTotals strong{font-size:1.5rem;font-variant-numeric:tabular-nums}.toolPanel .toolMeta,.toolMeta{font-size:.86rem}
+.toolRows{margin:14px 0}.toolRows.groups{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(200px,100%),1fr));gap:10px}.toolGroup{min-width:0}.toolGroup h3{margin:0 0 7px}.toolGroup h3 small{font-weight:500}.toolRecord{border-top:1px solid var(--line);padding:7px 0;overflow-wrap:anywhere}.toolRecord dl{margin:0 0 7px}.toolRecord dl>div{border:0;padding:2px 0}.toolPreview .toolRows{max-height:34vh;overflow:auto}.toolSecrets{border:1px solid var(--edge);margin:12px 0;padding:12px;border-radius:12px}.toolCheck{display:flex;gap:8px;align-items:center}.toolCheck input{width:auto;margin:0}.toolSecrets[hidden]{display:none}
+@media(max-width:600px){.toolGrid{grid-template-columns:1fr 1fr}.toolConnection{align-items:flex-start;flex-direction:column}.toolPanel{padding:12px}.toolRows.groups{grid-template-columns:1fr}}
+.toolPanel .toolRows.groups>.toolGroup{padding:12px;border:1px solid var(--line);border-radius:14px;background:var(--side)}
+.toolGroup h3{display:flex;align-items:center;justify-content:space-between}.toolGroup h3 small{background:var(--tint);border-radius:999px;padding:2px 8px;color:var(--accent)}
+.recordLead{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;margin-bottom:6px}.recordLead time{font-variant-numeric:tabular-nums;font-weight:650;color:var(--pale)}.recordLead strong{font-size:1.04rem}
+.toolTotals>div{background:var(--tint);border-radius:12px;padding:10px 16px}.toolTotals strong{color:var(--pale)}

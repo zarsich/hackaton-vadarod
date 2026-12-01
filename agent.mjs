@@ -1,5 +1,7 @@
 import {businessCommand,runBusiness,confirmBusiness} from './src/business-agent.mjs';
 import {templateFor,templates,ensureNewTitle} from './src/business-sources.mjs';
+import {instrumentIntent} from './src/instruments/planner.mjs';
+import {providers} from './src/instruments/contracts.mjs';
 import {randomUUID} from 'node:crypto';
 import {bank,unpack,money,event,asOf,amounts} from './bank.mjs';
 import {validateView} from './workspace.mjs';
@@ -55,6 +57,7 @@ function paymentPurpose(text) {
 
 export async function interpretIntent(text,client,session,state) {
   text=stripModelCommand(text);
+  if(instrumentIntent(text))return null;
   const s=norm(text);
   const parties={};
   const matched=matchParty(s,client.counterparties);
@@ -123,6 +126,22 @@ export function runAgent(ctx,session,input,expected,model) {
     session.reason=reason;
     return {role:'assistant',content,reason,card,trace:[...ctx.trace]};
   };
+  if(model?.instrumentReply){
+    if(session.pending?.kind==='payment')session.confirmFromCard=session.pending.id;
+    const {content,card}=model.instrumentReply;
+    return answer(content,'Запрос выполнен в контексте подключений этого браузера. Источник, период и отбор доступны в результате.',card);
+  }
+  if(/^(?:почему|объясни|why)/iu.test(text)){
+    const previous=session.messages.findLast(m=>m.role==='assistant');
+    if(previous?.card?.kind==='instrumentAnswer')return answer('Расчёт использует тот же снимок API, что и предыдущий ответ.',previous.reason,{...previous.card,explain:true});
+  }
+  const instrument=instrumentIntent(text);
+  if(instrument){
+    if(session.pending?.kind==='payment')session.confirmFromCard=session.pending.id;
+    const label=providers[instrument]?.name??'Свой API';
+    return answer('Какой экран собрать для '+label+'? В форме можно уточнить показатели, группировку и действия, затем проверить результат на данных.',
+      'Saldo читает доступные операции API и проверяет план экрана по полям источника. Ключи вводятся отдельно.',{kind:'instrumentSetup',provider:instrument,brief:text});
+  }
   const pending=session.pending;
   if(no.test(s)&&session.businessEntry&&!pending){session.businessEntry=null;return answer('Ввод записи отменён.','Строка не была сохранена.');}
   if(yes.test(s)||no.test(s)){
