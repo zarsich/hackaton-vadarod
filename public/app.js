@@ -1,5 +1,6 @@
 import {icon as I} from './icons.js';
 import {instrumentUI} from './instruments.js';
+import {bindServerVoice} from './server-voice.js';
 import {bindVoice} from './voice.js';
 const $=q=>document.querySelector(q);
 const e=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -86,7 +87,7 @@ function sidebar(){
  <button class="accountButton" data-action="company"><span class="avatar">${e(initials)}</span><span><b>${e(short.startsWith('ИП ')?short.split(' ').slice(0,3).join(' '):short)}</b><small>Демо-компания</small></span>${I('down',15)}</button></div>`;
 }
 function top(){
- $('#top').innerHTML=`<div class="crumb">${iconBtn('menu','Открыть меню','menu')}<span class="crumbBase">${I('layers',17)} Рабочее пространство</span><i>/</i><span class="mobileBrand"><img src="/icon.svg" alt=""><strong>saldo<span>.</span></strong></span><b>${titleNames[page]}</b></div><button class="demo" data-action="demo"><i></i>Демо-среда</button>`;
+ $('#topContext').innerHTML=`<div class="crumb">${iconBtn('menu','Открыть меню','menu')}<span class="crumbBase">${I('layers',17)} Рабочее пространство</span><i>/</i><span class="mobileBrand"><img src="/icon.svg" alt=""><strong>saldo<span>.</span></strong></span><b>${titleNames[page]}</b></div><button class="demo" data-action="demo"><i></i>Демо-среда</button>`;
 }
 function composer(home=false){
   return `<form class="composer ${home?'homeComposer':''}" id="composer"><label class="sr" for="ask">Сообщение ассистенту</label><textarea rows="2" maxlength="2000" id="ask" placeholder="Спросите о финансах или поручите задачу…">${e(draftInput)}</textarea><div class="composeFoot"><button type="button" class="scope" data-action="context">${I('bank',16)} Бизнес-банк ${I('down',13)}</button><div class="sendGroup"><span id="composeHint">Enter для отправки</span><button id="voiceButton" class="iconBtn" type="button" aria-label="Голосовой ввод" aria-pressed="false" ${busy?'disabled':''}>${I('mic',19)}</button><button class="send" type="submit" aria-label="Отправить сообщение" ${busy?'disabled':''}>${I('send',20)}</button></div></div><p class="voiceStatus" id="voiceStatus" role="status" hidden></p><button class="textBtn" id="voice-setup" type="button" hidden>Подготовить локальный русский пакет</button></form>`;
@@ -301,7 +302,8 @@ function render(){
  placeComposer();syncViewport();
  toolsUI.hydrate(content);
  const input=$('#ask');
- if(input)voice=bindVoice({button:$('#voiceButton'),input,status:$('#voiceStatus'),hint:$('#composeHint'),onInput:()=>saveDraft(input.value)});
+ const voiceController=ws.serverVoice&&globalThis.isSecureContext&&navigator.mediaDevices?.getUserMedia&&globalThis.MediaRecorder?bindServerVoice:bindVoice;
+ if(input)voice=voiceController({button:$('#voiceButton'),input,status:$('#voiceStatus'),hint:$('#composeHint'),onInput:()=>saveDraft(input.value)});
 }
 function scrollChat(){requestAnimationFrame(()=>{
  const area=phoneLayout.matches?$('#content'):document.scrollingElement;

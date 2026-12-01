@@ -13,6 +13,7 @@ import {modelStatus} from './src/chat-model.mjs';
 import {compareDraftRisk} from './src/saldo-analysis.mjs';
 import {fetchSource} from './src/business-connectors.mjs';
 import {syncSource} from './src/business-sources.mjs';
+import {speechService} from './src/speech.mjs';
 import {newState,snapshot,changeView} from './workspace.mjs';
 
 const base=dirname(fileURLToPath(import.meta.url)),publicDir=resolve(base,'public');
@@ -23,6 +24,7 @@ export function makeServer(dbPath=process.env.SALDO_DB||resolve(base,'.runtime/s
   const read=id=>JSON.parse(db.prepare('SELECT payload FROM workspaces WHERE client=?').get(id)?.payload||'null')||newState();
   const write=(id,state)=>db.prepare('INSERT OR REPLACE INTO workspaces VALUES(?,?)').run(id,JSON.stringify(state));
   const instruments=instrumentRuntime(db);
+  const speech=speechService(process.env.SALDO_STT_URL);
   const modelRequests=new Map();
   const types={'.html':'text/html; charset=utf-8','.css':'text/css','.js':'text/javascript','.webmanifest':'application/manifest+json','.png':'image/png','.webp':'image/webp','.svg':'image/svg+xml'};
   return http.createServer(async(req,res)=>{
@@ -38,9 +40,15 @@ export function makeServer(dbPath=process.env.SALDO_DB||resolve(base,'.runtime/s
       }
       const id=String(req.headers['x-client-id']||'2000000020'),client=fixtures[id];requireThat(client,'Компания не найдена.',404);
       const owner=browserOwner(req,res)+':'+id;
+      if(url.pathname==='/api/stt'){
+        if(req.method==='GET')return send(200,{enabled:speech.enabled});
+        requireThat(req.method==='POST','Метод недоступен.',405);
+        if(req.headers.origin)requireThat(new URL(req.headers.origin).host===req.headers.host,'Источник запроса недоступен.',403);
+        return send(200,await speech.transcribe(req));
+      }
       if(req.method==='GET'){
         const state=read(id);
-         if(url.pathname==='/api/workspace')return send(200,snapshot(client,state));
+         if(url.pathname==='/api/workspace')return send(200,{...snapshot(client,state),serverVoice:speech.enabled});
          if(url.pathname==='/api/ai/status'){
            const last=state.audit.findLast(entry=>entry.kind==='model.request');
             return send(200,{...modelStatus(),last:last?{status:last.status,time:last.time,intent:last.intent,outcome:last.outcome}:null});

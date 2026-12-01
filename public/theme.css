@@ -1,0 +1,72 @@
+/* The header button stays mounted when the route or chat changes. */
+#topContext {
+  display:flex;
+  align-items:center;
+  justify-content:space-between;
+  flex:1;
+  min-width:0;
+  gap:8px;
+}
+#lightTheme {
+  display:inline-flex;
+  align-items:center;
+  justify-content:center;
+  gap:7px;
+  min-height:36px;
+  padding:0 12px;
+  border:1px solid var(--line);
+  border-radius:999px;
+  background:var(--surface);
+  color:var(--muted);
+  font-size:.8rem;
+  font-weight:550;
+}
+#lightTheme:hover {background:var(--hover);color:var(--ink)}
+#lightTheme[aria-pressed="true"] {background:var(--tint);border-color:var(--edge);color:var(--accent)}
+
+:root[data-theme="light"] {
+  color-scheme:light;
+  --canvas:#faf8fa;
+  --side:#f3eef2;
+  --surface:#fff;
+  --hover:#f1e8ed;
+  --ink:#241923;
+  --muted:#665762;
+  --line:#dfd5dc;
+  --edge:#ad8296;
+  --signal:#b90850;
+  --accent:#9d174a;
+  --pale:#732744;
+  --tint:#fae6ee;
+}
+[data-theme="light"] .hero {
+  background:linear-gradient(112deg,#fff8fb,#fae9f1 62%,#f2d5e1);
+}
+[data-theme="light"] .hero::before {
+  content:"";
+  position:absolute;
+  inset:0;
+  z-index:-1;
+  background:#a50646;
+  mask-image:url("/carmine-ribbons.webp");
+  mask-mode:luminance;
+  mask-size:cover;
+  mask-position:center;
+}
+[data-theme="light"] .heroEcho {-webkit-text-stroke-color:#8f2d5555}
+[data-theme="light"] .demo {background:var(--tint);color:var(--pale)}
+[data-theme="light"] :is(.mint,.bi) {background:#ddf0e9;color:#235e4a}
+[data-theme="light"] :is(.peach,.onec) {background:#fbeada;color:#864618}
+[data-theme="light"] :is(.blue,.bitrix) {background:#e5effa;color:#295782}
+[data-theme="light"] .paymentRisk[data-level="high"] h3,
+[data-theme="light"] .formIssue {color:#a12743}
+[data-theme="light"] .paymentRisk[data-level="medium"] h3 {color:#875408}
+[data-theme="light"] .paymentRisk[data-level="low"] h3 {color:#246448}
+[data-theme="light"] :is(.composer,.result) {box-shadow:0 3px 14px #4324380c}
+[data-theme="light"] .composer:focus-within {box-shadow:0 0 0 3px #a8074419}
+[data-theme="light"] #mobileDock:not(:empty) {box-shadow:0 -4px 16px #4324380a}
+[data-theme="light"] :is(input,textarea,select) {color:var(--ink)}
+@media (max-width:800px), (pointer:coarse) and (max-width:950px) {
+  #lightTheme {flex:none;min-width:44px;min-height:44px;padding:0}
+  #lightTheme span {display:none}
+}
