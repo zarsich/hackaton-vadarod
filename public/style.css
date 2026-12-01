@@ -86,10 +86,13 @@ svg { flex: none; vertical-align: middle; }
 .composer:focus-within { border-color: var(--blue); box-shadow: 0 0 0 2px var(--blue-soft); }
 .composer textarea { display: block; width: 100%; min-height: 38px; max-height: 140px; resize: none; border: 0; border-radius: 9px; padding: 9px 11px; background: var(--inset); caret-color: var(--blue); line-height: 1.45; field-sizing: content; }
 .composer textarea::placeholder { color: var(--muted); opacity: 1; }
-.composer-bottom { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 7px; padding-left: 6px; }
+.composer-bottom { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; margin-top: 7px; padding-left: 6px; }
 .composer-hint { color: var(--muted); font-size: 11px; }
-.composer-actions { display: flex; align-items: center; gap: 6px; margin-left: auto; }
-.voice-status { color: var(--blue-ink); font-size: 12px; }
+.composer-actions { display: flex; align-items: center; gap: 6px; margin-left: auto; flex: none; }
+.voice-status { flex: 1 1 160px; min-width: 0; color: var(--blue-ink); font-size: 12px; line-height: 1.4; overflow-wrap: anywhere; }
+.voice-setup { flex: none; max-width: 230px; min-height: 36px; border: 1px solid var(--line-active); border-radius: 8px; padding: 6px 10px; background: var(--blue-soft); color: var(--blue-ink); font-size: 11px; font-weight: 650; line-height: 1.35; }
+.voice-setup:hover:not(:disabled) { border-color: var(--blue); background: var(--surface); }
+.voice-setup:disabled { cursor: default; background: var(--soft); color: var(--muted); }
 .send, .voice { width: 43px; height: 43px; border: 0; border-radius: 10px; display: inline-grid; place-items: center; flex: none; transition: background .16s ease; }
 .voice { background: var(--soft); color: var(--ink); }
 .voice:hover:not(:disabled), .voice[aria-pressed="true"] { background: var(--blue-soft); color: var(--blue-ink); }
@@ -322,6 +325,7 @@ td.numeric, th.numeric { text-align: right; white-space: nowrap; font-variant-nu
   .composer { padding: 10px 10px 9px; }
   .composer textarea { font-size: 16px; }
   .composer-hint { display: none; }
+  .voice-setup { flex: 1 1 100%; max-width: none; min-height: 44px; }
   .send, .voice { width: 44px; height: 44px; }
   .start-prompts { margin-top: 18px; }
   .prompt-grid { grid-template-columns: 1fr; gap: 6px; }
