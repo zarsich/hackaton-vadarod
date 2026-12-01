@@ -4,7 +4,7 @@ const examples={
   bank:{name:'Банковский API',icon:'bank',purpose:'Счета и операции',brief:'Покажи счета, доступный остаток и сумму по валютам'},
   custom:{name:'Свой API',icon:'code',purpose:'По описанию OpenAPI',brief:''}
 };
-export function instrumentUI({api,e,button,badge,modal,closeModal,nav}){
+export function instrumentUI({api,e,button,badge,modal,closeModal,nav,send}){
   let index={views:[],connections:[]},current=null,proposal=null,formState=null,chosen=null;
   const call=(op,b={})=>api('instruments/'+op,b);
   const title=(name,sub,action='')=>`<div class="pageTitle"><div><h1>${e(name)}</h1><p>${e(sub)}</p></div>${action}</div>`;
@@ -36,16 +36,17 @@ export function instrumentUI({api,e,button,badge,modal,closeModal,nav}){
       <label>${provider==='yclients'?'Пользовательский токен':provider==='yookassa'?'Тестовый секретный ключ':'Ключ доступа (если нужен)'}<input type="password" name="key" autocomplete="off" spellcheck="false"></label>
       <small>Ключи остаются в памяти сервера для этого браузера. После перезапуска их нужно ввести снова.</small>`;
   }
-  function setup(provider,brief='',connectionId='',viewId=''){
+  function setup(provider,brief='',connectionId='',viewId='',agent=false){
     const x=examples[provider],conn=index.connections.find(c=>c.id===connectionId);
-    formState={provider,connectionId,viewId,brief};
+    formState={provider,connectionId,viewId,brief,agent};
     const configured=!!(connectionId||viewId);
+    const needsKey=agent&&localKeys&&provider!=='custom'&&provider!=='bank';
     modal(viewId?'Изменить экран':'Экран из '+(conn?.name??x.name),`<form id="instrumentPlan">
       ${!configured&&provider==='custom'?'<label>Описание OpenAPI 3 (JSON)<input type="file" name="spec" accept="application/json,.json" required></label><a href="/examples/stock-api.json" download>Скачать пример API склада</a>':''}
       <label>Что должен делать экран?<textarea name="brief" rows="3" maxlength="1200" required placeholder="Например, показать записи по мастерам и разрешить перенос">${e(brief||x.brief)}</textarea></label>
-      ${!configured&&provider!=='bank'?`<label>Источник<select name="mode"><option value="demo">Демо · синтетические данные</option><option value="live" ${localKeys?'':'disabled'}>${localKeys?'Подключить тестовый API':'Ключи вводятся на localhost'}</option></select></label>
-      <fieldset class="toolSecrets" hidden disabled><legend>Доступ к API</legend>${authFields(provider)}${provider==='custom'?'<label class="toolCheck"><input type="checkbox" name="approveOrigin" required> Разрешаю чтение с указанного адреса и передачу ему введённого токена</label>':''}${provider==='yclients'?'<label class="toolCheck"><input type="checkbox" name="moves"> Разрешить перенос записей в этом тестовом филиале через API</label>':''}</fieldset>`:''}
-      <button class="primary">Собрать предпросмотр</button><p class="formIssue" role="status"></p></form>`);
+      ${!configured&&provider!=='bank'?`<label>Источник<select name="mode"><option value="demo">Демо · синтетические данные</option><option value="live" ${needsKey?'selected':''} ${localKeys?'':'disabled'}>${localKeys?'Подключить тестовый API':'Ключи вводятся на localhost'}</option></select></label>
+      <fieldset class="toolSecrets" ${needsKey?'':'hidden disabled'}><legend>Доступ к API</legend>${authFields(provider)}${provider==='custom'?'<label class="toolCheck"><input type="checkbox" name="approveOrigin" required> Разрешаю чтение с указанного адреса и передачу ему введённого токена</label>':''}${provider==='yclients'?'<label class="toolCheck"><input type="checkbox" name="moves"> Разрешить перенос записей в этом тестовом филиале через API</label>':''}</fieldset>`:''}
+      <button class="primary">${agent?'Подключить и поручить агенту':'Собрать предпросмотр'}</button><p class="formIssue" role="status"></p></form>`);
   }
   function panelHTML(p,installed){
     const groups=new Map();
@@ -54,7 +55,7 @@ export function instrumentUI({api,e,button,badge,modal,closeModal,nav}){
       if(!groups.has(k))groups.set(k,[]);groups.get(k).push(row);
     }
     const fieldValue=(r,f)=>e(f.type==='datetime'?dateText(r.cells[f.key]):r.cells[f.key]||'—');
-    const move=r=>p.control&&installed?`<button class="btn" data-action="toolMove" data-resource="${e(p.resource)}" data-value="${e(r.id)}">${e(p.control)}</button>`:'';
+    const move=r=>p.control&&installed?`<button class="btn" data-action="toolMove" data-panel="${e(p.panelIndex)}" data-resource="${e(p.resource)}" data-value="${e(r.id)}">${e(p.control)}</button>`:'';
     const when=p.fields.find(f=>['date','datetime'].includes(f.type));
     const caption=p.fields.find(f=>f.type==='text'&&f.key!==p.group&&!['id','status','currency'].includes(f.key));
     function record(r){
@@ -66,7 +67,23 @@ export function instrumentUI({api,e,button,badge,modal,closeModal,nav}){
     const grid=[...groups].map(([group,rows])=>`<section class="toolGroup">${group?`<h3>${e(group)} <small>${rows.length}</small></h3>`:''}${group&&p.groupTotals?.find(g=>g.group===group)?.totals?.length?'<small>'+e(p.metric)+' · '+p.groupTotals.find(g=>g.group===group).totals.map(t=>e(t.value+' '+t.unit)).join(' / ')+'</small>':''}${rows.map(record).join('')}</section>`).join('');
     const table=p.layout==='table'&&p.rows.length?`<div class="tableScroll"><table><thead><tr>${p.fields.map(f=>'<th scope="col">'+e(f.label)+'</th>').join('')}${p.control&&installed?'<th>Действие</th>':''}</tr></thead><tbody>
       ${p.rows.map(r=>`<tr>${p.fields.map(f=>`<td><span class="fieldLabel" aria-hidden="true">${e(f.label)}</span><span class="fieldValue">${fieldValue(r,f)}</span></td>`).join('')}${p.control&&installed?'<td>'+move(r)+'</td>':''}</tr>`).join('')}</tbody></table></div>`:'';
-    const data=table||grid;
+    let chart='';
+    if(p.layout==='bars'){
+      const series=new Map();
+      for(const group of p.groupTotals){
+        const values=p.metric?group.totals:[{unit:'зап.',value:group.count}];
+        for(const row of values){
+          if(!series.has(row.unit))series.set(row.unit,[]);
+          series.get(row.unit).push({label:group.group||'Без значения',value:row.value});
+        }
+      }
+      chart=[...series].map(([unit,rows])=>{
+        const largest=Math.max(1,...rows.map(row=>Math.abs(Number(row.value))||0));
+        return `<section class="viewChart"><h3>${e(p.metric||'Количество записей')}${unit?' · '+e(unit):''}</h3><ul>${rows.map(row=>
+          `<li><span>${e(row.label)}</span><b>${e(row.value)}</b><meter aria-label="${e(row.label)}" min="0" max="${largest}" value="${Math.abs(Number(row.value))||0}"></meter></li>`).join('')}</ul></section>`;
+      }).join('');
+    }
+    const data=chart?chart+'<details><summary>Посмотреть записи</summary>'+grid+'</details>':table||grid;
     return `<section class="toolPanel"><header><h2>${e(p.title)}</h2><span>${p.count} зап.</span></header>
       <div class="toolMeta">${e(({all:'Все даты',today:'Сегодня',tomorrow:'Завтра',week:'Ближайшие 7 дней',last7:'Последние 7 дней',last30:'Последние 30 дней',yesterday:'Вчера'})[p.period])}${p.group?' · По полю «'+e(p.groupLabel)+'»':''}${p.filter?' · '+e(p.filter.value):''}</div>
       ${p.totals.length?`<div class="toolTotals">${p.totals.map(t=>`<div><small>${e(p.metric)} · ${p.metricOp==='mean'?'среднее':'итого'}</small><strong>${e(t.value)} ${e(t.unit)}</strong></div>`).join('')}</div>`:''}
@@ -78,11 +95,13 @@ export function instrumentUI({api,e,button,badge,modal,closeModal,nav}){
     ${result.notes.map(s=>'<p class="analysisNote">'+e(s)+'</p>').join('')}${result.panels.map(p=>panelHTML(p,installed)).join('')}`;
   function screen(){
     if(current.error)return title('Экран недоступен',current.error,button('instruments','К подключениям','plug','btn'));
+    const prompt=`<form id="instrumentInstruction" class="viewInstruction"><label for="viewInstruction">Поручить изменение агенту</label><div><input id="viewInstruction" name="brief" required maxlength="1000" placeholder="Например, сгруппируй по статусу вместо мастера"><button class="primary">Изменить экран</button></div><p class="formIssue" role="status"></p></form>`;
     return title(current.title,current.brief,button('toolEdit','Изменить запрос','edit','btn'))+
-      '<div class="toolBar">'+button('instruments','Все инструменты','layers','textBtn')+button('instrument','Обновить','repeat','btn',current.id)+'</div>'+output(current,true);
+      '<div class="toolBar">'+button('instruments','Все инструменты','layers','textBtn')+button('instrument','Обновить','repeat','btn',current.id)+'</div><p class="toolMeta">'+e(current.planner)+' · версия '+e(current.revision??1)+'</p>'+prompt+output(current,true);
   }
   async function act(a,v,el){
     if(a==='toolSetup'){
+      if(el.dataset.agent==='true'){setup(v,el.dataset.brief||'','','',true);return;}
       index=await call('list');
       const linked=index.connections.filter(c=>c.provider===v&&c.connected);
       if(!linked.length){setup(v,el.dataset.brief||'');return;}
@@ -109,8 +128,8 @@ export function instrumentUI({api,e,button,badge,modal,closeModal,nav}){
     }
     if(a==='toolSave'){const view=await call('save',{proposalId:proposal});nav('instrument',view.id);}
     if(a==='toolMove'){
-      const p=current.panels.find(p=>p.resource===el.dataset.resource),row=p.rows.find(r=>r.id===v);
-      chosen={viewId:current.id,resource:p.resource,rowId:row.id,stamp:row.stamp};
+      const p=current.panels[Number(el.dataset.panel)],row=p.rows.find(r=>r.id===v);
+      chosen={viewId:current.id,panelIndex:p.panelIndex,resource:p.resource,rowId:row.id,stamp:row.stamp};
       modal('Перенос записи',`<form id="instrumentMove"><label>Новые дата и время<input type="datetime-local" name="to" required></label><button class="primary">Проверить время</button><p class="formIssue" role="alert"></p></form>`);
     }
     if(a==='toolConfirmMove'){await call('action-confirm',{proposalId:v});nav('instrument',current.id);}
@@ -119,6 +138,7 @@ export function instrumentUI({api,e,button,badge,modal,closeModal,nav}){
     const status=f.querySelector('.formIssue'),submit=f.querySelector('button.primary');
     submit.disabled=true;status.textContent='Проверяем…';
     try{
+      if(f.id==='instrumentInstruction'){await send(data.get('brief'),undefined,current.id);return;}
       const auth=()=>({account:data.get('account'),partner:data.get('partner'),key:data.get('key')||''});
       if(f.id==='instrumentKey'){await call('reconnect',{connectionId:f.dataset.id,credentials:auth()});nav('instruments');}
       if(f.id==='instrumentPlan'){
@@ -128,7 +148,8 @@ export function instrumentUI({api,e,button,badge,modal,closeModal,nav}){
           try{spec=JSON.parse(await file.text());}catch{throw Error('Нужен корректный файл JSON.');}
         }
         formState.brief=data.get('brief');
-        const result=await call('preview',{...formState,spec,mode:data.get('mode')||'demo',approvedOrigin:data.has('approveOrigin')?f.dataset.origin:undefined,credentials:auth(),allowMoves:data.has('moves')});
+        const result=await call(formState.agent?'connect-and-create':'preview',{...formState,spec,mode:data.get('mode')||'demo',approvedOrigin:data.has('approveOrigin')?f.dataset.origin:undefined,credentials:auth(),allowMoves:data.has('moves')});
+        if(formState.agent){nav('instrument',result.id);return;}
         proposal=result.proposalId;formState.connectionId=result.connectionId;
         modal('Предпросмотр · '+result.result.title,`<div class="toolPreview">${output(result.result,false)}</div><div class="actions">${button('toolSave','Сохранить экран','check','primary')}${button('toolRevise','Уточнить запрос','edit','btn')}</div>`);
       }
@@ -162,5 +183,5 @@ export function instrumentUI({api,e,button,badge,modal,closeModal,nav}){
       }).catch(()=>{element.textContent='Снимок недоступен в этом браузере или истёк. Повторите запрос для свежих данных.';});
     }
   }
-  return {load,catalog,screen,act,submit,hydrate};
+  return {load,catalog,screen,act,submit,hydrate,savedViews:()=>index.views};
 }

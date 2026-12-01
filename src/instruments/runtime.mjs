@@ -1,3 +1,4 @@
+import {interpretViewTask,amendBrief} from './view-agent.mjs';
 import {randomUUID,createHash} from 'node:crypto';
 import {requireThat} from '../../bank.mjs';
 import {openAPIContract,providers} from './contracts.mjs';
@@ -54,8 +55,8 @@ export function instrumentRuntime(db){
       const groupKey=row=>p.groupDay?String(row[p.groupBy]??'').slice(0,10):String(row[p.groupBy]??'');
       const groups=new Map();
       if(p.groupBy)for(const row of rows){const key=groupKey(row);if(!groups.has(key))groups.set(key,[]);groups.get(key).push(row);}
-      const groupTotals=[...groups].map(([group,items])=>({group,totals:aggregate(items,r,p)}));
-      panels.push({metricOp:p.metricOp??'sum',groupTotals,resource:r.id,title:r.title,path:r.path,fields:p.columns.map(k=>r.fields.find(f=>f.key===k)),group:p.groupBy,
+      const groupTotals=[...groups].map(([group,items])=>({group,count:items.length,totals:aggregate(items,r,p)}));
+      panels.push({panelIndex:panels.length,metricOp:p.metricOp??'sum',groupTotals,resource:r.id,title:r.title,path:r.path,fields:p.columns.map(k=>r.fields.find(f=>f.key===k)),group:p.groupBy,
         groupLabel:r.fields.find(f=>f.key===p.groupBy)?.label,layout:p.layout,period:p.period,filter:p.filter,count:rows.length,
         metric:r.fields.find(f=>f.key===p.sum)?.label,totals:aggregate(rows,r,p),control:p.control?r.control.label:null,
         rows:rows.map(row=>({id:String(row.id),group:p.groupBy?groupKey(row):null,
@@ -63,7 +64,7 @@ export function instrumentRuntime(db){
     }
     return {title:plan.title,provider:c.contract.name,mode:c.mode,day,brief:plan.brief,planner:plan.planner,notes:plan.notes,panels,at:new Date().toISOString()};
   }
-  async function prepare(owner,b,ctx,local){
+  async function prepare(owner,b,ctx,local,agent=false){
     requireThat(['demo','live'].includes(b.mode)||b.connectionId||b.viewId,'Выберите режим.');
     const old=b.viewId?read(owner,'view',b.viewId):null;
     let c;
@@ -82,7 +83,7 @@ export function instrumentRuntime(db){
       }
 
     }
-    const plan=await makePlan(c.contract,b.brief,scope(c));
+    const plan=await makePlan(c.contract,b.brief,scope(c),{agent,previousPlan:old?.plan,instruction:b.instruction});
     plan.brief=b.brief;
     if(!old&&!b.connectionId&&c.mode==='live')vault.set(owner+'/'+c.id,credentials(c.provider,b.credentials));
     let result;
@@ -92,8 +93,8 @@ export function instrumentRuntime(db){
     return {proposalId:proposal.id,connectionId:c.id,result};
   }
   async function actionRow(owner,c,v,b,ctx){
-    const p=v.plan.panels.find(p=>p.resource===b.resource&&p.control==='reschedule');
-    requireThat(p&&c.provider==='yclients'&&(c.mode==='demo'||c.allowMoves),'Этот экран не разрешает перенос.',403);
+    const p=b.panelIndex==null?v.plan.panels.find(p=>p.resource===b.resource&&p.control==='reschedule'):v.plan.panels[b.panelIndex];
+    requireThat(p&&p.resource===b.resource&&p.control==='reschedule'&&c.provider==='yclients'&&(c.mode==='demo'||c.allowMoves),'Этот экран не разрешает перенос.',403);
     const r=c.contract.resources.find(x=>x.id===p.resource);
     const rows=await readResource(c,r,p,authFor(owner,c),ctx);
     const row=selectRows(rows,r,p,clockDay(c)).find(x=>String(x.id)===b.rowId);
@@ -105,7 +106,65 @@ export function instrumentRuntime(db){
     }
     return row;
   }
-  return async function route(path,b,owner,ctx,local){
+  function publish(owner,proposalId,local){
+      const p=timely(owner,'plan',proposalId);
+      const c=connection(owner,p.connectionId,local);
+      const prior=get.get(owner,'view',p.viewId);
+      const current=prior?JSON.parse(prior.body):null;
+      if(current?.proposalId===p.id)return summary(current);
+      requireThat((current?.revision??0)===p.baseRevision,'Экран уже изменился. Подготовьте новую версию.',409);
+      return summary(write(owner,'view',{id:p.viewId,connectionId:c.id,providerName:c.contract.name,mode:c.mode,proposalId:p.id,revision:p.baseRevision+1,plan:p.plan}));
+  }
+  function installForChat(owner,id,preview,local,prior){
+    db.exec('BEGIN IMMEDIATE');
+    try{
+      const cached=get.get(owner,'chat-install',id);
+      if(cached){db.exec('COMMIT');return JSON.parse(cached.body).reply;}
+      const saved=publish(owner,preview.proposalId,local);
+      const reply={content:(prior?'Обновил экран':'Создал экран')+' «'+saved.title+'».',
+        card:{kind:'installedInstrument',id:saved.id,revision:saved.revision,title:saved.title,mode:saved.mode,
+          planner:preview.result.planner,steps:['Нашёл источник '+saved.providerName,...(read(owner,'plan',preview.proposalId).plan.inspected??preview.result.panels.map(p=>p.path)).map(path=>'Прочитал схему '+path),'Составил описание экрана',...preview.result.panels.map(p=>'Проверил GET '+p.path+' · '+p.count+' зап.'),'Сохранил версию '+saved.revision]}};
+      write(owner,'chat-install',{id,reply});db.exec('COMMIT');return reply;
+    }catch(err){db.exec('ROLLBACK');throw err;}
+  }
+  async function route(path,b,owner,ctx,local){
+    if(path==='agent-turn'){
+      const id=b.requestKey;
+      const receipt=get.get(owner,'chat-install',id);
+      if(receipt)return JSON.parse(receipt.body).reply;
+      const previousId=b.previous?.kind==='installedInstrument'?b.previous.id:null;
+      const previousRow=previousId&&get.get(owner,'view',previousId);
+      const focused=b.screenId?read(owner,'view',b.screenId):null;
+      const discovery={connections:list(owner,'connection'),views:list(owner,'view'),previous:previousRow?JSON.parse(previousRow.body):null,focused};
+      const follow=b.previous?.kind==='chooseInstrument'&&b.text.length<=140;
+      const matches=follow?b.previous.choices.filter(x=>x.label.toLowerCase()===b.text.trim().toLowerCase()||(x.provider&&x.provider===instrumentIntent(b.text))):[];
+      const picked=matches.length===1?matches[0]:null;
+      const responseToSource=b.previous?.kind==='awaitViewBrief'&&!/^(?:почему|объясни|отмена|переведи|оплати|повтори платёж)/iu.test(b.text);
+      const brief=picked?b.previous.brief:responseToSource?'Создай экран '+(providers[b.previous.provider]?.name??'Свой API')+' · '+b.text:b.text;
+      const intro=instrumentIntent(b.text);
+      if(!focused&&!responseToSource&&intro&&!/экран|дашборд|график|покаж|расписани|по мастерам|по дням|сводк|screen|show|view|dashboard|schedule|chart|see /iu.test(b.text)&&/подключ|использу|пользу|у нас|we use|connect/i.test(b.text))
+        return {content:'Что должен показывать ваш экран '+(providers[intro]?.name??'API')+'? Опишите своими словами период, показатели и нужные действия.',card:{kind:'awaitViewBrief',provider:intro}};
+      const task=picked?(picked.connectionId?{op:'create',connectionId:picked.connectionId}:picked.provider==='custom'?{setup:'custom'}:{op:'create',provider:picked.provider,mode:'demo'}):await interpretViewTask(brief,discovery);
+      if(!task&&focused)return {content:'Уточните, как изменить этот экран, например: «Сгруппируй по статусу».',card:{kind:'instrumentList'}};
+      if(!task)return route('chat-read',{text:b.text,previous:b.previous?.kind==='instrumentAnswer'?b.previous.id:null},owner,ctx,local);
+      if(task.setup)return {content:'Для нового API нужны описание или данные доступа. После подключения я соберу экран по вашему запросу.',card:{kind:'instrumentSetup',provider:task.setup,brief,agent:true}};
+      if(task.question){
+        const choices=task.choices.map(c=>({label:c.contract.name+(c.account?' · '+c.account:'')+' · '+(c.mode==='demo'?'демо':'API'),connectionId:c.id}));
+        if(!choices.length)for(const [provider,c] of Object.entries(providers))choices.push({label:c.name,provider});
+        choices.push({label:'Свой API',provider:'custom'});
+        return {content:task.question,card:{kind:'chooseInstrument',brief,choices}};
+      }
+      try{
+        const prior=task.viewId?read(owner,'view',task.viewId):null;
+        const request=prior?amendBrief(prior.plan.brief,brief):brief;
+        const preview=await prepare(owner,{...task,brief:request,instruction:brief},ctx,local,true);
+        const plan=read(owner,'plan',preview.proposalId);
+        if(prior&&prior.revision!==plan.baseRevision)throw Object.assign(new Error('Экран изменился одновременно. Повторите уточнение.'),{status:409});
+        return installForChat(owner,id,preview,local,prior);
+      }catch(err){
+        return {content:err.status?err.message:'Не удалось собрать экран. Попробуйте уточнить источник и задачу.',card:{kind:'instrumentList'}};
+      }
+    }
     if(path==='chat-read'){
       const text=b.text,lower=text.toLowerCase();
       if(!/(?:сколько|какие|покажи|какая|кто|когда|что|how many|show|total|завтра|сегодня|итог)/iu.test(text)||
@@ -143,6 +202,7 @@ export function instrumentRuntime(db){
       return a.result;
     }
     if(path==='list')return {views:list(owner,'view').map(summary),connections:list(owner,'connection').map(c=>({id:c.id,name:c.contract.name,provider:c.provider,mode:c.mode,account:c.account,origin:c.contract.origin,connected:c.mode==='demo'||!!authFor(owner,c)}))};
+    if(path==='connect-and-create'){const p=await prepare(owner,b,ctx,local,true);return publish(owner,p.proposalId,local);}
     if(path==='preview')return prepare(owner,b,ctx,local);
     if(path==='preview-answer'){
       const a=timely(owner,'answer',b.id);
@@ -151,13 +211,7 @@ export function instrumentRuntime(db){
       return {proposalId:proposal.id,result:a.result};
     }
     if(path==='save'){
-      const p=timely(owner,'plan',b.proposalId);
-      const c=connection(owner,p.connectionId,local);
-      const prior=get.get(owner,'view',p.viewId);
-      const current=prior?JSON.parse(prior.body):null;
-      if(current?.proposalId===p.id)return summary(current);
-      requireThat((current?.revision??0)===p.baseRevision,'Экран уже изменился. Подготовьте новую версию.',409);
-      return summary(write(owner,'view',{id:p.viewId,connectionId:c.id,providerName:c.contract.name,mode:c.mode,proposalId:p.id,revision:p.baseRevision+1,plan:p.plan}));
+      return publish(owner,b.proposalId,local);
     }
     if(path==='reconnect'){
       const c=connection(owner,b.connectionId,local);
@@ -169,13 +223,13 @@ export function instrumentRuntime(db){
     if(path==='forget-key'){const c=connection(owner,b.connectionId,local);vault.delete(owner+'/'+c.id);return {ok:true};}
     if(path==='read'){
       const v=read(owner,'view',b.id),c=connection(owner,v.connectionId,local);
-      return {...await render(owner,c,v.plan,ctx),id:v.id,connectionId:c.id};
+      return {...await render(owner,c,v.plan,ctx),id:v.id,connectionId:c.id,revision:v.revision};
     }
     if(path==='action-preview'){
       const v=read(owner,'view',b.viewId),c=connection(owner,v.connectionId,local);
       const row=await actionRow(owner,c,v,b,ctx);
       if(c.mode==='live')await availableSlot(authFor(owner,c),row,b.to);
-      const p=putTimed(owner,'move',{id:randomUUID(),viewId:v.id,version:v.revision,resource:b.resource,rowId:b.rowId,stamp:b.stamp,to:b.to,from:row.time,status:'ready'});
+      const p=putTimed(owner,'move',{id:randomUUID(),viewId:v.id,version:v.revision,resource:b.resource,panelIndex:b.panelIndex,rowId:b.rowId,stamp:b.stamp,to:b.to,from:row.time,status:'ready'});
       return {id:p.id,from:p.from,to:p.to,staff:row.staff,service:row.service,mode:c.mode};
     }
     if(path==='action-confirm'){
@@ -203,5 +257,6 @@ export function instrumentRuntime(db){
       return {ok:true,to:p.to};
     }
     requireThat(false,'Операция инструмента не найдена.',404);
-  };
+  }
+  return route;
 }

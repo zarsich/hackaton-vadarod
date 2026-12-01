@@ -10,6 +10,7 @@ import {openAPIContract,providers} from '../src/instruments/contracts.mjs';
 import {validatePlan,localPlan} from '../src/instruments/planner.mjs';
 import {clockDay} from '../src/instruments/providers.mjs';
 
+process.env.SALDO_INSTRUMENT_MODEL='off';
 const stock=JSON.parse(readFileSync(new URL('../public/examples/stock-api.json',import.meta.url)));
 async function setup(t,db=':memory:'){
   const server=makeServer(db);await new Promise(r=>server.listen(0,'127.0.0.1',r));
@@ -36,7 +37,7 @@ async function install(b,config){
 test('Chat discovers YCLIENTS; generated screens share booking operations and reject stale moves',async t=>{
   const {browser}=await setup(t),b=browser();
   const chat=await b.send('chat',{text:'Мы используем YCLIENTS, покажи записи на сегодня по мастерам с переносом',requestId:randomUUID()});
-  assert.equal(chat.messages.at(-1).card.provider,'yclients');
+  assert.equal(chat.messages.at(-1).card.kind,'installedInstrument');
   const current=await install(b,{provider:'yclients',mode:'demo',brief:chat.messages[0].content});
   const panel=current.result.panels[0];assert.equal(panel.group,'staff');assert.equal(panel.count,3);assert.ok(panel.control);
   const tomorrow=await install(b,{connectionId:current.connectionId,brief:'Покажи расписание на завтра'});
@@ -206,4 +207,94 @@ test('Payment view averages by currency and day, using a trailing period for his
   const p=v.result.panels[0];
   assert.equal(p.metricOp,'mean');assert.equal(p.period,'last7');
   assert.equal(p.count,2);assert.equal(p.groupTotals[0].group,'2026-12-01');assert.equal(p.groupTotals[0].totals[0].value,'2850.00');
+});
+
+test('Agent installs from a single chat turn, revises the same screen, and replay leaves one revision',async t=>{
+  const {browser}=await setup(t),b=browser();
+  const requestId=randomUUID(),text='Создай экран YCLIENTS на сегодня по мастерам с переносом. Назови «Смена»';
+  const chat=await b.send('chat',{text,requestId});
+  const first=chat.messages.at(-1).card;
+  assert.equal(first.kind,'installedInstrument');assert.equal(first.title,'Смена');assert.equal(first.revision,1);
+  assert.equal((await b.api('read',{id:first.id})).panels[0].count,3);
+  assert.equal((await b.send('chat',{text,requestId})).messages.at(-1).card.id,first.id);
+  const edit={text:'Сделай диаграмму на завтра по статусу',sessionId:chat.id,requestId:randomUUID()};
+  const reply=await b.send('chat',edit);const second=reply.messages.at(-1).card;
+  assert.equal(second.id,first.id);assert.equal(second.revision,2);
+  const screen=await b.api('read',{id:first.id});
+  assert.equal(screen.panels[0].period,'tomorrow');assert.equal(screen.panels[0].count,1);
+  assert.equal(screen.panels[0].layout,'bars');assert.equal(screen.panels[0].group,'status');
+  assert.equal((await b.send('chat',edit)).messages.at(-1).card.revision,2);
+  assert.equal((await b.api('list')).views.length,1);assert.equal((await browser().api('list')).views.length,0);
+});
+
+test('Chat agent discovers an imported API by name, publishes from its schema and asks on ambiguity',async t=>{
+  const b=(await setup(t)).browser();
+  await b.api('preview',{provider:'custom',spec:stock,mode:'demo',brief:'Материалы'});
+  const s=await b.send('chat',{text:'Построй график «Склад мастерской» по зонам и общее количество',requestId:randomUUID()});
+  const v=s.messages.at(-1).card;assert.equal(v.kind,'installedInstrument');
+  const p=(await b.api('read',{id:v.id})).panels[0];assert.equal(p.path,'/stock');assert.equal(p.layout,'bars');assert.equal(p.totals[0].value,'57');
+  const req={text:'Создай экран ЮKassa из моего реального аккаунта',requestId:randomUUID()};
+  assert.equal((await b.send('chat',req)).messages.at(-1).card.kind,'instrumentSetup');
+  assert.equal((await b.api('list')).views.length,1);
+});
+
+test('Agent uses the configured model to inspect a contract then publish its own field projection',async t=>{
+  const b=(await setup(t)).browser(),model=process.env.SALDO_INSTRUMENT_MODEL,original=globalThis.fetch;
+  process.env.SALDO_INSTRUMENT_MODEL='test';
+  const actions=[];
+  t.after(()=>{globalThis.fetch=original;if(model===undefined)delete process.env.SALDO_INSTRUMENT_MODEL;else process.env.SALDO_INSTRUMENT_MODEL=model;});
+  globalThis.fetch=async(url,opt)=>{
+    if(!String(url).startsWith('http://127.0.0.1:11434'))return original(url,opt);
+    const payload=JSON.parse(opt.body);assert.ok(!opt.body.includes('B-101'));
+    if(payload.format.properties.tool){
+      actions.push('describe_operations');
+      return Response.json({message:{content:JSON.stringify({tool:'describe_operations',operations:['bookings']})}});
+    }
+    actions.push('design');
+    return Response.json({message:{content:JSON.stringify({title:'Дежурный администратор',panels:[{resource:'bookings',columns:['service','staff'],groupBy:null,period:'today',layout:'table',sum:null,filter:null}]})}});
+  };
+  const chat=await b.send('chat',{text:'Собери мне экран YCLIENTS для администратора',requestId:randomUUID()});
+  const card=chat.messages.at(-1).card;
+  assert.equal(card.title,'Дежурный администратор');assert.match(card.planner,/модель/);
+  assert.deepEqual(actions,['describe_operations','design']);
+  const screen=await b.api('read',{id:card.id});
+  assert.deepEqual(screen.panels[0].fields.map(f=>f.key),['service','staff']);
+});
+
+test('Configured cloud designer only receives opaque field handles and UI concepts',async t=>{
+  const b=(await setup(t)).browser(),original=globalThis.fetch;
+  const keys=['SALDO_INSTRUMENT_MODEL','DEEPSEEK_API_KEY','SALDO_ALLOW_REMOTE_MODEL','SALDO_PROVIDER'];
+  const old=keys.map(k=>process.env[k]);delete process.env.SALDO_INSTRUMENT_MODEL;
+  Object.assign(process.env,{SALDO_PROVIDER:'deepseek',SALDO_ALLOW_REMOTE_MODEL:'1',DEEPSEEK_API_KEY:'synthetic-test'});
+  t.after(()=>{globalThis.fetch=original;keys.forEach((k,i)=>{if(old[i]===undefined)delete process.env[k];else process.env[k]=old[i];});});
+  globalThis.fetch=async(url,opt)=>{
+    if(!String(url).startsWith('https://api.deepseek.com'))return original(url,opt);
+    assert.ok(!/секретная студия|Мастер А|B-101|\/records\/|YCLIENTS/i.test(opt.body));
+    const input=JSON.parse(opt.body);
+    const inspect=input.messages[0].content.includes('describe_operations');
+    return Response.json({choices:[{message:{content:JSON.stringify(inspect?{tool:'describe_operations',operations:['R0']}:
+      {title:'Read',panels:[{resource:'R0',columns:['F0_0','F0_1'],groupBy:'F0_1',period:'today',layout:'groups',sum:null,filter:null}]})}}]});
+  };
+  const s=await b.send('chat',{text:'Собери экран YCLIENTS на сегодня по мастерам. Назови «Секретная студия»',requestId:randomUUID()});
+  const card=s.messages.at(-1).card;assert.match(card.planner,/DeepSeek/);assert.equal(card.title,'Секретная студия');
+});
+
+test('Agent asks for the missing source and carries the original brief across the reply',async t=>{
+  const b=(await setup(t)).browser();
+  let s=await b.send('chat',{text:'Собери график на сегодня',requestId:randomUUID()});
+  assert.equal(s.messages.at(-1).card.kind,'chooseInstrument');
+  s=await b.send('chat',{sessionId:s.id,text:'Юкасса',requestId:randomUUID()});
+  assert.equal(s.messages.at(-1).card.kind,'installedInstrument');
+  const v=await b.api('read',{id:s.messages.at(-1).card.id});assert.equal(v.provider,'ЮKassa');assert.equal(v.panels[0].period,'today');
+  let fresh=await b.send('chat',{text:'Мы пользуемся YCLIENTS',requestId:randomUUID()});
+  assert.equal(fresh.messages.at(-1).card.kind,'awaitViewBrief');
+  fresh=await b.send('chat',{sessionId:fresh.id,text:'Расписание по мастерам на завтра',requestId:randomUUID()});
+  assert.equal(fresh.messages.at(-1).card.kind,'installedInstrument');
+});
+
+test('A requested composite screen can show a breakdown and the underlying ledger in the same view',async t=>{
+  const b=(await setup(t)).browser();
+  const s=await b.send('chat',{text:'Создай экран Юкасса: график оплат по статусам и ниже список платежей',requestId:randomUUID()});
+  const v=await b.api('read',{id:s.messages.at(-1).card.id});
+  assert.deepEqual(v.panels.map(p=>p.layout),['bars','table']);assert.equal(v.panels[0].resource,v.panels[1].resource);
 });

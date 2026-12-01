@@ -129,6 +129,7 @@ export function runAgent(ctx,session,input,expected,model) {
   if(model?.instrumentReply){
     if(session.pending?.kind==='payment')session.confirmFromCard=session.pending.id;
     const {content,card}=model.instrumentReply;
+    if(card.kind==='installedInstrument')return answer(content,card.steps.join(' → ')+'. Генератор: '+card.planner+'.',card);
     return answer(content,'Запрос выполнен в контексте подключений этого браузера. Источник, период и отбор доступны в результате.',card);
   }
   if(/^(?:почему|объясни|why)/iu.test(text)){

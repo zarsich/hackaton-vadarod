@@ -17,6 +17,7 @@ let voice=null;
 const analysisPrompts=['Сводка бизнеса','Дневной прогноз на неделю','Покажи регулярные платежи','Сравни сценарии','Покажи анализ расходов'];
 const phoneLayout=matchMedia('(max-width:800px), (pointer:coarse) and (max-width:950px)');
 const drafts=new Map();
+const viewThreads=new Map();
 let lastChat='',routeVersion=0;
 const draftKey=()=>client+'/'+(page==='chat'?session?.id:'new');
 const uuid=()=>globalThis.crypto?.randomUUID?.()||Date.now().toString(36)+Math.random().toString(36).slice(2);
@@ -24,8 +25,8 @@ async function api(path,body){
   const res=await fetch('/api/'+path,{method:body===undefined?'GET':'POST',headers:{'X-Client-Id':client,...(body===undefined?{}:{'Content-Type':'application/json'})},body:body===undefined?undefined:JSON.stringify(body)});
   const result=await res.json();if(!res.ok)throw Error(result.error||'Не удалось загрузить данные.');return result;
 }
-const toolsUI=instrumentUI({api,e,button,badge,modal,closeModal,nav});
-const reload=async()=>{ws=await api('workspace');};
+const toolsUI=instrumentUI({api,e,button,badge,modal,closeModal,nav,send});
+const reload=async()=>{const workspace=await api('workspace');const instruments=await api('instruments/list',{});ws={...workspace,screens:instruments.views};};
 function toast(text){const t=$('#toast');t.textContent=text;t.classList.add('show');clearTimeout(toast.timer);toast.timer=setTimeout(()=>t.classList.remove('show'),3500);}
 function modal(title,body){if(!$('#modal').open)lastFocus=document.activeElement;$('#modal').innerHTML=`<div class="modalHead"><h2>${e(title)}</h2>${iconBtn('close','Закрыть','x')}</div>${body}`;if(!$('#modal').open)$('#modal').showModal();}
 function closeModal(){if($('#modal').open)$('#modal').close();}
@@ -45,7 +46,7 @@ async function loadRoute(){
     const nextSession=next==='chat'?await api('sessions/'+encodeURIComponent(value)):null;
     const applyTools=['instrument','instruments'].includes(next)?await toolsUI.load(next,value):null;
     if(version!==routeVersion)return;
-    applyTools?.();
+    if(applyTools){applyTools();ws.screens=toolsUI.savedViews();}
     page=next;session=nextSession;
     if(session)lastChat=session.id;
     if(page==='home')lastChat='';
@@ -61,7 +62,7 @@ function prompts(){
   return [
     {icon:'repeat',tone:'rose',title:'Повторить платёж',desc:'По реквизитам из истории',text:'Повтори последний платёж '+p},
     {icon:'trend',tone:'mint',title:'Проверить прогноз',desc:'Хватит ли денег на месяц',text:'Хватит ли денег до конца декабря?'},
-    {icon:'users',tone:'peach',title:'Собрать команду',desc:'Создать таблицу сотрудников',text:'Создай представление для сотрудников'}
+    {icon:'layers',tone:'peach',title:'Поручить экран агенту',desc:'Расписание салона по мастерам',text:'Создай демо-экран YCLIENTS на сегодня по мастерам с переносом записи. Назови «Смена салона»'}
   ];
 }
 function totals(){
@@ -81,6 +82,7 @@ function sidebar(){
  $('#sidebar').innerHTML=`<div class="brandRow"><button class="brand" data-action="home"><img src="/icon.svg" alt=""><b>saldo<span>.</span></b></button>${iconBtn('closeMenu','Закрыть меню','x')}</div>
  <button class="newChat" data-action="new">${I('plus',18)} Новый чат</button>
  <div class="navLabel">Рабочее пространство</div><nav>${links.map(([p,i,t])=>button(p,t,i,'navItem '+(active===p?'on':''))).join('')}</nav>
+ ${ws.screens?.length?`<div class="screenNav"><span class="navLabel">Мои экраны</span>${ws.screens.slice(-5).reverse().map(v=>button('instrument',v.title,'layers','historyItem',v.id)).join('')}</div>`:''}
  <div class="historyLabel"><span class="navLabel">История чатов</span>${ws.sessions.length?iconBtn('history','Все чаты','list'):''}</div>
  <div class="historyList">${ws.sessions.length?ws.sessions.slice(0,15).map(s=>button('chat',s.title,'chat','historyItem '+(session?.id===s.id?'on':''),s.id)).join(''):'<p>Здесь появятся ваши диалоги</p>'}</div>
  <div class="sideBottom">${button('audit','Журнал действий','clock','navItem '+(active==='audit'?'on':''))}
@@ -146,9 +148,12 @@ function riskSummary(risk,row,pending){
 }
 function card(c){
  if(!c)return '';
+ if(c.kind==='installedInstrument')return `<div class="result"><div class="resultTitle">${badge('layers','mint')}<b>${e(c.title)}</b></div><p>${e(c.planner)} · ${c.mode==='demo'?'Демо API':'Подключённый API'} · версия ${e(c.revision)}</p>${button('instrument','Открыть экран','grid','primary',c.id)}<details><summary>Как агент собрал экран</summary>${c.steps.map(s=>'<p>'+e(s)+'</p>').join('')}</details></div>`;
+ if(c.kind==='awaitViewBrief')return '';
+ if(c.kind==='chooseInstrument')return '<div class="choices">'+c.choices.map(x=>button('analyze',x.label,'plug','choice',x.label)).join('')+'</div>';
  if(c.kind==='instrumentAnswer')return `<div class="instrumentAnswer" data-answer="${e(c.id)}" data-explain="${c.explain===true}">Загружаем результат API…</div>`;
  if(c.kind==='instrumentList')return button('instruments','Открыть инструменты','layers','btn');
- if(c.kind==='instrumentSetup')return `<div class="result"><button class="primary" data-action="toolSetup" data-value="${e(c.provider)}" data-brief="${e(c.brief)}">Настроить и посмотреть экран</button></div>`;
+ if(c.kind==='instrumentSetup')return `<div class="result"><button class="primary" data-action="toolSetup" data-agent="${c.agent===true}" data-value="${e(c.provider)}" data-brief="${e(c.brief)}">Настроить и посмотреть экран</button></div>`;
  if(c.kind==='openView')return button('view','Открыть представление','grid','btn',c.id);
  const pending=session?.pending?.id===c.id;
  if(c.kind==='businessReport'||c.kind==='businessQuery'){
@@ -309,21 +314,25 @@ function scrollChat(){requestAnimationFrame(()=>{
  const area=phoneLayout.matches?$('#content'):document.scrollingElement;
  if(area)area.scrollTop=area.scrollHeight;
 });}
-async function send(text,expected){
+async function send(text,expected,screenId){
  if(busy||!text.trim())return;
- const prevId=page==='chat'?session.id:null;
+ const prevId=page==='chat'?session.id:screenId?viewThreads.get(screenId)??null:null;
  const key=draftKey();
  const requestId=failedSend?.text===text&&failedSend?.sessionId===prevId?failedSend.id:uuid();
   busy=true;draftInput=text;voice?.cancel();closeModal();switchMenu(false);
   const sendButton=$('.send');if(sendButton)sendButton.disabled=true;
   const voiceButton=$('#voiceButton');if(voiceButton)voiceButton.disabled=true;
+ const feedback=document.createElement('p');feedback.className='agentWorking';feedback.setAttribute('role','status');
+ feedback.textContent='Агент выполняет запрос…';($('#composer')??$('#content')).prepend(feedback);
  document.body.classList.add('sending');
  try{
-   const next=await api('chat',{text,sessionId:prevId,requestId,expected});
+   const next=await api('chat',{text,sessionId:prevId,requestId,expected,screenId});
    await reload();failedSend=null;drafts.delete(key);lastChat=next.id;session=next;draftInput='';page='chat';history.replaceState(null,'','#chat/'+next.id);
    render();scrollChat();
+   const card=next.messages.at(-1)?.card;
+   if(card?.kind==='installedInstrument'){viewThreads.set(card.id,next.id);nav('instrument',card.id);}
  }catch(err){failedSend={text,sessionId:prevId,id:requestId};toast(err.message);if($('#ask')){$('#ask').value=text;drafts.set(key,text);resizeComposer();}}
- finally{busy=false;document.body.classList.remove('sending');if($('.send'))$('.send').disabled=false;if($('#voiceButton'))$('#voiceButton').disabled=false;if($('.thinking'))$('.thinking').remove();}
+ finally{feedback.remove();busy=false;document.body.classList.remove('sending');if($('.send'))$('.send').disabled=false;if($('#voiceButton'))$('#voiceButton').disabled=false;if($('.thinking'))$('.thinking').remove();}
 }
 function viewForm(){modal('Новое представление',`<form id="viewForm"><label>Название<input name="title" maxlength="70" required placeholder="Например, закупки"></label><label>Колонки через запятую<textarea name="columns" required placeholder="Поставщик, Сумма, Статус"></textarea></label><label>Вид<select name="layout"><option value="table">Таблица</option><option value="board">Доска</option><option value="agenda">Календарь</option></select></label><label hidden>Колонка группировки<input name="group" maxlength="48" placeholder="Например, Статус или Срок"></label><div class="actions"><button class="primary">Создать представление</button></div></form>`);}
 function rowForm(rowId=''){
@@ -404,7 +413,7 @@ async function compareRisk(form,data){
 document.addEventListener('submit',async ev=>{
  ev.preventDefault();const f=ev.target,data=new FormData(f);
  try{
-    if(['instrumentPlan','instrumentKey','instrumentMove'].includes(f.id)){await toolsUI.submit(f,data);return;}
+    if(['instrumentPlan','instrumentKey','instrumentMove','instrumentInstruction'].includes(f.id)){await toolsUI.submit(f,data);return;}
     if(f.id==='composer'){await send($('#ask').value,session?.confirmFromCard===session?.pending?.id?undefined:session?.pending?.id);return;}
     if(f.matches('.riskCompareForm')){await compareRisk(f,data);return;}
    if(f.id==='sourceFile'){

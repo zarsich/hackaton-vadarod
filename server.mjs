@@ -84,7 +84,7 @@ export function makeServer(dbPath=process.env.SALDO_DB||resolve(base,'.runtime/s
       }};
       if(url.pathname.startsWith('/api/instruments/')){
         const op=url.pathname.slice('/api/instruments/'.length);
-        requireThat(op!=='chat-read','Используйте чат.',404);
+        requireThat(!['chat-read','agent-turn'].includes(op),'Используйте чат.',404);
         return send(200,await instruments(op,body,owner,toolContext,localAccess(req)));
       }
       if(url.pathname==='/api/chat'&&typeof body.text==='string')requireThat(!looksSecret(body.text),'Похоже на ключ доступа. Введите его через форму подключения инструмента.');
@@ -104,7 +104,7 @@ export function makeServer(dbPath=process.env.SALDO_DB||resolve(base,'.runtime/s
           let request=modelRequests.get(key);
           if(!request){
             const previous=existing?.messages.findLast(m=>m.role==='assistant')?.card;
-            request=instruments('chat-read',{text:body.text,previous:previous?.kind==='instrumentAnswer'?previous.id:null},owner,toolContext,localAccess(req))
+            request=instruments('agent-turn',{text:body.text,previous,screenId:body.screenId,requestKey:JSON.stringify([body.sessionId??null,body.requestId])},owner,toolContext,localAccess(req))
               .then(reply=>reply?{instrumentReply:reply}:interpretIntent(body.text,client,existing,workspace));
             modelRequests.set(key,request);
           }
