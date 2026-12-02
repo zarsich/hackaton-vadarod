@@ -62,6 +62,29 @@ const localActions=['explain','ask','run','cancel','alternative','projection','c
 const expensesFollowup=(text,session)=>session?.messages.findLast(m=>m.role==='assistant'&&m.toolEvidence)?.toolEvidence.type==='expenses'&&
   /^(?:а|теперь|тогда)\s+(?:за|в)\s/u.test(text)&&Boolean(parseDateRange(text,asOf).dateFrom);
 
+// A noun after a lookup verb denotes a document. Only an action request opens payment intake.
+const lookupVerb=/^(?:(?:пожалуйста[, ]+)|(?:можешь|можно)\s+)?(?:покажи(?:те)?|показать|найди(?:те)?|выведи(?:те)?|какие|сколько)\s+(?:мне\s+)?/u;
+const historyNoun=/^(?:(?:были|все|всех|мои|моих|мой|последн[а-я]+|банковск[а-я]+)\s+)*(перевод(?:ы|ов|а)?|платеж(?:и|ей|а)?|операци(?:и|й|ю))(?=$|[\s,.?!№#])/u;
+const pluralHistoryNoun=/^(?:переводы|переводов|платежи|платежей|операции|операций)$/u;
+function historyRequest(s,session,client){
+  const fragment=s.replace(/^(?:(?:а|теперь|тогда|только)\s+)+/u,'').replace(/[?!.]+$/u,'').trim();
+  const subject=fragment.replace(lookupVerb,'').replace(/^(?:список|история|историю)\s+/u,'');
+  const noun=subject.match(historyNoun)?.[1];
+  if(noun&&(subject!==fragment||pluralHistoryNoun.test(noun)))return {list:pluralHistoryNoun.test(noun)};
+
+  const lookup=session.lastLookup;
+  if(lookup?.intent!=='search')return null;
+  const previous=session.messages.findLast(m=>m.role==='assistant');
+  if(!previous?.historyLookup&&previous?.card?.kind!=='found'&&previous?.card?.title!=='История операций')return null;
+  const date=parseDateRange(fragment,asOf);
+  const dateRefinement=/^(?:за |с |до |по |в |на |сегодня|вчера|позавчера|\d)/u.test(fragment)&&(date.dateFrom||date.dateTo||date.error);
+  const partyText=fragment.replace(/^(?:по|для|от|к|у)\s+/u,'');
+  const partyRefinement=matchParty(partyText,client.counterparties).some(p=>
+    partyText===norm(p.name)||partyText===p.unp||!partyText.includes(' '));
+  const accountRefinement=/^(?:по |на |со? )?счет(?:а|е|у)?\s+[•*№]?\s*(?:by[\da-z]+|\d{4,})$/u.test(fragment);
+  if(dateRefinement||partyRefinement||accountRefinement)return {list:lookup.list,previous:lookup};
+  return null;
+}
 function classify(s) {
   if (/почему|объясни|основани|why|explain/.test(s)) return 'why';
   if (/повтори|повторить|повторный|repeat/.test(s)) return 'repeat';
@@ -183,12 +206,13 @@ export function runAgent(ctx,session,input,expected,model) {
     session.businessEntry=null;session.businessDraft=null;session.businessNaming=false;
     return answer('Ввод отменён.','Изменения не сохранены.');
   }
+  const history=historyRequest(s,session,client);
   const previous=session.financialScenario;
   const retry=retryRequest.test(s);
   const conversation=conversationIntent(s);
-  const localPlan=localReadPlan(s,conversation);
-  const businessTask=!retry&&!localPlan&&businessCommand(text,state,session);
-  const localIntent=classify(s);
+  const localPlan=!history&&localReadPlan(s,conversation);
+  const businessTask=!history&&!retry&&!localPlan&&businessCommand(text,state,session);
+  const localIntent=history?'search':classify(s);
   const patch=parseScenarioLanguage(s,{asOf,previous});
   const relatedConfirmation=pending&&String(ctx.confirmationTarget??'')===String(pending.id);
   const returnToFinance=/^(?:вернемся|вернись|вернуться)\s+к\s+(?:покупк|расчет|сценар)/u.test(s)&&session.financialReturn;
@@ -196,7 +220,7 @@ export function runAgent(ctx,session,input,expected,model) {
   const crmTurn=crmRequest.test(s)?{action:'run',scenario:{goal:'Сценарная выручка CRM',intent:'liquidity',
     currency:'BYN',date:asOf,endDate:patch.date>monthEnd(asOf)?patch.date:monthEnd(asOf),crmScenarioDate:patch.date,
     accountStrategy:'all',query:'compare'}}:null;
-  const turn=crmTurn??(businessTask||relatedConfirmation&&(yes.test(s)||no.test(s)) ? null
+  const turn=history?(previous?{action:'clear'}:null):crmTurn??(businessTask||relatedConfirmation&&(yes.test(s)||no.test(s)) ? null
     : returnToFinance ? (returnToFinance.result?{action:'resume',scenario:returnToFinance}
       : {action:'ask',scenario:returnToFinance,question:returnToFinance.question??'Уточните параметры покупки.'})
     : retry&&previous ? {action:'run',scenario:{...previous}}
@@ -380,7 +404,7 @@ export function runAgent(ctx,session,input,expected,model) {
   if(retry&&session.retry){
     text=session.retry;s=norm(text);model=session.retryModel;
   }
-  const business=businessTask||!localPlan&&businessCommand(text,state,session);
+  const business=businessTask||!history&&!localPlan&&businessCommand(text,state,session);
   if(business&&session.financialScenario){
     session.financialReturn=session.financialScenario;
     session.financialScenario=null;
@@ -395,7 +419,7 @@ export function runAgent(ctx,session,input,expected,model) {
       closePending(state,session);
     });
   }
-  const local=business==='create'?'view':classify(s);
+  const local=history?'search':business==='create'?'view':classify(s);
   const contextualExpenses=expensesFollowup(s,session);
   const guidanceText=guidance(conversation,session);
   if(guidanceText)return answer(guidanceText,'Справка по возможностям Saldo.');
@@ -404,7 +428,7 @@ export function runAgent(ctx,session,input,expected,model) {
     return answer(past?.toolEvidence?.text??'Пока нет сохранённого результата с источниками. Сначала запросите расчёт или сводку.',
       'Использованы сведения из предыдущего ответа.');
   }
-  const plan=localPlan??(!business&&!['pay','repeat','view','why'].includes(local)&&model?.plan);
+  const plan=localPlan||(!history&&!business&&!['pay','repeat','view','why'].includes(local)&&model?.plan);
   if(plan){
     if(session.financialScenario){session.financialReturn=session.financialScenario;session.financialScenario=null;}
     if(pending?.kind==='payment')session.confirmFromCard=pending.id;
@@ -424,7 +448,8 @@ export function runAgent(ctx,session,input,expected,model) {
   let intent=model?.intent&&!['unknown','followup'].includes(model.intent)?model.intent:local;
   if(contextualExpenses)intent='analyze_expenses';
   if(local==='why'||business==='create')intent=local;
-  if(purposeAnswer(s,session))intent=session.slots.intent;
+  if(history)intent='search';
+  else if(purposeAnswer(s,session))intent=session.slots.intent;
   const explicitTask=local!=='unknown'&&local!=='search';
   if(['confirm','cancel'].includes(intent)){
     if(pending)return answer('Чтобы отправить или отменить черновик, нажмите кнопку под ним или дайте однозначное подтверждение.',
@@ -438,7 +463,7 @@ export function runAgent(ctx,session,input,expected,model) {
   const purposeText=intent==='pay'?paymentPurpose(s):undefined;
   const dateQuery=parseDateRange(purposeText?s.replace(purposeText,''):s,asOf);
   const dateHint=Boolean(dateQuery.dateFrom||dateQuery.dateTo||dateQuery.error);
-  const dateFollowup=(dateHint||model?.dateFrom||model?.dateTo)&&session.lastLookup&&(
+  const dateFollowup=!history&&(dateHint||model?.dateFrom||model?.dateTo)&&session.lastLookup&&(
     local==='unknown' || /^(?:а|теперь|тогда)(?:\s|,)/u.test(s)
   );
   const datesFromModel=model?.dateFrom||model?.dateTo
@@ -448,7 +473,7 @@ export function runAgent(ctx,session,input,expected,model) {
   if(historySummary)intent='search';
   if(dateFollowup&&['unknown','search'].includes(intent))intent=session.lastLookup.intent;
   const analysis=business==='create'?{names:[]}:projectAnalysis(s);
-  const followup=session.analysisRequest&&!analysis.names.length&&/\d/u.test(s)&&(
+  const followup=!history&&session.analysisRequest&&!analysis.names.length&&/\d/u.test(s)&&(
     intent==='unknown'||model?.intent==='followup'||analyticIntents.has(intent)
   );
   const explicitHorizon=(dateHint&&!dateQuery.error?(dateQuery.dateTo??dateQuery.dateFrom):undefined)??model?.endDate;
@@ -503,7 +528,7 @@ export function runAgent(ctx,session,input,expected,model) {
   }
   if(intent!=='unknown'&&intent!=='why')session.analysisRequest=null;
   let slots=session.slots||{};
-  if(session.slots&&(intent==='unknown'||intent===slots.intent||(!explicitTask&&model?.intent==='followup')))intent=slots.intent;
+  if(!history&&session.slots&&(intent==='unknown'||intent===slots.intent||(!explicitTask&&model?.intent==='followup')))intent=slots.intent;
   else slots={};
   if(intent==='why')return {role:'assistant',content:session.reason||'Сначала задайте вопрос о финансах или создайте представление.',
     trace:[...ctx.trace,...(session.messages.findLast(m=>m.role==='assistant'&&m.reason)?.trace??[]).filter(step=>!step.path.endsWith(' /chat/completions'))]};
@@ -518,6 +543,8 @@ export function runAgent(ctx,session,input,expected,model) {
     return answer(start+'Могу найти операции, показать остатки или оценить расходы. Например: «Сколько денег доступно?», «Покажи платежи за ноябрь» или «Хватит ли 500 BYN на покупку завтра?».',
       'Для этого сообщения не определена операция или финансовый расчёт.');
   }
+  if(history&&pending?.kind==='paymentForm')closePending(state,session);
+  if(history&&pending?.kind==='payment')session.confirmFromCard=pending.id;
   if(pending&&['repeat','pay','view'].includes(intent))closePending(state,session);
   session.slots=null;
   if(intent==='view'){
@@ -561,14 +588,14 @@ export function runAgent(ctx,session,input,expected,model) {
       intent==='pay'?showPaymentForm(session,{source:client.profile.accounts[0],purpose:purposeText}):undefined);
   }
   const modelParty=parties.find(p=>p.unp===model?.party);
-  let party=matched[0]||modelParty||slots.party||(dateFollowup?session.lastLookup.party:undefined);
+  let party=matched[0]||modelParty||slots.party||history?.previous?.party||(dateFollowup?session.lastLookup.party:undefined);
   const refersLast=/повтори(?:ть)?(?: его| этот| последний| плат[её]ж| последнюю)?[.!]?$/i.test(s)||/этот|его|same|that payment/i.test(s);
   if(!party&&refersLast&&session.lastRow)party=parties.find(p=>p.unp===session.lastRow.unp);
   const parsed=slots.needPurpose?undefined:amountIn(purposeText?s.replace(purposeText,''):s,party);
   const amount=parsed===undefined?slots.amount:parsed;
   const accountHint=accountReference(s);
   const accountMatches=accountHint?client.profile.accounts.filter(account=>account.endsWith(accountHint)):[];
-  const account=accountMatches[0]??(dateFollowup?session.lastLookup.account:slots.source);
+  const account=accountMatches[0]??history?.previous?.account??(dateFollowup?session.lastLookup.account:slots.source);
   const ask=(message,why,extra={})=>{
     session.slots={...slots,intent,party,amount,source:account,purpose:purposeText||slots.purpose,...extra};
     const current=session.slots;
@@ -585,7 +612,7 @@ export function runAgent(ctx,session,input,expected,model) {
   if((intent==='pay'||intent==='repeat') && /(?:usd|eur|rub|доллар|евро|российск)/i.test(s))return ask('Демо-банк готовит платежи в BYN. Укажите сумму в BYN.','Указанная валюта отличается от валюты документа.',{amount:undefined});
   if((intent==='pay'||intent==='repeat') && amount===null)return ask('Укажите положительную сумму в BYN с точностью до копейки.','Сумма должна быть больше нуля и содержать не более двух знаков после запятой.',{amount:undefined});
   if(intent!=='pay'&&dateQuery.error)return ask(dateQuery.error,'Банковский поиск не запускался: период нужно уточнить.');
-  const dates=dateHint?{dateFrom:dateQuery.dateFrom,dateTo:dateQuery.dateTo}:datesFromModel??slots.dates??{};
+  const dates=dateHint?{dateFrom:dateQuery.dateFrom,dateTo:dateQuery.dateTo}:history?.previous?.dates??datesFromModel??slots.dates??{};
   const requestedId=s.match(/(?:№|#|(?:документ|платеж)\s+(?:номер\s+)?)(?:\s*)(\d{5,})/u)?.[1];
   const unknownRecipient=model?.unknownParty||/(?:несуществующ|неизвестн\w* (?:кому|получател|контрагент)|(?:ооо|зао|оао)\s+)/u.test(s);
   if(!matched.length&&!modelParty&&unknownRecipient)party=undefined;
@@ -608,10 +635,14 @@ export function runAgent(ctx,session,input,expected,model) {
   if(intent==='search'||intent==='repeat'){
     const range=dates.dateFrom&&dates.dateTo?' за период '+dates.dateFrom+' — '+dates.dateTo
       :dates.dateFrom?' с '+dates.dateFrom:dates.dateTo?' по '+dates.dateTo:'';
-    const list=intent==='search'&&!selected&&(historySummary||model?.list||dateFollowup&&session.lastLookup.list||
-      /сколько.{0,20}(?:потрат|ушло)|все (?:платеж|операци)|расход|трат[ыа]|покажи (?:платежи|операции)/u.test(s));
-    session.lastLookup={intent,party,list,account};
-    if(!row)return ask(`Операций${range} не найдено. Попробуйте другого контрагента или другой период.`,'Поиск банковских документов вернул 0 совпадений.',{dates:{}});
+    const list=intent==='search'&&!selected&&(history?.list??(historySummary||model?.list||dateFollowup&&session.lastLookup.list||
+      /сколько.{0,20}(?:потрат|ушло)|все (?:платеж|операци)|расход|трат[ыа]|покажи (?:платежи|операции)/u.test(s)));
+    session.lastLookup={intent,party,list,account,dates};
+    if(!row){
+      session.lastRow=null;
+      const empty=ask(`Операций${range} не найдено. Попробуйте другого контрагента или другой период.`,'Поиск банковских документов вернул 0 совпадений.',{dates:{}});
+      return {...empty,historyLookup:intent==='search'};
+    }
     session.lastRow=row;
     if(list){
       for(let offset=docs.length;docs.length&&offset%100===0;offset+=100){

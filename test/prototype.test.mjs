@@ -628,3 +628,58 @@ test('Model receives only allowlisted text and cannot turn a purchase question i
   assert.equal(requests.length,2);
   assert.doesNotMatch(JSON.stringify(requests[1]),new RegExp(marker));
 });
+
+test('Show transfers is a read: empty day, date correction, recipient refinement and a fresh list',async t=>{
+  const {chat,api}=await setup(t);
+  const first=await chat('покажи переводы за сегодня');
+  assert.match(last(first).content,/2026-12-01.*не найдено/u);
+  assert.equal(first.pending,null);
+  assert.ok(last(first).trace.some(x=>x.method==='GET'&&x.path.includes('dateFrom=2026-12-01')));
+  let s=await chat('а за вчера?',first.id);
+  assert.match(last(s).content,/2026-11-30.*не найдено/u);
+  s=await chat('а за ноябрь?',s.id);
+  assert.equal(last(s).card.title,'История операций');assert.equal(last(s).card.rows.length,6);
+  s=await chat('а по Альфе?',s.id);
+  assert.equal(last(s).card.rows.length,2);
+  assert.match(last(s).content,/2026-11-01.*2026-11-30/u);
+  assert.ok(last(s).card.rows.every(([label])=>label.includes('ООО Альфа')));
+  s=await chat('Покажи все платежи за ноябрь',s.id);
+  assert.equal(last(s).card.rows.length,6);
+  const w=await api('workspace');
+  assert.equal(w.documents.length,6);
+  assert.ok(w.audit.filter(x=>x.kind==='bank.request').every(x=>x.method==='GET'));
+});
+
+test('Read commands switch away from payment intake; a genuine transfer still opens intake',async t=>{
+  const {chat}=await setup(t);
+  let s=await chat('Переведи 50 BYN Альфе');
+  assert.equal(last(s).card.kind,'paymentForm');
+  s=await chat('Покажи список переводов за ноябрь',s.id);
+  assert.equal(last(s).card.title,'История операций');assert.equal(last(s).card.rows.length,6);
+  s=await chat('Найди последний перевод Альфе',s.id);
+  assert.equal(last(s).card.kind,'found');assert.equal(last(s).card.row.id,20095193);
+  s=await chat('Сделай перевод',s.id);
+  assert.equal(last(s).card.kind,'paymentForm');
+});
+
+test('History refinements are scoped to the chat and an erroneous model pay intent cannot open a transfer form',async t=>{
+  const {chat,api,server}=await setup(t);
+  const nativeFetch=globalThis.fetch;
+  const config={SALDO_PROVIDER:'deepseek',SALDO_ALLOW_REMOTE_MODEL:'1',DEEPSEEK_API_KEY:'fake-for-test'};
+  for(const [key,value] of Object.entries(config)){
+    const old=process.env[key];process.env[key]=value;
+    t.after(()=>{if(old===undefined)delete process.env[key];else process.env[key]=old;});
+  }
+  t.mock.method(globalThis,'fetch',(url,options)=>{
+    if(url.startsWith('http://127.0.0.1:'+server.address().port+'/'))return nativeFetch(url,options);
+    return Response.json({choices:[{message:{content:'{"intent":"pay"}'}}]});
+  });
+  let s=await chat('Можешь показать переводы за ноябрь по счёту 0010?');
+  assert.equal(last(s).card.rows.length,3);assert.equal(s.pending,null);
+  s=await chat('только Альфе',s.id);assert.equal(last(s).card.rows.length,1);
+  assert.match(last(s).card.rows[0][0],/2026-11-11.*Альфа/u);
+  s=await chat('а по счёту 0020?',s.id);assert.equal(last(s).card.rows.length,1);
+  assert.match(last(s).card.rows[0][0],/2026-11-12.*Альфа/u);
+  assert.equal(last(await chat('История переводов за ноябрь')).card.rows.length,6);
+  assert.equal((await api('workspace')).documents.length,6);
+});
