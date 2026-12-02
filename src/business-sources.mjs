@@ -1,5 +1,6 @@
 import {randomUUID} from 'node:crypto';
 import {event,requireThat} from '../bank.mjs';
+import {compareCell,orderRows} from './workspace-query.mjs';
 
 export const templates=[
   {key:'staff',layout:{type:'board',column:'Команда'},title:'Сотрудники',icon:'users',description:'Команда, роли и доступность',columns:['Имя','Должность','Команда','Статус']},
@@ -108,13 +109,13 @@ export function syncSource(state,body,commit){
   view.lastSync=body.id;delete state.sourceProposals[key];return view;
 }
 export function matchesFilter(view,row,filter){
-  const cell=normalized(row.cells[view.columns.indexOf(filter.column)]);
-  return filter.values.some(value=>normalized(value)===cell);
+  const index=view.columns.indexOf(filter.column);
+  return index>=0&&compareCell(row.cells[index],filter);
 }
 export function materialize(state,view){
   if(!view.query)return view;
   const source=state.views.find(v=>v.id===view.query.sourceId);
   if(!source)return {...view,rows:[],columns:[],readOnly:true};
   const filtered=source.rows.filter(r=>view.query.filters.every(f=>matchesFilter(source,r,f)));
-  return {...view,columns:source.columns,rows:filtered,readOnly:true,sourceTitle:source.title};
+  return {...view,columns:source.columns,rows:orderRows(source,filtered,view.query.sort),readOnly:true,sourceTitle:source.title};
 }

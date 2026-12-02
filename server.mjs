@@ -10,35 +10,65 @@ import {instrumentRuntime,browserOwner,localAccess} from './src/instruments/runt
 import {bankRows} from './src/instruments/providers.mjs';
 import {looksSecret} from './src/instruments/planner.mjs';
 import {modelStatus} from './src/chat-model.mjs';
+import {localModelClient} from './src/local-model-fixtures.mjs';
 import {compareDraftRisk} from './src/saldo-analysis.mjs';
 import {fetchSource} from './src/business-connectors.mjs';
 import {syncSource} from './src/business-sources.mjs';
 import {speechService} from './src/speech.mjs';
+import {readAttachment} from './src/attachments.mjs';
+import {applyPaymentForm,closePending,showPaymentForm,verifyPaymentCode} from './src/payments.mjs';
 import {newState,snapshot,changeView} from './workspace.mjs';
 
 const base=dirname(fileURLToPath(import.meta.url)),publicDir=resolve(base,'public');
+const isLocalModelTest=()=>process.env.SALDO_PROVIDER==='openai-compatible' && process.env.SALDO_LOCAL_MODEL_TEST==='1';
+const validRequestId=id=>typeof id==='string'&&id.length>0&&id.length<=80;
+function publicSession({paymentCode,...session},verification){
+  return verification?{...session,paymentVerification:verification}:session;
+}
+function appendAction(session,ctx,content,reply,meta={}){
+  session.messages.push({role:'user',content,...meta});
+  session.reason=reply.reason;
+  session.messages.push({role:'assistant',...reply,trace:[...ctx.trace],time:new Date().toISOString()});
+}
 export function makeServer(dbPath=process.env.SALDO_DB||resolve(base,'.runtime/saldo.sqlite')){
+  const localModelTest=isLocalModelTest();
+  if(process.env.SALDO_SYNTHETIC_AGENT==='1'&&!localModelTest)throw Error('Synthetic Agent requires the isolated local model workspace');
+  const clients=localModelTest?{[localModelClient.profile.id]:localModelClient}:fixtures;
+  if(localModelTest)dbPath=':memory:';
   if(dbPath!==':memory:')mkdirSync(dirname(dbPath),{recursive:true});
   const db=new DatabaseSync(dbPath);
   db.exec('PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS workspaces(client TEXT PRIMARY KEY, payload TEXT NOT NULL)');
   const read=id=>JSON.parse(db.prepare('SELECT payload FROM workspaces WHERE client=?').get(id)?.payload||'null')||newState();
   const write=(id,state)=>db.prepare('INSERT OR REPLACE INTO workspaces VALUES(?,?)').run(id,JSON.stringify(state));
   const instruments=instrumentRuntime(db);
-  const speech=speechService(process.env.SALDO_STT_URL);
+  const speech=speechService(localModelTest?undefined:process.env.SALDO_STT_URL);
   const modelRequests=new Map();
-  const types={'.html':'text/html; charset=utf-8','.css':'text/css','.js':'text/javascript','.webmanifest':'application/manifest+json','.png':'image/png','.webp':'image/webp','.svg':'image/svg+xml'};
+  const types={'.html':'text/html; charset=utf-8','.css':'text/css','.js':'text/javascript','.txt':'text/plain; charset=utf-8','.webmanifest':'application/manifest+json','.png':'image/png','.webp':'image/webp','.svg':'image/svg+xml'};
   return http.createServer(async(req,res)=>{
-    const send=(code,result)=>{res.writeHead(code,{'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store'});res.end(JSON.stringify(result));};
+    const started=performance.now(),timing={};
+    const timed=req.method==='POST'&&req.url?.split('?')[0]==='/api/chat';
+    const send=(code,result)=>{
+      const beforeJson=performance.now(),response=JSON.stringify(result);
+      const headers={'Content-Type':'application/json; charset=utf-8','Cache-Control':'no-store'};
+      if(timed){
+        timing.json=performance.now()-beforeJson;timing.total=performance.now()-started;
+        headers['Server-Timing']=Object.entries(timing).map(([name,value])=>name+';dur='+value.toFixed(2)).join(', ');
+      }
+      res.writeHead(code,headers);res.end(response);
+    };
     try {
       const url=new URL(req.url,'http://local');
       if(!url.pathname.startsWith('/api/')){
         requireThat(req.method==='GET'||req.method==='HEAD','Метод недоступен.',405);
         const file=resolve(publicDir,'.'+(url.pathname==='/'?'/index.html':decodeURIComponent(url.pathname)));
         requireThat(file.startsWith(publicDir+sep)&&existsSync(file)&&statSync(file).isFile(),'Страница не найдена.',404);
+        const content=req.method==='HEAD'?undefined:readFileSync(file);
         res.writeHead(200,{'Content-Type':types[extname(file)]||'application/octet-stream','Cache-Control':'no-cache','X-Content-Type-Options':'nosniff',
-          'Content-Security-Policy':"default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'"});res.end(req.method==='HEAD'?undefined:readFileSync(file));return;
+          'Content-Security-Policy':"default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'"});res.end(content);return;
       }
-      const id=String(req.headers['x-client-id']||'2000000020'),client=fixtures[id];requireThat(client,'Компания не найдена.',404);
+      if(localModelTest)requireThat(['127.0.0.1','::1','::ffff:127.0.0.1'].includes(req.socket.remoteAddress),'Тестовый режим доступен локально.',403);
+      const id=String(localModelTest?localModelClient.profile.id:req.headers['x-client-id']||'2000000020');
+      const client=Object.hasOwn(clients,id)?clients[id]:null;requireThat(client,'Компания не найдена.',404);
       const owner=browserOwner(req,res)+':'+id;
       if(url.pathname==='/api/stt'){
         if(req.method==='GET')return send(200,{enabled:speech.enabled});
@@ -48,13 +78,13 @@ export function makeServer(dbPath=process.env.SALDO_DB||resolve(base,'.runtime/s
       }
       if(req.method==='GET'){
         const state=read(id);
-         if(url.pathname==='/api/workspace')return send(200,{...snapshot(client,state),serverVoice:speech.enabled});
+         if(url.pathname==='/api/workspace')return send(200,{...snapshot(client,state,clients),serverVoice:speech.enabled});
          if(url.pathname==='/api/ai/status'){
            const last=state.audit.findLast(entry=>entry.kind==='model.request');
-            return send(200,{...modelStatus(),last:last?{status:last.status,time:last.time,intent:last.intent,outcome:last.outcome}:null});
+            return send(200,{...modelStatus(localModelTest),last:last?{status:last.status,time:last.time,intent:last.intent,outcome:last.outcome}:null});
          }
-        if(url.pathname.startsWith('/api/sessions/')){
-          const session=state.sessions.find(s=>s.id===url.pathname.split('/').pop());requireThat(session,'Чат не найден.',404);return send(200,session);
+         if(url.pathname.startsWith('/api/sessions/')){
+           const session=state.sessions.find(s=>s.id===url.pathname.split('/').pop());requireThat(session,'Чат не найден.',404);return send(200,publicSession(session));
         }
         if(url.pathname.startsWith('/api/v1/')){
           db.exec('BEGIN IMMEDIATE');
@@ -68,13 +98,29 @@ export function makeServer(dbPath=process.env.SALDO_DB||resolve(base,'.runtime/s
         }
         requireThat(false,'Метод не найден.',404);
       }
-      requireThat(req.method==='POST' && req.headers['content-type']?.startsWith('application/json'),'Требуется JSON-запрос.',415);
-      if(req.headers.origin)requireThat(new URL(req.headers.origin).host===req.headers.host,'Источник запроса недоступен.',403);
-      const chunks=[];let size=0;
-      for await(const chunk of req){size+=chunk.length;requireThat(size<65000,'Слишком большой запрос.',413);chunks.push(chunk);}
-      const raw=Buffer.concat(chunks).toString('utf8');
-      let body;try{body=JSON.parse(raw);}catch{requireThat(false,'Проверьте формат запроса.');}
-      requireThat(body && typeof body==='object','Некорректный запрос.');
+       if(req.headers.origin)requireThat(new URL(req.headers.origin).host===req.headers.host,'Источник запроса недоступен.',403);
+       const upload=url.pathname==='/api/chat/attachment';
+       let body;
+       if(upload){
+         requireThat(req.method==='POST'&&req.headers['content-type']==='application/octet-stream','Требуется файл.',415);
+         const requestId=req.headers['x-request-id'],sessionId=req.headers['x-session-id'];
+         requireThat(validRequestId(requestId),'Некорректный идентификатор загрузки.');
+         const existing=read(id).sessions.find(s=>sessionId?s.id===sessionId:s.firstRequest===requestId);
+         requireThat(!sessionId||existing,'Чат не найден.',404);
+         if(existing?.messages.some(m=>m.requestId===requestId))return send(200,publicSession(existing));
+         body={requestId,sessionId,...await readAttachment(req)};
+       }else{
+         requireThat(req.method==='POST' && req.headers['content-type']?.startsWith('application/json'),'Требуется JSON-запрос.',415);
+         const chunks=[];let size=0;
+         for await(const chunk of req){size+=chunk.length;requireThat(size<65000,'Слишком большой запрос.',413);chunks.push(chunk);}
+         const raw=Buffer.concat(chunks).toString('utf8');
+         try{body=JSON.parse(raw);}catch{requireThat(false,'Проверьте формат запроса.');}
+         requireThat(body && typeof body==='object'&&!Array.isArray(body),'Некорректный запрос.');
+       }
+      if(url.pathname==='/api/sources/preview'&&body.mode==='api'){
+        requireThat(!localModelTest||process.env.SALDO_SYNTHETIC_AGENT!=='1','В Synthetic Agent доступны только локальные демо-источники.',403);
+        body.records=await fetchSource(body.source,client.profile.id);
+      }
       const toolContext={readBank(resource){
         db.exec('BEGIN IMMEDIATE');
         const state=read(id);let result,failure;
@@ -88,50 +134,82 @@ export function makeServer(dbPath=process.env.SALDO_DB||resolve(base,'.runtime/s
         return send(200,await instruments(op,body,owner,toolContext,localAccess(req)));
       }
       if(url.pathname==='/api/chat'&&typeof body.text==='string')requireThat(!looksSecret(body.text),'Похоже на ключ доступа. Введите его через форму подключения инструмента.');
-      if(url.pathname==='/api/sources/preview'&&body.mode==='api')body.records=await fetchSource(body.source,client.profile.id);
       const chat=url.pathname==='/api/chat';
-      if(chat)requireThat(typeof body.text==='string'&&body.text.trim()&&body.text.length<=2000&&typeof body.requestId==='string'&&body.requestId.length<=80,'Введите сообщение длиной до 2000 символов.');
+       if(chat)requireThat(typeof body.text==='string'&&body.text.trim()&&body.text.length<=2000&&validRequestId(body.requestId),'Введите сообщение длиной до 2000 символов.');
       let model=null;
-      let expected=body.expected;
       if(chat){
         const workspace=read(id);
         const existing=workspace.sessions.find(s=>body.sessionId?s.id===body.sessionId:s.firstRequest===body.requestId);
         requireThat(!body.sessionId||existing,'Чат не найден.',404);
-        const draft=existing?.pending?.id;
-        expected=draft!=null&&(expected==null||String(expected)===String(draft))?draft:'';
         if(!existing?.messages.some(m=>m.requestId===body.requestId)){
           const key=JSON.stringify([owner,body.sessionId??null,body.requestId]);
           let request=modelRequests.get(key);
           if(!request){
             const previous=existing?.messages.findLast(m=>m.role==='assistant')?.card;
             request=instruments('agent-turn',{text:body.text,previous,screenId:body.screenId,requestKey:JSON.stringify([body.sessionId??null,body.requestId])},owner,toolContext,localAccess(req))
-              .then(reply=>reply?{instrumentReply:reply}:interpretIntent(body.text,client,existing,workspace));
+              .then(reply=>reply?{instrumentReply:reply}:interpretIntent(body.text,client,existing,workspace,localModelTest));
             modelRequests.set(key,request);
           }
-          try{model=await request;}
+          const waiting=performance.now();
+          try{model=await request;timing[model?'model':'local']=performance.now()-waiting;}
           finally{modelRequests.delete(key);}
         }
       }
-      db.exec('BEGIN IMMEDIATE');
-      try {
-         const state=read(id);let result,status=200;
-        if(chat){
-          let session=state.sessions.find(s=>s.id===body.sessionId);
+       let result,status=200;
+       db.exec('BEGIN IMMEDIATE');
+       try {
+          const state=read(id);
+         if(upload){
+           let session=state.sessions.find(s=>body.sessionId?s.id===body.sessionId:s.firstRequest===body.requestId);
+           requireThat(!body.sessionId||session,'Чат не найден.',404);
+           if(!session){
+             session={id:randomUUID(),title:body.attachment.name.slice(0,55),firstRequest:body.requestId,messages:[],pending:null};
+             state.sessions.unshift(session);
+           }
+           if(!session.messages.some(m=>m.requestId===body.requestId)){
+             const ctx={client,state,sid:session.id,trace:[]};
+             if(session.pending)event(state,session.id,'action.superseded',{target:session.pending.id});
+             closePending(state,session);
+             session.slots=null;
+             session.financialScenario=null;
+             session.analysisRequest=null;
+             session.retry=null;
+             session.retryModel=null;
+             const bankAccount=client.profile.accounts.find(account=>Object.hasOwn(client.balances,account));
+             const card=showPaymentForm(session,{source:bankAccount,...body.fields},body.attachment);
+             appendAction(session,ctx,'Прикреплён документ',{
+               content:Object.keys(body.fields).length?'Перенёс найденные реквизиты. Сверьте их с документом и заполните пустые поля.'
+                 :'Не нашёл однозначных реквизитов. Заполните форму по документу.',
+               reason:'Поля извлечены из текста вложения. Платёж ещё не создан.',
+               card,
+             },{requestId:body.requestId,attachment:body.attachment});
+           }
+           result=publicSession(session);
+         }else if(chat){
+           let session=state.sessions.find(s=>s.id===body.sessionId);
           if(!session){
             requireThat(!body.sessionId,'Чат не найден.',404);
             session=state.sessions.find(s=>s.firstRequest===body.requestId);
             if(!session){session={id:randomUUID(),title:body.text.trim().slice(0,55),firstRequest:body.requestId,messages:[],pending:null};state.sessions.unshift(session);}
           }
-          if(!session.messages.some(m=>m.requestId===body.requestId)){
+           let verification;
+           if(!session.messages.some(m=>m.requestId===body.requestId)){
+              const draft=session.pending?.id;
+              const expected=draft!=null&&(body.expected==null||String(body.expected)===String(draft))?draft:'';
+             if(typeof body.workspaceViewId==='string'&&state.views.some(view=>view.id===body.workspaceViewId)){
+               session.workspaceViewId=body.workspaceViewId;
+             }
              session.messages.push({role:'user',content:body.text.trim(),requestId:body.requestId});
-             const ctx={client,state,sid:session.id,trace:[],confirmationTarget:body.expected};
+             const ctx={client,state,sid:session.id,trace:[],timing,
+               confirmationTarget:body.expected==null?undefined:expected,requestId:body.requestId};
              if(model&&!model.instrumentReply){
-               const request={method:'POST',path:'DeepSeek /chat/completions',status:model.status};
+               const request={method:'POST',path:model.path,status:model.status};
                 event(state,session.id,'model.request',{...request,intent:model.intent,outcome:model.outcome,chatRequestId:body.requestId});
                ctx.trace.push(request);
              }
             const previousSlots=session.slots;
             let reply;
+            const processing=performance.now();
              try{reply=runAgent(ctx,session,body.text,expected,model);}
             catch(e){
               if(e.status===500)session.slots=previousSlots;
@@ -139,9 +217,36 @@ export function makeServer(dbPath=process.env.SALDO_DB||resolve(base,'.runtime/s
               session.reason=reason+' Шаг остановлен. Отправка не завершена.';
               reply={role:'assistant',content:reason+' '+(session.pending?.kind==='payment'?'Проверьте черновик и подтвердите ещё раз.':'Попробуйте повторить запрос или уточнить данные.'),reason:session.reason,trace:ctx.trace};
             }
+            timing.agent=performance.now()-processing;
             session.messages.push({...reply,time:new Date().toISOString()});
+            verification=ctx.paymentVerification;
+           }else if(session.paymentCode?.requestId===body.requestId&&session.paymentCode.revision===session.pending?.id&&
+            session.paymentCode.remaining>0&&session.paymentCode.expiresAt>Date.now()){
+            const {revision,code,expiresAt}=session.paymentCode;
+            verification={revision,code,expiresAt};
           }
-          result=session;
+          result=publicSession(session,verification);
+        }else if(url.pathname==='/api/payment/form'||url.pathname==='/api/payment/verify'){
+          requireThat(validRequestId(body.requestId),'Некорректный идентификатор операции.');
+          const session=state.sessions.find(s=>s.id===body.sessionId);
+          requireThat(session,'Чат не найден.',404);
+          const form=url.pathname.endsWith('/form'),action=form?'paymentForm':'paymentVerify';
+          if(!session.messages.some(message=>message.action===action&&message.requestId===body.requestId)){
+            const ctx={client,state,sid:session.id,trace:[]};
+            let reply;
+            try{
+              reply=form?applyPaymentForm(ctx,session,body.revision,body.fields):verifyPaymentCode(ctx,session,body.revision,body.code);
+            }catch(error){
+              if(error.status!==500)throw error;
+              reply={status:503,error:'Банк временно недоступен. Повторите ещё раз.'};
+            }
+            if(reply.error){status=reply.status;result={error:reply.error};}
+            else{
+              if(form){session.financialScenario=null;session.analysisRequest=null;}
+              appendAction(session,ctx,form?'Проверить реквизиты платежа':'Подтвердить кодом',reply,{action,requestId:body.requestId});
+            }
+          }
+          result??=publicSession(session);
          }else if(url.pathname==='/api/sources/preview'||url.pathname==='/api/sources/confirm'){
            result=syncSource(state,body,url.pathname.endsWith('/confirm'));
          }else if(url.pathname==='/api/views')result=changeView(state,body);
@@ -154,12 +259,18 @@ export function makeServer(dbPath=process.env.SALDO_DB||resolve(base,'.runtime/s
          }
         else if(url.pathname==='/api/demo/failure'){state.failNext=body.enabled===true;result={enabled:state.failNext};event(state,null,'demo.failure.configured',result);}
         else requireThat(false,'Метод не найден.',404);
-         write(id,state);db.exec('COMMIT');return send(status,result);
+         const persisting=performance.now();
+         write(id,state);db.exec('COMMIT');
+         if(chat)timing.persist=performance.now()-persisting;
       }catch(e){db.exec('ROLLBACK');throw e;}
-    }catch(e){send(e.status||500,{error:e.status?e.message:'Не удалось обработать запрос.'});}
+       return send(status,result);
+    }catch(e){
+      if(res.headersSent){res.destroy();return;}
+      send(e.status||500,{error:e.status?e.message:'Не удалось обработать запрос.'});
+    }
   }).on('close',()=>db.close());
 }
 if(process.argv[1] && import.meta.url===pathToFileURL(resolve(process.argv[1])).href){
-  const host=process.env.HOST||'127.0.0.1',port=Number(process.env.PORT||4317);
+  const host=isLocalModelTest()?'127.0.0.1':process.env.HOST||'127.0.0.1',port=Number(process.env.PORT||4317);
   makeServer().listen(port,host,()=>console.log('Saldo · http://'+host+':'+port));
 }

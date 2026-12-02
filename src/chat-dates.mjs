@@ -65,9 +65,9 @@ export function parseDateRange(text, asOf) {
       const count = Number(rolling[1]);
       return count ? range(shiftDay(anchor, 1 - count), anchor) : { error: 'Укажите хотя бы один день.' };
     }
-    const relativeMonth = value.match(/(позапрошл|прошл|прошедш|следующ|текущ|эт)[а-я]*\s+месяц[а-я]*/u);
+    const relativeMonth = value.match(/(позапрошл|прошл|прошедш|предыдущ|следующ|текущ|эт)[а-я]*\s+месяц[а-я]*/u);
     if (relativeMonth) {
-      const offset = { позапрошл: -2, прошл: -1, прошедш: -1, следующ: 1 }[relativeMonth[1]] ?? 0;
+      const offset = { позапрошл: -2, прошл: -1, прошедш: -1, предыдущ: -1, следующ: 1 }[relativeMonth[1]] ?? 0;
       const from = monthOffset(anchor, offset);
       return range(from, monthEnd(from));
     }

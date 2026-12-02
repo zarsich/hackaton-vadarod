@@ -1,18 +1,18 @@
 import {icon} from './icons.js';
 
-export function bindServerVoice({button, input, status, hint, onInput}) {
+export function bindServerVoice({button, input, status, hint, onInput, formatTranscript, label:idleLabel='Голосовой ввод'}) {
   let active;
   const idleMessage = 'Голос распознаётся на сервере Saldo.';
   function show(message = idleMessage) {
     const recording = active?.recorder?.state === 'recording';
-    const label = recording ? 'Остановить запись' : active ? 'Отменить голосовой ввод' : 'Голосовой ввод';
+    const label = recording ? 'Остановить запись' : active ? 'Отменить голосовой ввод' : idleLabel;
     button.title = active ? label : idleMessage;
     button.setAttribute('aria-label', label);
     button.setAttribute('aria-pressed', String(Boolean(active)));
     button.innerHTML = icon(active ? 'stop' : 'mic', 19);
-    status.hidden = false;
+    status.hidden = !message;
     status.textContent = message;
-    hint.hidden = true;
+    if (hint) hint.hidden = true;
   }
   function release(task) {
     clearTimeout(task.timer);
@@ -26,7 +26,7 @@ export function bindServerVoice({button, input, status, hint, onInput}) {
       if (task.recorder?.state === 'recording') task.recorder.stop();
       release(task);
     }
-    show();
+    show(formatTranscript?'':idleMessage);
   }
   async function finish(task) {
     release(task);
@@ -42,12 +42,18 @@ export function bindServerVoice({button, input, status, hint, onInput}) {
       if (active !== task) return;
       active = null;
       const transcript = result.text?.trim();
+      let updated=false;
       if (transcript && input.value === task.prefix) {
         const separator = task.prefix && !/\s$/.test(task.prefix) ? ' ' : '';
-        input.value = (task.prefix + separator + transcript).slice(0, input.maxLength > 0 ? input.maxLength : 2000);
-        onInput();
+        const value = formatTranscript ? formatTranscript(transcript) : task.prefix + separator + transcript;
+        if (value){
+          input.value = value.slice(0, input.maxLength > 0 ? input.maxLength : 2000);
+          onInput();
+          updated=true;
+        }
       }
-      show(transcript ? 'Текст добавлен. Проверьте его перед отправкой.' : 'Речь не распознана. Попробуйте ещё раз.');
+      if(formatTranscript&&transcript)show(updated?'Поле заполнено. Проверьте значение.':'Не удалось заполнить поле. Попробуйте ещё раз или введите значение вручную.');
+      else show(transcript?'Текст добавлен. Проверьте его перед отправкой.':'Речь не распознана. Попробуйте ещё раз.');
     } catch (error) {
       if (active !== task) return;
       active = null;
@@ -82,6 +88,6 @@ export function bindServerVoice({button, input, status, hint, onInput}) {
   }
   button.addEventListener('click', click);
   input.addEventListener('input', cancel);
-  show();
+  show(formatTranscript?'':idleMessage);
   return {cancel};
 }

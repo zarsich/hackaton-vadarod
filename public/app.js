@@ -2,38 +2,72 @@ import {icon as I} from './icons.js';
 import {instrumentUI} from './instruments.js';
 import {bindServerVoice} from './server-voice.js';
 import {bindVoice} from './voice.js';
+import {renderComparison} from './finance-comparison.js';
+import {financeText} from './finance-format.js';
+import {createSubmission,displayCell,workspaceCsv} from './workspace-cells.js';
+import {evidenceLines,paymentForm,paymentTranscript} from './payment-ui.js';
 const $=q=>document.querySelector(q);
 const e=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const money=v=>new Intl.NumberFormat('ru-RU',{minimumFractionDigits:2,maximumFractionDigits:2}).format(v);
 const date=v=>v?new Date(v+'T12:00:00').toLocaleDateString('ru-RU',{day:'numeric',month:'short',year:'numeric'}):'—';
+const financeDate=v=>v?new Intl.DateTimeFormat('ru-RU',{day:'numeric',month:'long',timeZone:'UTC'}).format(new Date(v+'T00:00:00Z')):'—';
 const cleanName=s=>s.replace('Индивидуальный предприниматель ','ИП ');
-const button=(action,label,icon='',cls='btn',value='')=>`<button class="${cls}" data-action="${action}" data-value="${e(value)}">${icon?I(icon,18):''}${e(label)}</button>`;
-const iconBtn=(action,label,icon,value='')=>`<button class="iconBtn" aria-label="${e(label)}" title="${e(label)}" data-action="${action}" data-value="${e(value)}">${I(icon)}</button>`;
+const button=(action,label,icon='',cls='btn',value='')=>`<button type="button" class="${cls}" data-action="${action}" data-value="${e(value)}">${icon?I(icon,18):''}${e(label)}</button>`;
+const iconBtn=(action,label,icon,value='')=>`<button type="button" class="iconBtn" aria-label="${e(label)}" title="${e(label)}" data-action="${action}" data-value="${e(value)}">${I(icon)}</button>`;
 const badge=(icon,tone='rose')=>`<span class="badge ${tone}">${I(icon,20)}</span>`;
 const titleNames={instruments:'Инструменты',instrument:'Инструмент',home:'Ассистент',chat:'Ассистент',views:'Представления',view:'Представления',integrations:'Интеграции',audit:'Журнал действий',sessions:'Чаты'};
 let ws,session=null,page='home',activeView='',busy=false,client=localStorage.getItem('saldo-client')||'2000000020',filter='',draftInput='',failedSend=null;
-let menuOpen=false,lastFocus=null;
+let outgoing=null,workspaceRefresh=null;
+let manualSelection=null,rowSubmission=null,manualPending=false;
+let menuOpen=false,lastFocus=null,menuReturnFocus=null,menuFocusAfterRoute=false;
 let voice=null;
-const analysisPrompts=['Сводка бизнеса','Дневной прогноз на неделю','Покажи регулярные платежи','Сравни сценарии','Покажи анализ расходов'];
+let fieldVoices=[];
+const analysisPrompts=['Сводка бизнеса','Дневной прогноз на неделю','Покажи регулярные платежи','Сравни сценарии','Покажи анализ расходов','Оцени безопасный лимит до конца месяца'];
 const phoneLayout=matchMedia('(max-width:800px), (pointer:coarse) and (max-width:950px)');
 const drafts=new Map();
 const viewThreads=new Map();
+const attachmentDrafts=new Map();
+const paymentRequests=new WeakMap();
 let lastChat='',routeVersion=0;
 const draftKey=()=>client+'/'+(page==='chat'?session?.id:'new');
 const uuid=()=>globalThis.crypto?.randomUUID?.()||Date.now().toString(36)+Math.random().toString(36).slice(2);
-async function api(path,body){
-  const res=await fetch('/api/'+path,{method:body===undefined?'GET':'POST',headers:{'X-Client-Id':client,...(body===undefined?{}:{'Content-Type':'application/json'})},body:body===undefined?undefined:JSON.stringify(body)});
+async function api(path,body,signal){
+  const res=await fetch('/api/'+path,{method:body===undefined?'GET':'POST',headers:{'X-Client-Id':client,...(body===undefined?{}:{'Content-Type':'application/json'})},body:body===undefined?undefined:JSON.stringify(body),signal});
   const result=await res.json();if(!res.ok)throw Error(result.error||'Не удалось загрузить данные.');return result;
 }
 const toolsUI=instrumentUI({api,e,button,badge,modal,closeModal,nav,send});
-const reload=async()=>{const workspace=await api('workspace');const instruments=await api('instruments/list',{});ws={...workspace,screens:instruments.views};};
+const reload=async()=>{workspaceRefresh=null;const workspace=await api('workspace');const instruments=await api('instruments/list',{});ws={...workspace,screens:instruments.views};};
 function toast(text){const t=$('#toast');t.textContent=text;t.classList.add('show');clearTimeout(toast.timer);toast.timer=setTimeout(()=>t.classList.remove('show'),3500);}
-function modal(title,body){if(!$('#modal').open)lastFocus=document.activeElement;$('#modal').innerHTML=`<div class="modalHead"><h2>${e(title)}</h2>${iconBtn('close','Закрыть','x')}</div>${body}`;if(!$('#modal').open)$('#modal').showModal();}
+function modal(title,body){if(!$('#modal').open)lastFocus=document.activeElement;$('#modal').innerHTML=`<div class="modalHead"><h2 id="modalHeading">${e(title)}</h2>${iconBtn('close','Закрыть','x')}</div>${body}`;if(!$('#modal').open)$('#modal').showModal();}
 function closeModal(){if($('#modal').open)$('#modal').close();}
 $('#modal').addEventListener('close',()=>lastFocus?.isConnected&&lastFocus.focus());
-function switchMenu(open){menuOpen=open;document.body.classList.toggle('nav-open',open);}
+function switchMenu(open,{focus=true}={}){
+  const changed=menuOpen!==open;
+  menuOpen=open;
+  document.body.classList.toggle('nav-open',open);
+  const toggle=$('#topContext [data-action="menu"]');
+  if(toggle){
+    const label=open?'Закрыть меню':'Открыть меню';
+    toggle.setAttribute('aria-expanded',String(open));
+    toggle.setAttribute('aria-label',label);
+    toggle.title=label;
+  }
+  if(!changed)return;
+  if(open){
+    menuReturnFocus=document.activeElement;
+    requestAnimationFrame(()=>document.querySelector('#sidebar [data-action="closeMenu"]')?.focus({preventScroll:true}));
+  }else{
+    const active=document.activeElement;
+    const fromMenu=document.querySelector('#sidebar')?.contains(active)||active===document.querySelector('#shade');
+    const target=menuReturnFocus?.isConnected?menuReturnFocus:toggle;
+    menuReturnFocus=null;
+    if(focus&&fromMenu)target?.focus({preventScroll:true});
+  }
+}
 function nav(next,value=''){
-  closeModal();switchMenu(false);filter='';
+  const fromMenu=menuOpen;
+  closeModal();switchMenu(false,{focus:!fromMenu});filter='';manualSelection=null;
+  if(fromMenu)menuFocusAfterRoute=true;
   const route=next==='home'?'':next+(value?'/'+encodeURIComponent(value):'');
   if(location.hash.slice(1)===route)loadRoute();else location.hash=route;
 }
@@ -45,6 +79,7 @@ async function loadRoute(){
   try{
     const nextSession=next==='chat'?await api('sessions/'+encodeURIComponent(value)):null;
     const applyTools=['instrument','instruments'].includes(next)?await toolsUI.load(next,value):null;
+    if(next==='view'&&workspaceRefresh)await workspaceRefresh;
     if(version!==routeVersion)return;
     if(applyTools){applyTools();ws.screens=toolsUI.savedViews();}
     page=next;session=nextSession;
@@ -53,6 +88,10 @@ async function loadRoute(){
     activeView=page==='view'?decodeURIComponent(value||''):'';
     if(page==='view'&&!allViews().some(v=>v.id===activeView)){nav('views');return;}
     draftInput=drafts.get(draftKey())||'';filter='';render();$('#content').scrollTop=0;window.scrollTo(0,0);
+    if(menuFocusAfterRoute){
+      menuFocusAfterRoute=false;
+      requestAnimationFrame(()=>document.querySelector('#topContext [data-action="menu"]')?.focus({preventScroll:true}));
+    }
     if(page==='chat')scrollChat();
   }catch(err){if(version===routeVersion){toast(err.message);nav('home');}}
 }
@@ -89,10 +128,25 @@ function sidebar(){
  <button class="accountButton" data-action="company"><span class="avatar">${e(initials)}</span><span><b>${e(short.startsWith('ИП ')?short.split(' ').slice(0,3).join(' '):short)}</b><small>Демо-компания</small></span>${I('down',15)}</button></div>`;
 }
 function top(){
- $('#topContext').innerHTML=`<div class="crumb">${iconBtn('menu','Открыть меню','menu')}<span class="crumbBase">${I('layers',17)} Рабочее пространство</span><i>/</i><span class="mobileBrand"><img src="/icon.svg" alt=""><strong>saldo<span>.</span></strong></span><b>${titleNames[page]}</b></div><button class="demo" data-action="demo"><i></i>Демо-среда</button>`;
+ $('#topContext').innerHTML=`<div class="crumb"><button type="button" class="iconBtn" data-action="menu" aria-label="Открыть меню" aria-controls="sidebar" aria-expanded="${menuOpen}" title="Открыть меню">${I('menu')}</button><span class="crumbBase">${I('layers',17)} Рабочее пространство</span><i>/</i><span class="mobileBrand"><img src="/icon.svg" alt=""><strong>saldo<span>.</span></strong></span><b>${titleNames[page]}</b></div><button class="demo" data-action="demo"><i></i>Демо-среда</button>`;
 }
 function composer(home=false){
-  return `<form class="composer ${home?'homeComposer':''}" id="composer"><label class="sr" for="ask">Сообщение ассистенту</label><textarea rows="2" maxlength="2000" id="ask" placeholder="Спросите о финансах или поручите задачу…">${e(draftInput)}</textarea><div class="composeFoot"><button type="button" class="scope" data-action="context">${I('bank',16)} Бизнес-банк ${I('down',13)}</button><div class="sendGroup"><span id="composeHint">Enter для отправки</span><button id="voiceButton" class="iconBtn" type="button" aria-label="Голосовой ввод" aria-pressed="false" ${busy?'disabled':''}>${I('mic',19)}</button><button class="send" type="submit" aria-label="Отправить сообщение" ${busy?'disabled':''}>${I('send',20)}</button></div></div><p class="voiceStatus" id="voiceStatus" role="status" hidden></p><button class="textBtn" id="voice-setup" type="button" hidden>Подготовить локальный русский пакет</button></form>`;
+  const failed=!busy&&failedSend?.sessionId===(page==='chat'?session?.id:null);
+  const file=attachmentDrafts.get(draftKey())?.file;
+  return `<form class="composer ${home?'homeComposer':''}" id="composer">
+    <label class="sr" for="ask">Сообщение ассистенту</label><textarea rows="2" maxlength="2000" id="ask" placeholder="Спросите о финансах или поручите задачу…" ${busy?'readonly':''}>${e(draftInput)}</textarea>
+    ${file?`<div class="attachmentChip">${I('doc',17)}<span>${e(file.name)}</span>${iconBtn('removeAttachment','Убрать документ','x')}</div>
+      <p class="formNote">${session?.pending?'Документ заменит текущую форму или черновик.':'Текст сообщения останется в черновике.'}</p>`:''}
+    <div class="composeFoot"><button type="button" class="scope" data-action="context">${I('bank',16)} Бизнес-банк ${I('down',13)}</button>
+      <div class="sendGroup"><span id="composeHint">Enter для отправки</span>
+        <label class="sr" for="attachmentFile">Документ PDF, DOCX или TXT</label>
+        <input id="attachmentFile" type="file" class="sr" tabindex="-1" accept=".pdf,.docx,.txt">
+        <button id="attachButton" class="iconBtn" type="button" data-action="attach" aria-label="Прикрепить документ" title="PDF, DOCX или TXT до 5 МБ" ${busy?'disabled':''}>${I('attach',19)}</button>
+        <button id="voiceButton" class="iconBtn" type="button" aria-label="Голосовой ввод" aria-pressed="false" ${busy?'disabled':''}>${I('mic',19)}</button>
+        <button class="send" type="submit" aria-label="${file?'Отправить документ':'Отправить сообщение'}" ${busy?'disabled':''}>${I('send',20)}</button></div>
+    </div>${failed?`<p class="formNote" role="status">${e(failedSend.error)} ${button('retryChat','Повторить отправку','','textBtn')}</p>`:''}
+    <p class="voiceStatus" id="voiceStatus" role="status" hidden></p><button class="textBtn" id="voice-setup" type="button" hidden>Подготовить локальный русский пакет</button>
+  </form>`;
 }
 function home(){
  const {sum,known,count,executed}=totals();
@@ -105,6 +159,7 @@ function home(){
  <section class="homeSection overview"><div class="sectionHead"><h2>Обзор бизнеса</h2>${button('views','Все представления','grid','textBtn')}</div><div class="metrics">${preview.map(p=>`<button data-action="view" data-value="${p.id}" class="metric"><span class="metricName">${I(p.icon,16)}${p.label}</span><strong>${e(p.value)} <small>${p.unit}</small></strong><span class="metricNote">${e(p.note)}</span></button>`).join('')}</div></section></div>`;
 }
 function detailRow(label,value){return `<div><dt>${e(label)}</dt><dd>${e(value)}</dd></div>`;}
+function financeRow(label,value){return `<div><dt>${e(label)}</dt><dd>${financeText(value,e)}</dd></div>`;}
 const riskLabels={high:'Высокий',medium:'Средний',low:'Низкий',insufficient_data:'Недостаточно данных'};
 const minorMoney=value=>value==null?'Нет оценки':money(value/100)+' BYN';
 function riskComparisonForm(row,endDate){
@@ -154,32 +209,68 @@ function card(c){
  if(c.kind==='instrumentAnswer')return `<div class="instrumentAnswer" data-answer="${e(c.id)}" data-explain="${c.explain===true}">Загружаем результат API…</div>`;
  if(c.kind==='instrumentList')return button('instruments','Открыть инструменты','layers','btn');
  if(c.kind==='instrumentSetup')return `<div class="result"><button class="primary" data-action="toolSetup" data-agent="${c.agent===true}" data-value="${e(c.provider)}" data-brief="${e(c.brief)}">Настроить и посмотреть экран</button></div>`;
- if(c.kind==='openView')return button('view','Открыть представление','grid','btn',c.id);
- const pending=session?.pending?.id===c.id;
+ if(c.kind==='openView')return ws.deletedViewIds?.includes(c.id)?'':button('view','Открыть представление','grid','btn',c.id);
+  const pending=session?.pending?.id===c.id&&session.messages.findLast(message=>message.card?.id===c.id)?.card===c;
+  if(c.kind==='paymentForm'){
+    return `<section class="result paymentResult"><div class="resultTitle">${badge('doc')}<b>Реквизиты перевода</b></div>
+      ${c.attachment?`<p class="formNote">Из документа «${e(c.attachment.name)}»</p>`:''}
+      ${pending?renderPaymentForm(c.id,c.fields)+button('cancel','Отменить','','textBtn',c.id):'<small class="muted">Форма закрыта</small>'}
+    </section>`;
+  }
  if(c.kind==='businessReport'||c.kind==='businessQuery'){
    const report=c.kind==='businessReport';
    const current=!report&&!session.pending&&session.messages.findLast(m=>m.role==='assistant')?.card===c;
    return `<div class="result businessResult"><div class="resultTitle">${badge(report?'layers':'grid','mint')}<b>${e(report?'Банк и реестры':c.title)}</b></div>
      <dl>${c.metrics.map(([label,value])=>detailRow(label,value)).join('')}</dl>
-     ${report?(c.sources.length?'<div class="sourceLinks">'+c.sources.map(x=>button('view',x.title+(x.origin==='demo'?' · демо':'')+(x.stamp?' · '+new Date(x.stamp).toLocaleDateString('ru-RU'):''),'link','btn',x.id)).join('')+'</div>':'')+(c.missing.length?button('integrations','Источники: '+c.missing.join(', '),'plug','textBtn'):''):
-     table(c.columns,c.rows.map(row=>row.map(e)))+'<div class="actions">'+button('view','Открыть источник','grid','btn',c.viewId)+(current?button('saveQuery','Сохранить выборку','plus','btn'):'')+'</div>'}</div>`;
+     ${report?(c.sources.length?'<div class="sourceLinks">'+c.sources.map(x=>button('view',x.title+(x.origin==='demo'?' · демо':'')+(x.stamp?' · '+new Date(x.stamp).toLocaleDateString('ru-RU'):''),'link','btn',x.id)).join('')+'</div>':'')+(c.missing.length?button('integrations','Не подключены: '+c.missing.join(', '),'plug','textBtn'):''):
+     table(c.columns,c.rows.map(row=>row.map(value=>e(displayCell(value)))))+'<div class="actions">'+(ws.views.some(v=>v.id===c.viewId)?button('view','Открыть источник','grid','btn',c.viewId):'')+(current&&ws.views.some(v=>v.id===c.viewId)?button('saveQuery','Сохранить выборку','plus','btn'):'')+'</div>'}</div>`;
  }
- if(c.kind==='entry')return `<div class="result"><b>${e(c.title)}</b><dl>${c.columns.map((k,i)=>detailRow(k,c.cells[i])).join('')}</dl>${decision(c,pending)}</div>`;
+ if(c.kind==='financialRegistry'){
+   const fields=Object.entries(c.mapping).map(([field,column])=>detailRow(({amount:'Сумма',currency:'Валюта',dueDate:'Дата оплаты',paymentStatus:'Статус оплаты',direction:'Направление',accountId:'Счёт',externalId:'Внешний ID',counterparty:'Контрагент',bankDocument:'Документ банка'})[field]??field,column)).join('');
+   const exclusions=new Map();
+   for(const row of c.excluded)exclusions.set(row.reason,(exclusions.get(row.reason)??0)+1);
+   return '<div class="result"><b>'+e(c.title)+'</b><dl>'+fields+detailRow('Будут учтены',c.eligible)+detailRow('Без счёта',c.unallocated)+'</dl>'+
+     (c.entries.length?table(['Дата оплаты','Сумма','Распределение'],c.entries.map(row=>[e(financeDate(row.date)),e(money(row.amount/100)+' '+row.currency),row.allocated?'Указан счёт':'Без счёта'])):'')+
+     (exclusions.size?'<p>'+e([...exclusions].map(([reason,n])=>(({'missing-date':'Нет даты','missing-currency':'Нет валюты','invalid-date':'Некорректная дата','unconfirmed-status':'Неопределённый статус'})[reason]??'Некорректные данные')+': '+n).join(' · '))+'</p>':'')+decision(c,pending)+'</div>';
+ }
+ if(c.kind==='entry')return `<div class="result"><b>${e(c.title)}</b><dl>${c.columns.map((k,i)=>detailRow(k,displayCell(c.cells[i]))).join('')}</dl>${decision(c,pending)}</div>`;
+ if(c.kind==='viewChange')return `<div class="result"><b>${e(c.title)}${c.nextTitle?' → '+e(c.nextTitle):''}</b>
+ <dl>${detailRow('Записей',c.matchCount??c.rowCount)}${detailRow('Зависимых представлений',c.dependents.length)}${c.query?detailRow('Условия',c.query.filters.map(f=>f.column+' '+(f.op??'=')+' '+f.values.join(' / ')).join('; ')||'Все строки'):''}</dl>
+ ${decision(c,pending)}</div>`;
  if(['view','source','linked','extend'].includes(c.kind))return `<div class="result"><div class="resultTitle">${badge('grid')}<b>${e(c.title)}</b></div><div class="chips">${c.columns.map(x=>'<span>'+e(x)+'</span>').join('')}</div>${c.layout&&c.layout.type!=='table'?'<small>'+e((c.layout.type==='board'?'Доска':'Календарь')+' · '+c.layout.column)+'</small>':''}${decision(c,pending)}</div>`;
-  if(c.kind==='forecast')return `<div class="result"><div class="resultTitle">${badge('trend','mint')}<b>Прогноз на декабрь</b></div><dl>${detailRow('Доступно сейчас',money(c.total)+' BYN')}${detailRow('Расходы по сценарию',money(c.spend)+' BYN')}${detailRow('Расчётный остаток',money(c.left)+' BYN')}</dl><small>Допущение · расходы как в ноябре, без новых поступлений.</small></div>`;
-  if(c.kind==='analysis')return `<div class="result"><div class="resultTitle">${badge('trend','mint')}<b>${e(c.title)}</b></div><dl>${c.rows.map(([label,value])=>detailRow(label,value)).join('')}</dl>${c.daily?.length?`<details><summary>Остатки по дням</summary><dl>${c.daily.map(point=>detailRow(date(point.date),money(point.balance)+' BYN')).join('')}</dl></details>`:''}<p class="analysisNote">${e(c.explanation)}</p></div>`;
- if(c.kind==='balance')return `<div class="result"><dl>${c.balances.map(a=>detailRow('Счёт •• '+a.accountNumber.slice(-4),money(a.balance)+' BYN')).join('')}</dl></div>`;
+  if(c.kind==='forecast')return `<div class="result financeResult"><div class="resultTitle">${badge('trend','mint')}<b>Прогноз на декабрь</b></div><dl>${financeRow('Доступно сейчас',money(c.total)+' BYN')}${financeRow('Расходы по сценарию',money(c.spend)+' BYN')}${financeRow('Расчётный остаток',money(c.left)+' BYN')}</dl><small>Допущение · расходы как в ноябре, без новых поступлений.</small></div>`;
+  if(c.kind==='analysis'&&c.comparison)return renderComparison(c,{escape:e,money,formatDate:financeDate,button,
+    active:Boolean(session?.financialScenario?.result&&session.messages.findLast(m=>m.card?.comparison)?.card===c)});
+  if(c.kind==='analysis')return `<div class="result financeResult"><div class="resultTitle">${badge('trend','mint')}<b>${e(c.title)}</b></div><dl>${c.rows.map(([label,value])=>financeRow(label,value)).join('')}</dl>${c.daily?.length?`<details><summary>Остатки по дням</summary><dl>${c.daily.map(point=>financeRow(date(point.date),money(point.balance)+' BYN')).join('')}</dl></details>`:''}<p class="analysisNote">${financeText(c.explanation,e)}</p></div>`;
+ if(c.kind==='balance')return `<div class="result financeResult"><dl>${c.balances.map(a=>financeRow('Счёт •• '+a.accountNumber.slice(-4),money(a.balance)+' BYN')).join('')}</dl></div>`;
   const r=c.row;
   const risk=c.risk?.revision===c.id?c.risk:null;
-   return `<div class="result"><div class="resultTitle">${badge(c.kind==='receipt'?'check':'doc',c.kind==='receipt'?'mint':'rose')}<div><small>${c.kind==='payment'?'Черновик платежа':e(r.status)}</small><b>${e(r.name)}</b></div></div><div class="bigNum">${money(r.amount)} <small>BYN</small></div><dl>${detailRow('Документ','№ '+r.id+' · '+date(r.date))}${detailRow('Назначение',r.purpose)}${detailRow('Счёт получателя',r.to)}${detailRow('БИК / УНП',r.bic+' / '+r.unp)}${detailRow('Счёт списания',r.from)}</dl>${c.kind==='payment'&&(risk||pending)?riskSummary(risk,r,pending):''}${c.kind==='payment'?decision(c,pending):c.kind==='found'?button('repeatFound','Повторить платёж','repeat','btn',r.name+' № '+r.id):''}</div>`;
+   const edit=c.kind==='payment'&&pending?`<details class="paymentEdit"><summary>Изменить реквизиты</summary>${renderPaymentForm(c.id,{
+     source:r.from,recipientName:r.name,recipientUnp:r.unp,recipientAccount:r.to,recipientBic:r.bic,amount:r.amount,purpose:r.purpose,
+   })}</details>`:'';
+   return `<div class="result"><div class="resultTitle">${badge(c.kind==='receipt'?'check':'doc',c.kind==='receipt'?'mint':'rose')}<div><small>${c.kind==='payment'?'Черновик платежа':e(r.status)}</small><b>${e(r.name)}</b></div></div><div class="bigNum">${money(r.amount)} <small>BYN</small></div><dl>${detailRow('Документ','№ '+r.id+' · '+date(r.date))}${detailRow('Назначение',r.purpose)}${detailRow('Счёт получателя',r.to)}${detailRow('БИК / УНП',r.bic+' / '+r.unp)}${detailRow('Счёт списания',r.from)}</dl>${c.kind==='payment'&&(risk||pending)?riskSummary(risk,r,pending):''}${edit}${c.kind==='payment'?decision(c,pending):c.kind==='found'?button('repeatFound','Повторить платёж','repeat','btn',r.name+' № '+r.id):''}</div>`;
+}
+function renderPaymentForm(revision,fields){
+  return paymentForm({revision,fields,accounts:ws.accounts,parties:ws.parties});
 }
 function decision(c,pending){
  if(!pending)return '<small class="muted">Запрос закрыт</small>';
- return `<div class="actions">${button('approve',({view:'Создать представление',linked:'Сохранить выборку',entry:'Добавить запись',extend:'Добавить поле',source:'Подключить источник'})[c.kind]||'Подтвердить отправку','check','primary',c.id)}${button('cancel','Отменить','','btn',c.id)}</div>`;
+ const label=({removeRow:'Удалить запись',updateRow:'Сохранить правку'})[c.operation]??
+   ({payment:'Подтвердить · получить код',view:'Создать представление',linked:'Сохранить выборку',entry:'Добавить запись',extend:'Добавить поле',source:'Подключить источник',financialRegistry:'Подключить к прогнозу',viewChange:'Подтвердить изменение'})[c.kind]??'Подтвердить';
+ return `<div class="actions">${button('approve',label,'check','primary',c.id)}${button('cancel','Отменить','','btn',c.id)}</div>`;
+}
+function evidence(message){
+  if(!message.reason)return '';
+  const steps=evidenceLines(message.trace);
+  return `<details class="answerEvidence"><summary>${I('layers',15)} Основание ответа</summary><p>${e(message.reason)}</p>
+    ${steps.length?`<p><b>Что проверил Saldo</b></p><ul>${steps.map(step=>`<li>${e(step)}</li>`).join('')}</ul>`:''}</details>`;
 }
 function chat(){
- const list=session.messages.map(m=>`<article class="msg ${m.role}">${m.role==='assistant'?'<div class="agentMini"><img src="/icon.svg" alt="">Saldo</div>':''}<p>${e(m.content)}</p>${card(m.card)}${m.reason?`<details><summary>${I('layers',15)} Основание ответа</summary><p>${e(m.reason)}</p>${(m.trace||[]).map(t=>`<code>${e(t.method)} ${e(t.path)} · ${e(t.status)}</code>`).join('')}</details>`:''}</article>`).join('');
- return `<div class="chatWrap"><div class="sectionHead"><h2>${e(session.title)}</h2>${iconBtn('new','Новый чат','plus')}</div><div class="messages" role="log">${list}${busy?'<div class="thinking">Saldo готовит ответ…</div>':''}</div><div class="chatCompose composerSlot">${composer()}</div></div>`;
+  const list=(session?.messages??[]).map(m=>`<article class="msg ${m.role}">${m.role==='assistant'?'<div class="agentMini"><img src="/icon.svg" alt="">Saldo</div>':''}
+    ${m.attachment?`<div class="messageFile">${I('doc',18)}<span>${e(m.attachment.name)}</span></div>`:`<p>${e(m.content)}</p>`}
+    ${card(m.card)}${evidence(m)}</article>`).join('');
+ const transient=outgoing?`<article class="msg user"><p>${e(outgoing)}</p></article><div class="thinking" role="status">Обрабатываю запрос…</div>`:'';
+ return `<div class="chatWrap"><div class="sectionHead"><h2>${e(session?.title??'Новый чат')}</h2>${iconBtn('new','Новый чат','plus')}</div><div class="messages" role="log">${list}${transient}</div><div class="chatCompose composerSlot">${composer()}</div></div>`;
 }
 function pageTitle(name,desc,action=''){return `<div class="pageTitle"><div><h1>${e(name)}</h1><p>${e(desc)}</p></div>${action}</div>`;}
 function viewList(){
@@ -202,15 +293,17 @@ function table(headers,rows,empty='Записей пока нет'){
 }
 function detailView(){
  const v=allViews().find(x=>x.id===activeView);
+ const manageable=['custom','linked'].includes(v.source);
+ const management=manageable?button('renameView','Переименовать','edit','btn',v.id)+button('removeView','Удалить','trash','btn',v.id):'';
  return button('views','Все представления','grid','textBtn backLink')+pageTitle(v.title,v.sub,v.rows&&!v.readOnly?button('addRow','Добавить запись','plus','primary'):'')+
-   (v.rows?`<div class="viewTools">${button('analyze','Спросить о данных','sparkle','btn','Покажи таблицу «'+v.title+'»')}${button('chooseFilter','Выборка','options','btn',v.id)}${v.source==='custom'?button('extendView','Добавить поле','plus','btn',v.id):''}${v.updatedAt?'<small>'+e((({demo:'Демо',file:'Файл',api:'API'})[v.origin]||'Реестр')+' · '+new Date(v.updatedAt).toLocaleString('ru-RU'))+'</small>':''}</div>`:'')+
+   (v.rows?`<div class="viewTools">${button('analyze','Спросить о данных','sparkle','btn','Покажи таблицу «'+v.title+'»')}${button('chooseFilter','Выборка','options','btn',v.id)}${v.source==='linked'?button('editFilters','Изменить фильтры','edit','btn',v.id):''}${v.source==='custom'?button('extendView','Добавить поле','plus','btn',v.id):''}${management}${button('exportView','Скачать CSV','doc','btn',v.id)}${manualSelection?.id===v.id?button('saveManual','Сохранить выборку','plus','btn',v.id)+button('clearManual','Сбросить выборку','','btn'):''}${v.updatedAt?'<small>'+e((({demo:'Демо',file:'Файл',api:'API'})[v.origin]||'Реестр')+' · '+new Date(v.updatedAt).toLocaleString('ru-RU'))+'</small>':''}</div>`:'')+
    `<label class="searchBox">${I('search',17)}<input type="search" id="filter" value="${e(filter)}" aria-label="Поиск по таблице" placeholder="Поиск по таблице"></label><div id="records">${viewRecords(v)}</div>`;
 }
 function groupedRecords(v){
  const index=v.columns.indexOf(v.layout.column), groups=new Map();
  for(const r of v.rows){
-   if(!r.cells.some(x=>x.toLowerCase().includes(filter.trim().toLowerCase())))continue;
-   const key=r.cells[index]||'Без группы';
+   if(!r.cells.some(x=>String(x??'').toLowerCase().includes(filter.trim().toLowerCase())))continue;
+   const key=displayCell(r.cells[index]);
    if(!groups.has(key))groups.set(key,[]);
    groups.get(key).push(r);
  }
@@ -218,10 +311,11 @@ function groupedRecords(v){
  const agenda=v.layout.type==='agenda';
  return `<div class="recordGroups ${agenda?'agenda':'board'}">${[...groups.keys()].sort((a,b)=>a.localeCompare(b,'ru')).map(k=>
    `<section class="recordGroup"><header><h2>${e(agenda&&/^\d{4}-\d{2}-\d{2}$/.test(k)?date(k):k)}</h2><span>${groups.get(k).length}</span></header>
-   ${groups.get(k).map(r=>`<article><b>${e(r.cells[0]||'Запись')}</b><dl>${v.columns.map((c,i)=>i===0||i===index?'':detailRow(c,r.cells[i]||'—')).join('')}</dl>
+   ${groups.get(k).map(r=>`<article><b>${e(displayCell(r.cells[0]))}</b><dl>${v.columns.map((c,i)=>i===0||i===index?'':detailRow(c,displayCell(r.cells[i]))).join('')}</dl>
    ${v.readOnly?'':iconBtn('editRow','Изменить строку','edit',r.id)+iconBtn('deleteRow','Удалить строку','trash',r.id)}</article>`).join('')}</section>`).join('')}</div>`;
 }
 function viewRecords(v){
+ if(manualSelection?.id===v.id)v={...v,rows:manualSelection.rows};
  if(v.layout?.type==='board'||v.layout?.type==='agenda')return groupedRecords(v);
  let headers,rows;
  if(v.id==='accounts'){headers=['Счёт','Доступный остаток'];rows=ws.accounts.map(a=>[e(a.account),a.balance===null?'Нет данных':money(a.balance)+' BYN']);}
@@ -230,8 +324,11 @@ function viewRecords(v){
  else{
    const editable=!v.readOnly;
    headers=editable?[...v.columns,'Действия']:v.columns;
-   const records=v.template==='calendar'?[...v.rows].sort((a,b)=>a.cells[1].localeCompare(b.cells[1])):v.rows;
-   rows=records.map(r=>[...r.cells.map(e),...(editable?[iconBtn('editRow','Изменить строку','edit',r.id)+iconBtn('deleteRow','Удалить строку','trash',r.id)]:[])]);
+   const records=v.template==='calendar'&&!v.query?.sort&&!manualSelection?.query.sort?[...v.rows].sort((a,b)=>String(a.cells[1]??'').localeCompare(String(b.cells[1]??''))):v.rows;
+   const needle=filter.trim().toLowerCase();
+   rows=records.filter(r=>r.cells.some(cell=>String(cell??'').toLowerCase().includes(needle)))
+     .map(r=>[...r.cells.map(value=>e(displayCell(value))),...(editable?[iconBtn('editRow','Изменить строку','edit',r.id)+iconBtn('deleteRow','Удалить строку','trash',r.id)]:[])]);
+   return table(headers,rows,needle?'По вашему запросу ничего не найдено':'Записей пока нет');
  }
  const matches=rows.filter(row=>row.some(cell=>cell.replace(/<[^>]+>/g,'').toLowerCase().includes(e(filter.trim().toLowerCase()))));
  return table(headers,matches,filter?'По вашему запросу ничего не найдено':'Записей пока нет');
@@ -275,7 +372,7 @@ function syncViewport(){
  const editing=document.activeElement?.matches('input,textarea');
  document.body.classList.toggle('keyboard-open',!!editing && window.innerHeight-viewport.height>90);
 }
-phoneLayout.addEventListener('change',()=>{placeComposer();syncViewport();if(page==='chat')scrollChat();});
+phoneLayout.addEventListener('change',()=>{if(phoneLayout.matches)switchMenu(false);placeComposer();syncViewport();if(page==='chat')scrollChat();});
 window.visualViewport?.addEventListener('resize',syncViewport);
 window.visualViewport?.addEventListener('scroll',syncViewport);
 document.addEventListener('focusin',syncViewport);
@@ -302,59 +399,224 @@ function audit(){
 }
 function render(){
  voice?.cancel();voice=null;
- sidebar();top();phoneTabs();$('#mobileDock').replaceChildren();const content=$('#content');content.className=page==='home'?'home':page==='chat'?'chatPage':'inner';
- content.innerHTML=page==='instruments'?toolsUI.catalog():page==='instrument'?toolsUI.screen():page==='home'?home():page==='chat'?chat():page==='views'?viewList():page==='view'?detailView():page==='integrations'?integrations():page==='sessions'?sessionsPage():audit();
+ fieldVoices.forEach(controller=>controller.cancel());
+ fieldVoices=[];
+ sidebar();top();phoneTabs();$('#mobileDock').replaceChildren();const content=$('#content');
+ const writingChat=page==='chat'||Boolean(outgoing);
+ content.className=writingChat?'chatPage':page==='home'?'home':'inner';
+ content.innerHTML=writingChat?chat():page==='instruments'?toolsUI.catalog():page==='instrument'?toolsUI.screen():page==='home'?home():page==='views'?viewList():page==='view'?detailView():page==='integrations'?integrations():page==='sessions'?sessionsPage():audit();
  placeComposer();syncViewport();
  toolsUI.hydrate(content);
  const input=$('#ask');
  const voiceController=ws.serverVoice&&globalThis.isSecureContext&&navigator.mediaDevices?.getUserMedia&&globalThis.MediaRecorder?bindServerVoice:bindVoice;
- if(input)voice=voiceController({button:$('#voiceButton'),input,status:$('#voiceStatus'),hint:$('#composeHint'),onInput:()=>saveDraft(input.value)});
+ if(input){
+   $('#voiceButton').addEventListener('click',()=>fieldVoices.forEach(controller=>controller.cancel()));
+   voice=voiceController({button:$('#voiceButton'),input,status:$('#voiceStatus'),hint:$('#composeHint'),onInput:()=>saveDraft(input.value)});
+ }
+ for(const button of document.querySelectorAll('[data-field-mic]')){
+   const field=button.dataset.fieldMic;
+   const input=button.form.elements.namedItem(field);
+   const status=button.closest('.paymentField').querySelector('[data-field-status]');
+   button.addEventListener('click',()=>{
+     if(busy)return;
+     voice?.cancel();
+     fieldVoices.filter(other=>other!==controller).forEach(other=>other.cancel());
+   });
+   const controller=voiceController({
+     button,input,status,setup:null,label:`Продиктовать: ${button.dataset.label}`,onInput:()=>{},
+     formatTranscript:text=>{
+       if(field!=='source')return paymentTranscript(field,text);
+       const number=paymentTranscript('recipientAccount',text);
+       const matches=ws.accounts.filter(({account})=>account===number||/^\d{4}$/.test(number)&&account.endsWith(number));
+       return matches.length===1?matches[0].account:'';
+     },
+   });
+   fieldVoices.push(controller);
+ }
 }
 function scrollChat(){requestAnimationFrame(()=>{
  const area=phoneLayout.matches?$('#content'):document.scrollingElement;
  if(area)area.scrollTop=area.scrollHeight;
-});}
+ });}
+function setChatBusy(value){
+  busy=value;
+  document.body.classList.toggle('sending',value);
+  for(const button of document.querySelectorAll('.send,#voiceButton,#attachButton,[data-field-mic]'))button.disabled=value;
+  if(!value)$('.thinking')?.remove();
+}
+function showChat(next){
+  lastChat=next.id;session=next;page='chat';
+  history.replaceState(null,'','#chat/'+next.id);
+  draftInput=drafts.get(draftKey())||'';
+  render();scrollChat();
+}
+function codeModal({revision,code}){
+  if(String(session.pending?.id)!==String(revision))return;
+  const {row}=session.pending;
+  [...document.querySelectorAll('[data-action="approve"]')].find(el=>el.dataset.value===String(revision))?.focus();
+  modal('Подтвердите перевод кодом',`<form id="paymentCode" data-revision="${e(revision)}">
+    <div class="smsPreview"><strong>Демо-SMS</strong><output aria-label="Демонстрационный код">${e(code)}</output></div>
+    <p class="formNote">Перевод <strong>${e(money(row.amount))} BYN</strong> для ${e(row.name)}.</p>
+    <p class="formNote">Настоящее SMS не отправляется. Код действует пять минут.</p>
+    <label>Шесть цифр<input name="code" inputmode="numeric" pattern="[0-9]{6}" minlength="6" maxlength="6" autocomplete="one-time-code" autofocus required></label>
+    <div class="actions"><button type="submit" class="primary">Отправить перевод</button>
+      ${button('approve','Получить новый код','','btn',revision)}</div>
+    <p class="formIssue" role="alert"></p>
+  </form>`);
+}
 async function send(text,expected,screenId){
  if(busy||!text.trim())return;
  const prevId=page==='chat'?session.id:screenId?viewThreads.get(screenId)??null:null;
+ const workspaceViewId=page==='view'&&ws.views.some(view=>view.id===activeView)?activeView:undefined;
  const key=draftKey();
- const requestId=failedSend?.text===text&&failedSend?.sessionId===prevId?failedSend.id:uuid();
-  busy=true;draftInput=text;voice?.cancel();closeModal();switchMenu(false);
-  const sendButton=$('.send');if(sendButton)sendButton.disabled=true;
-  const voiceButton=$('#voiceButton');if(voiceButton)voiceButton.disabled=true;
- const feedback=document.createElement('p');feedback.className='agentWorking';feedback.setAttribute('role','status');
- feedback.textContent='Агент выполняет запрос…';($('#composer')??$('#content')).prepend(feedback);
- document.body.classList.add('sending');
+ const prior=failedSend?.text===text&&failedSend?.sessionId===prevId&&
+   (expected==null||expected===failedSend.expected)?failedSend:null;
+ const requestId=prior?.id??uuid(),confirmation=prior?.expected??expected;
+ const started=performance.now(),route=routeVersion,company=client;
+ let verification,installed;
+ setChatBusy(true);outgoing=text;draftInput='';closeModal();switchMenu(false);
+ render();scrollChat();
+ performance.measure('saldo.chat.optimistic',{start:started,end:performance.now()});
+ const httpStarted=performance.now();
  try{
-   const next=await api('chat',{text,sessionId:prevId,requestId,expected,screenId});
-   await reload();failedSend=null;drafts.delete(key);lastChat=next.id;session=next;draftInput='';page='chat';history.replaceState(null,'','#chat/'+next.id);
-   render();scrollChat();
-   const card=next.messages.at(-1)?.card;
-   if(card?.kind==='installedInstrument'){viewThreads.set(card.id,next.id);nav('instrument',card.id);}
- }catch(err){failedSend={text,sessionId:prevId,id:requestId};toast(err.message);if($('#ask')){$('#ask').value=text;drafts.set(key,text);resizeComposer();}}
- finally{feedback.remove();busy=false;document.body.classList.remove('sending');if($('.send'))$('.send').disabled=false;if($('#voiceButton'))$('#voiceButton').disabled=false;if($('.thinking'))$('.thinking').remove();}
+   const next=await api('chat',{text,sessionId:prevId,requestId,expected:confirmation,workspaceViewId,screenId},AbortSignal.timeout(150000));
+   performance.measure('saldo.chat.http',{start:httpStarted,end:performance.now()});
+   failedSend=null;drafts.delete(key);
+   if(route===routeVersion&&client===company){
+     lastChat=next.id;session=next;draftInput='';page='chat';history.replaceState(null,'','#chat/'+next.id);
+     ws.sessions=[{id:next.id,title:next.title,count:next.messages.length},...ws.sessions.filter(item=>item.id!==next.id)];
+     verification=next.paymentVerification;
+     const last=next.messages.at(-1)?.card;if(last?.kind==='installedInstrument'){viewThreads.set(last.id,next.id);installed=last.id;}
+   }
+   const refresh=api('workspace').then(data=>{if(client===company&&workspaceRefresh===refresh){ws={...data,screens:ws.screens};sidebar();}})
+     .catch(()=>{}).finally(()=>{if(workspaceRefresh===refresh)workspaceRefresh=null;});
+   workspaceRefresh=refresh;
+ }catch(err){
+   const error=err.name==='TimeoutError'?'Сервер не успел ответить.':(err.message||'Не удалось отправить сообщение.');
+   failedSend={text,expected:confirmation,sessionId:prevId,id:requestId,error};
+   drafts.set(key,text);if(route===routeVersion)draftInput=text;
+ }
+ finally{
+   const paintStarted=performance.now();
+   setChatBusy(false);outgoing=null;render();
+   if(page==='chat')scrollChat();
+   if(verification)codeModal(verification);
+   else if(installed)nav('instrument',installed);
+   performance.measure('saldo.chat.render',{start:paintStarted,end:performance.now()});
+ }
+}
+async function sendAttachment(){
+  const key=draftKey();
+  const queued=attachmentDrafts.get(key);
+  if(!queued||busy)return;
+  const {file,id}=queued;
+  const sessionId=page==='chat'?session.id:null;
+  setChatBusy(true);voice?.cancel();fieldVoices.forEach(controller=>controller.cancel());
+  try{
+    const response=await fetch('/api/chat/attachment',{method:'POST',headers:{
+      'X-Client-Id':client,'Content-Type':'application/octet-stream','X-Request-Id':id,
+      'X-File-Name':encodeURIComponent(file.name),...(sessionId&&{'X-Session-Id':sessionId}),
+    },body:file});
+    const next=await response.json();
+    if(!response.ok)throw Error(next.error||'Не удалось прочитать документ.');
+    await reload();
+    attachmentDrafts.delete(key);
+    if(!sessionId&&drafts.has(key)){
+      drafts.set(client+'/'+next.id,drafts.get(key));
+      drafts.delete(key);
+    }
+    showChat(next);
+  }catch(error){toast(error.message);}
+  finally{setChatBusy(false);}
+}
+async function submitPayment(form,data,verify){
+  if(busy)return;
+  const output=form.querySelector('.formIssue');
+  const submit=form.querySelector('[type=submit]');
+  const fields=form.querySelector('fieldset')??form.elements.namedItem('code');
+  const payload={sessionId:session.id,revision:form.dataset.revision,
+    ...(verify?{code:data.get('code')}:{fields:Object.fromEntries(data)})};
+  const signature=JSON.stringify(payload);
+  let request=paymentRequests.get(form);
+  if(request?.signature!==signature){
+    request={signature,id:uuid()};
+    paymentRequests.set(form,request);
+  }
+  submit.disabled=true;
+  fields.disabled=true;
+  output.textContent='';
+  setChatBusy(true);voice?.cancel();fieldVoices.forEach(controller=>controller.cancel());
+  const route=routeVersion,company=client;
+  try{
+    const next=await api(verify?'payment/verify':'payment/form',{...payload,requestId:request.id});
+    await reload();
+    if(route===routeVersion&&client===company){closeModal();showChat(next);}
+    else toast('Ответ получен, но экран изменился. Откройте чат заново.');
+  }catch(error){output.textContent=error.message;}
+  finally{fields.disabled=false;submit.disabled=false;setChatBusy(false);}
 }
 function viewForm(){modal('Новое представление',`<form id="viewForm"><label>Название<input name="title" maxlength="70" required placeholder="Например, закупки"></label><label>Колонки через запятую<textarea name="columns" required placeholder="Поставщик, Сумма, Статус"></textarea></label><label>Вид<select name="layout"><option value="table">Таблица</option><option value="board">Доска</option><option value="agenda">Календарь</option></select></label><label hidden>Колонка группировки<input name="group" maxlength="48" placeholder="Например, Статус или Срок"></label><div class="actions"><button class="primary">Создать представление</button></div></form>`);}
 function rowForm(rowId=''){
  const v=ws.views.find(x=>x.id===activeView),row=v.rows.find(r=>r.id===rowId);
+ rowSubmission=createSubmission(uuid);
  const fields=v.columns.map((c,i)=>{
-   const value=row?.cells[i]||'';
+   const value=row?.cells[i]??'';
    if(v.template==='calendar'&&c==='Статус')return '<label>Статус<select name="cell">'+['К оплате','Оплачен'].map(x=>`<option ${x===value?'selected':''}>${x}</option>`).join('')+'</select></label>';
    const type=(v.template&&c==='Срок')||(v.layout?.type==='agenda'&&v.layout.column===c)?'date':v.template&&c==='Сумма, BYN'?'number':'text';
    return `<label>${e(c)}<input name="cell" type="${type}" ${type==='number'?'min="0" step="0.01"':''} maxlength="400" value="${e(value)}"></label>`;
  }).join('');
- modal(row?'Изменить запись':'Новая запись',`<form id="rowForm" data-row="${e(rowId)}">${fields}<button class="primary">Сохранить</button></form>`);
+ modal(row?'Изменить запись':'Новая запись',`<form id="rowForm" data-row="${e(rowId)}" data-view="${e(v.id)}">${fields}<button class="primary">Сохранить</button></form>`);
+}
+const filterOperators=[['eq','Равно'],['number','Число равно'],['ne','Не равно'],['gt','Больше'],['gte','Не меньше'],['lt','Меньше'],['lte','Не больше'],['contains','Содержит'],['empty','Пусто']];
+const columnOptions=(view,selected)=>view.columns.map(column=>'<option '+(column===selected?'selected':'')+'>'+e(column)+'</option>').join('');
+function filterRule(view,rule={}){
+ return `<fieldset class="workspaceFilterRule"><legend>Условие</legend>
+ <label>Колонка<select name="column">${columnOptions(view,rule.column)}</select></label>
+ <label>Оператор<select name="operator">${filterOperators.map(([id,label])=>`<option value="${id}" ${(rule.op??'eq')===id?'selected':''}>${label}</option>`).join('')}</select></label>
+ <label>Значение${rule.values?.length>1?'<textarea name="value" data-multiple rows="2">'+e(rule.values.join('\n'))+'</textarea>':
+   '<input name="value" maxlength="400" value="'+e(rule.values?.[0]??'')+'">'}</label>
+ ${button('removeRule','Убрать условие','','textBtn')}</fieldset>`;
+}
+function filterForm(view,edit){
+ const query=edit?view.query:manualSelection?.id===view.id?manualSelection.query:null;
+ modal(edit?'Изменить сохранённые фильтры':'Выборка из «'+view.title+'»',`<form id="manualFilter" data-view="${e(view.id)}" data-edit="${edit}">
+ <div class="workspaceFilterRules">${(query?.filters??[]).map(rule=>filterRule(view,rule)).join('')}</div>
+ ${button('addRule','Добавить условие','plus','btn',view.id)}
+ <label>Сортировка<select name="sort"><option value="">Не сортировать</option>${columnOptions(view,query?.sort?.column)}</select></label>
+ <label>Порядок<select name="direction"><option value="asc">По возрастанию</option><option value="desc" ${query?.sort?.direction==='desc'?'selected':''}>По убыванию</option></select></label>
+ <button class="primary">${edit?'Предпросмотр':'Применить'}</button></form>`);
+}
+async function previewWorkspace(body){
+ const proposal=await api('views',{action:'previewChange',...body});
+ const labels={rename:'Переименовать',delete:'Удалить',filters:'Изменить фильтры',extend:'Добавить поле',save:'Сохранить выборку'};
+ const detail=proposal.operation==='delete'?(ws.views.find(v=>v.id===proposal.viewId)?.source==='linked'
+   ?'Исходная таблица и её записи сохранятся.':'Будут удалены строки этой таблицы. Банковские данные и интеграции сохранятся.'):'';
+ modal(labels[proposal.operation]+'?',`<p><b>${e(proposal.title)}</b>${proposal.nextTitle?' → '+e(proposal.nextTitle):''}${proposal.field?' · '+e(proposal.field):''}</p>
+ <p>Записей: ${e(proposal.matchCount??proposal.rowCount)} · зависимых представлений: ${e(proposal.dependents.length)}</p>
+ ${detail?'<p>'+e(detail)+'</p>':''}${proposal.blocked?'<p>Сначала удалите зависимые представления: '+e(proposal.dependents.join(', '))+'.</p>':''}
+ <div class="actions">${button('close','Отмена','','btn')}${proposal.blocked?'':button('confirmViewChange','Подтвердить','check','primary',proposal.id)}</div>`);
+}
+async function refreshManual(){
+ if(manualSelection?.id===activeView){
+   const {id,query}=manualSelection;
+   const result=await api('views',{action:'query',id,query});
+   manualSelection={id,query,rows:result.rows};
+ }
 }
 async function action(a,v,el){
  if(busy)return;
  if(a.startsWith('tool')){await toolsUI.act(a,v,el);return;}
+ if(a==='retryChat'&&failedSend){await send(failedSend.text,failedSend.expected);return;}
+ if(a==='prefill'&&$('#ask')){saveDraft(v);$('#ask').value=v;$('#ask').focus();resizeComposer();return;}
  if(a==='assistantTab'){nav(lastChat?'chat':'home',lastChat);return;}
  if(a==='more'){modal('Рабочее пространство','<div class="choices">'+button('company',cleanName(ws.client.name),'building','choice')+button('instruments','Мои инструменты','layers','choice')+button('integrations','Интеграции','plug','choice')+button('audit','Журнал действий','clock','choice')+button('demo','Демо-среда','shield','choice')+'</div>');return;}
  if(['home','chat','views','view','integrations','audit','sessions','instruments','instrument'].includes(a)){nav(a,v);return;}
  if(a==='new'){nav('home');requestAnimationFrame(()=>$('#ask')?.focus());}
- if(a==='menu')switchMenu(true);
+ if(a==='menu')switchMenu(!menuOpen);
  if(a==='closeMenu')switchMenu(false);
- if(a==='close')closeModal();
+  if(a==='close')closeModal();
+  if(a==='attach')$('#attachmentFile')?.click();
+  if(a==='removeAttachment'){attachmentDrafts.delete(draftKey());render();$('#attachButton')?.focus();}
   if(a==='prompt')await send(prompts()[Number(v)].text);
   if(a==='analyze')await send(v);
  if(a==='approve'||a==='cancel')await send(a==='approve'?'Подтверждаю':'Отмена',v);
@@ -365,12 +627,42 @@ async function action(a,v,el){
  if(a==='switch'){lastChat='';client=v;localStorage.setItem('saldo-client',v);await reload();nav('home');}
  if(a==='history')modal('История чатов',`<div class="choices">${ws.sessions.map(s=>button('chat',s.title,'chat','choice',s.id)).join('')}</div>`);
  if(a==='context')modal('Контекст ассистента',`<div class="context"><div>${badge('bank')}<b>${e(cleanName(ws.client.name))}</b></div><p>Ассистент использует синтетические счета, операции и справочник контрагентов выбранной компании.</p>${button('company','Сменить компанию','building','btn')}</div>`);
- if(a==='demo')modal('Демо-среда',`<div class="context"><div>${badge('shield','mint')}<b>Локальный прототип</b></div><p>Синтетические данные банка. Дата сценария — 1 декабря 2026 года. Все платежи симулируются.</p><p>Можно проверить обработку сбоя. Следующий вызов банковского API вернёт ошибку 500.</p>${button('failure',ws.failNext?'Отключить сбой':'Включить сбой на один вызов','options','btn')}</div>`);
+  if(a==='demo')modal('Демо-среда',`<div class="context"><div>${badge('shield','mint')}<b>Локальный прототип</b></div><p>Синтетические данные банка. Дата сценария — 1 декабря 2026 года. Все платежи симулируются.</p><p><a class="exampleDownload" href="/demo-invoice.txt" download>Скачать пример счёта для загрузки в чат</a></p><p>Можно проверить обработку сбоя. Следующий вызов банковского API вернёт ошибку 500.</p>${button('failure',ws.failNext?'Отключить сбой':'Включить сбой на один вызов','options','btn')}</div>`);
  if(a==='failure'){await api('demo/failure',{enabled:!ws.failNext});await reload();closeModal();render();toast(ws.failNext?'Следующий вызов вернёт ошибку 500':'Сбой отключён');}
  if(a==='createView')viewForm();
  if(a==='addRow'||a==='editRow')rowForm(v);
  if(a==='deleteRow')modal('Удалить запись?',`<p>Строка будет удалена из этой таблицы.</p><div class="actions">${button('close','Оставить')}${button('confirmDelete','Удалить','trash','primary',v)}</div>`);
- if(a==='confirmDelete'){await api('views',{action:'removeRow',id:activeView,rowId:v});await reload();closeModal();render();}
+ if(a==='confirmDelete'){await api('views',{action:'removeRow',id:activeView,rowId:v});await reload();await refreshManual();closeModal();render();}
+ if(a==='clearManual'){manualSelection=null;render();}
+ if(a==='exportView'){
+   const view=ws.views.find(item=>item.id===v);
+   const rows=manualSelection?.id===v?manualSelection.rows:view.rows;
+   const needle=filter.trim().toLowerCase();
+   const csv=workspaceCsv(view.columns,rows.filter(row=>row.cells.some(cell=>String(cell??'').toLowerCase().includes(needle))).map(row=>row.cells));
+   const url=URL.createObjectURL(new Blob(['\uFEFF',csv],{type:'text/csv;charset=utf-8'}));
+   const link=document.createElement('a');link.href=url;link.download=view.title+'.csv';link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+ }
+ if(a==='renameView'||a==='saveManual'){
+   const view=ws.views.find(x=>x.id===v);
+   const mode=a==='renameView'?'rename':'save';
+   modal(a==='renameView'?'Переименовать «'+view.title+'»':'Сохранить выборку',`<form id="workspaceTitle" data-view="${e(v)}" data-operation="${mode}"><label>Название<input name="title" maxlength="70" required value="${mode==='rename'?e(view.title):''}"></label><button class="primary">Предпросмотр</button></form>`);
+ }
+ if(a==='removeView')await previewWorkspace({operation:'delete',id:v});
+ if(a==='confirmViewChange'&&!manualPending){
+   manualPending=true;
+   try{
+     const result=await api('views',{action:'confirmChange',id:v});
+     await reload();closeModal();
+     if(result.deleted)nav('views');else if(result.source==='linked'&&result.id!==activeView)nav('view',result.id);
+     else{manualSelection=null;render();}
+   }finally{manualPending=false;}
+ }
+ if(a==='editFilters'||a==='chooseFilter')filterForm(ws.views.find(x=>x.id===v),a==='editFilters');
+ if(a==='addRule'){
+   const rules=$('.workspaceFilterRules');
+   if(rules.children.length<12)rules.insertAdjacentHTML('beforeend',filterRule(ws.views.find(x=>x.id===v)));
+ }
+ if(a==='removeRule')el.closest('.workspaceFilterRule').remove();
  if(a==='sourceAPI')await previewSource(v,'api');
  if(a==='sourceDemo')await previewSource(v,'demo');
  if(a==='sourceFile'){
@@ -384,11 +676,7 @@ async function action(a,v,el){
  if(a==='commitSource'){const view=await api('sources/confirm',{source:v,id:el.dataset.preview});await reload();nav('view',view.id);}
  if(a==='extendView'){
    const view=ws.views.find(x=>x.id===v);
-   modal('Новое поле в «'+view.title+'»',`<form id="extendView" data-view="${e(v)}"><label>Название колонки<input name="field" maxlength="48" required></label><button class="primary">Предпросмотр в чате</button></form>`);
- }
- if(a==='chooseFilter'){
-   const view=ws.views.find(x=>x.id===v);
-   modal('Выборка из «'+view.title+'»',`<form id="chooseFilter" data-view="${e(v)}"><label>Колонка<select name="column">${view.columns.map(c=>'<option>'+e(c)+'</option>').join('')}</select></label><label>Точное значение<input name="value" maxlength="160" required></label><button class="primary">Показать в чате</button></form>`);
+   modal('Новое поле в «'+view.title+'»',`<form id="extendView" data-view="${e(v)}"><label>Название колонки<input name="field" maxlength="48" required></label><button class="primary">Предпросмотр</button></form>`);
  }
  if(a==='saveQuery')modal('Сохранить живую выборку','<form id="saveQuery"><label>Название<input name="title" maxlength="70" required placeholder="Например, к оплате"></label><button class="primary">Подготовить представление</button></form>');
 
@@ -414,7 +702,12 @@ document.addEventListener('submit',async ev=>{
  ev.preventDefault();const f=ev.target,data=new FormData(f);
  try{
     if(['instrumentPlan','instrumentKey','instrumentMove','instrumentInstruction'].includes(f.id)){await toolsUI.submit(f,data);return;}
-    if(f.id==='composer'){await send($('#ask').value,session?.confirmFromCard===session?.pending?.id?undefined:session?.pending?.id);return;}
+     if(f.id==='composer'){
+       if(attachmentDrafts.has(draftKey()))await sendAttachment();
+       else await send($('#ask').value);
+       return;
+     }
+     if(f.matches('.paymentForm')||f.id==='paymentCode'){await submitPayment(f,data,f.id==='paymentCode');return;}
     if(f.matches('.riskCompareForm')){await compareRisk(f,data);return;}
    if(f.id==='sourceFile'){
      const file=data.get('file');
@@ -424,16 +717,38 @@ document.addEventListener('submit',async ev=>{
        await previewSource(f.dataset.source,'file',records);
      }catch(err){f.querySelector('.formIssue').textContent=err.message;}return;
    }
-   if(f.id==='extendView'){const view=ws.views.find(x=>x.id===f.dataset.view);await send('Добавь поле «'+data.get('field')+'» в таблицу «'+view.title+'»');return;}
-   if(f.id==='chooseFilter'){const view=ws.views.find(x=>x.id===f.dataset.view);await send('Покажи таблицу «'+view.title+'» где '+data.get('column')+' = '+data.get('value'));return;}
+   if(f.id==='extendView'){await previewWorkspace({operation:'extend',id:f.dataset.view,field:data.get('field')});return;}
+   if(f.id==='workspaceTitle'){
+     await previewWorkspace({operation:f.dataset.operation,id:f.dataset.view,title:data.get('title'),query:manualSelection?.query});return;
+   }
+   if(f.id==='manualFilter'){
+     const operators=data.getAll('operator'),values=[...f.querySelectorAll('[name="value"]')];
+     const query={filters:data.getAll('column').map((column,i)=>({column,...(operators[i]==='eq'?{}:{op:operators[i]}),
+       values:operators[i]==='empty'?[]:values[i].dataset.multiple!==undefined?values[i].value.split('\n'):[values[i].value]})),
+       ...(data.get('sort')&&{sort:{column:data.get('sort'),direction:data.get('direction')}})};
+     if(f.dataset.edit==='true')await previewWorkspace({operation:'filters',id:f.dataset.view,query});
+     else{
+       const result=await api('views',{action:'query',id:f.dataset.view,query});
+       manualSelection={id:f.dataset.view,query,rows:result.rows};closeModal();render();
+     }
+     return;
+   }
    if(f.id==='saveQuery'){await send('Сохрани выборку как «'+data.get('title')+'»');return;}
    if(f.id==='viewForm'){const view=await api('views',{action:'create',title:data.get('title'),columns:data.get('columns').split(',').map(s=>s.trim()).filter(Boolean),layout:{type:data.get('layout'),column:data.get('group')?.trim()}});await reload();nav('view',view.id);}
-   if(f.id==='rowForm'){await api('views',{action:'row',id:activeView,rowId:f.dataset.row,cells:data.getAll('cell')});await reload();closeModal();render();}
+   if(f.id==='rowForm'){
+     const submission=rowSubmission;
+     const payload=submission.begin({action:'row',id:f.dataset.view,rowId:f.dataset.row,cells:data.getAll('cell')});
+     if(!payload)return;
+     const button=f.querySelector('button.primary');button.disabled=true;
+     try{await api('views',payload);await reload();await refreshManual();submission.finished();if(f.isConnected)closeModal();render();}
+     catch(error){submission.failed();throw error;}
+     finally{button.disabled=false;}
+   }
  }catch(err){toast(err.message);}
 });
 document.addEventListener('keydown',ev=>{
  if(ev.target.id==='ask' && ev.key==='Enter'&&!ev.shiftKey&&!ev.isComposing && matchMedia('(pointer:fine)').matches){ev.preventDefault();$('#composer').requestSubmit();}
- if(ev.key==='Escape')switchMenu(false);
+ if(ev.key==='Escape'&&!$('#modal').open)switchMenu(false);
 });
 function saveDraft(text){
  draftInput=text;drafts.set(draftKey(),text);resizeComposer();
@@ -445,6 +760,27 @@ document.addEventListener('input',ev=>{
  }
 });
 document.addEventListener('change',ev=>{
+  if(ev.target.id==='attachmentFile'){
+    const file=ev.target.files[0];
+    if(!file||busy)return;
+    if(!/\.(pdf|docx|txt)$/i.test(file.name)||!file.size||file.size>5*1024*1024){
+      toast('Выберите непустой PDF, DOCX или TXT размером до 5 МБ.');
+      ev.target.value='';return;
+    }
+    attachmentDrafts.set(draftKey(),{file,id:uuid()});
+    render();$('.send')?.focus();
+  }
+  if(ev.target.matches('.paymentForm [data-party]')){
+    const party=ws.parties.find(item=>item.unp===ev.target.value);
+    if(!party)return;
+    const fields=ev.target.form.elements;
+    for(const [name,value] of Object.entries({
+      recipientName:party.name,recipientUnp:party.unp,recipientAccount:party.account,recipientBic:party.bic,
+    })){
+      fields.namedItem(name).value=value;
+      fields.namedItem(name).dispatchEvent(new Event('input',{bubbles:true}));
+    }
+  }
  if(ev.target.matches('#viewForm [name=layout]')){const group=ev.target.form.elements.group;group.closest('label').hidden=ev.target.value==='table';group.required=ev.target.value!=='table';}
 });
 async function start(){try{await reload();await loadRoute();}catch(err){$('#content').innerHTML='<p>Рабочее пространство недоступно. Проверьте соединение и обновите страницу.</p>';}}

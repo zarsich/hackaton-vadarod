@@ -1,0 +1,24 @@
+.financeAccounts,.financeResult{overflow-wrap:normal}
+.financeAmount{white-space:nowrap;overflow-wrap:normal}
+.financeAccounts{color:var(--ink);font-size:14px;line-height:1.45}
+.financeAccounts__list{list-style:none;margin:0;padding:0;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,210px),1fr));gap:10px}
+.financeAccounts__item{border:1px solid var(--line);border-radius:12px;padding:12px;background:var(--surface);min-width:0}
+.financeAccounts__item--recommended{border-color:var(--signal)}
+.financeAccounts__head{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;margin-bottom:8px}
+.financeAccounts__badge{font-size:11px;padding:2px 8px;border-radius:999px;background:var(--tint);color:var(--ink)}
+.financeAccounts__item dl{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,8.5rem),1fr));gap:6px 12px;margin:0}
+.financeAccounts__item dl>div{display:block;min-width:0}
+.financeAccounts__item dt,.financeAccounts__exp,.financeAccounts figcaption{color:var(--muted);font-size:12px}
+.financeAccounts dd,.financeResult dd{margin:0;max-width:none;overflow-wrap:normal;font-variant-numeric:tabular-nums}
+.financeAccounts__item dd{text-align:left}
+.financeAccounts details dd{text-align:left}
+.financeAccounts details dl>div{display:grid;grid-template-columns:minmax(0,1fr)}
+.financeResult dl>div{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,8.5rem),1fr))}
+.financeAccounts__item p{margin:8px 0 0;font-size:12px}
+.financeAccounts__meter{position:relative;margin-top:8px}
+.financeAccounts__meter meter{display:block;width:100%;height:12px}
+.financeAccounts__threshold{position:absolute;z-index:1;inset-block:0;left:var(--purchase-threshold);width:2px;background:var(--ink);transform:translateX(-1px)}
+.financeAccounts__graph{margin:8px 0 0}
+.financeAccounts__graph svg{display:block;width:100%;height:44px;color:var(--signal)}
+.financeAccounts details{margin-top:8px}
+.financeAccounts summary{cursor:pointer}

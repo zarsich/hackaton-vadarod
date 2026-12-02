@@ -4,6 +4,7 @@ import http from 'node:http';
 import {setImmediate as tick} from 'node:timers/promises';
 import {makeServer} from '../server.mjs';
 import {bindServerVoice} from '../public/server-voice.js';
+import {paymentTranscript} from '../public/payment-ui.js';
 
 async function listen(t,server){
   await new Promise((ok,fail)=>server.once('error',fail).listen(0,'127.0.0.1',ok));
@@ -61,4 +62,14 @@ test('Server recorder appends a stopped recording to the draft and discards late
   click();await tick();click();await tick();
   input.value='Новое сообщение';input.dispatchEvent(new Event('input'));respond('устарело');await tick();
   assert.equal(input.value,'Новое сообщение');assert.equal(updates,1);assert.equal(uploads,2);
+
+  const mic=Object.assign(new EventTarget(),{setAttribute(){}});
+  const amount=Object.assign(new EventTarget(),{value:'100',maxLength:40});
+  bindServerVoice({button:mic,input:amount,status:{},onInput(){updates++;},
+    formatTranscript:text=>paymentTranscript('amount',text)});
+  mic.dispatchEvent(new Event('click'));await tick();
+  mic.dispatchEvent(new Event('click'));await tick();respond('тысяча пятьсот сорок рублей пятьдесят копеек');await tick();
+  assert.equal(amount.value,'1540.50');
+  assert.equal(input.value,'Новое сообщение');
+  assert.equal(updates,2);
 });
