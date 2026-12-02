@@ -683,3 +683,39 @@ test('History refinements are scoped to the chat and an erroneous model pay inte
   assert.equal(last(await chat('История переводов за ноябрь')).card.rows.length,6);
   assert.equal((await api('workspace')).documents.length,6);
 });
+
+test('Daily spending through month end uses every calendar day plus known unpaid bills',async t=>{
+  const {chat,api}=await setup(t);
+  const text='если я буду ежедневно тратить по 2000 рублей и платить обязательные платежи, хватит ли у меня денег до конца месяца';
+  const base=await chat(text);
+  let reply=last(base);
+  assert.equal(reply.card.title,'Прогноз ежедневных расходов');
+  assert.equal(reply.card.daily.length,31);
+  assert.deepEqual(reply.card.daily[0],{date:'2026-12-01',balance:42780});
+  assert.equal(reply.card.daily.at(-1).balance,-17220);
+  assert.equal(reply.card.daily.find(p=>p.balance<0).date,'2026-12-23');
+  assert.match(reply.content,/23 декабря/);
+  assert.match(reply.reason,/Реестр обязательств не подключён/);
+  assert.equal(base.pending,null);
+  await api('views',{action:'import',source:'onec'});
+  let s=await chat(text);
+  reply=last(s);
+  assert.equal(reply.card.daily.at(-1).balance,-21870);
+  assert.match(reply.reason,/4\D650,00/);
+  assert.match(reply.reason,/1С/);
+  const why=await chat('Почему?',s.id);assert.match(last(why).content,/31 ×/);
+  s=await chat('А если по 1000 рублей?',why.id);
+  assert.equal(last(s).card.daily.at(-1).balance,9130);
+  assert.equal((await api('workspace')).documents.length,6);
+});
+
+test('Daily expense validates missing amounts and handles a shorter period and selected account',async t=>{
+  const {chat}=await setup(t);
+  let s=await chat('Хочу тратить каждый день до конца месяца');
+  assert.match(last(s).content,/сколько.*в день/iu);
+  s=await chat('2000 рублей',s.id);assert.equal(last(s).card.daily.length,31);
+  s=await chat('С завтрашнего дня ежедневно тратить по 100 рублей на 3 дня по счёту 0010');
+  // Explicit three-day duration is inclusive; the selected account funds every debit.
+  assert.deepEqual(last(s).card.daily[0],{date:'2026-12-01',balance:24950});
+  assert.deepEqual(last(s).card.daily.at(-1),{date:'2026-12-04',balance:24650});
+});

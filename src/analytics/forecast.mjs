@@ -178,12 +178,12 @@ export function forecastCashflow(data, options = {}) {
     date: row.date, kind: 'known', sourceIds: [row.sourceId ?? row.id],
     counterparty: row.counterparty, purpose: row.purpose,
   }));
-  const recurring = detectRecurringTransactions(data, { currency })
+  const recurring = options.knownOnly ? [] : detectRecurringTransactions(data, { currency })
     .filter(series => series.confidence !== 'weak' && accountSet.has(series.accountId));
   const transactionsById = new Map(data.transactions.map(row => [row.id, row]));
   const transactionSources = new Map(data.transactions.map(row => [row.id, row.sourceId ?? row.id]));
   const { results: estimated, matches } = recurringOperations(recurring, obligations, endDate, variant, transactionSources);
-  const history = recentHistory(data, accountIds, recurring, variant);
+  const history = options.knownOnly ? {days:0,accounts:[]} : recentHistory(data, accountIds, recurring, variant);
   const base = [...known, ...estimated, ...historyOperations(history, startDate, horizon, currency)];
   if (new Set(base.map(operation => operation.id)).size !== base.length) fail('DUPLICATE_OPERATION', 'Forecast operation IDs collide.');
   const extra = options.operations ?? [];
@@ -201,7 +201,7 @@ export function forecastCashflow(data, options = {}) {
   };
   const warnings = [...data.warnings];
   const missingData = new Set(data.missingData);
-  if (!quality.expensesModeled) {
+  if (!options.knownOnly && !quality.expensesModeled) {
     missingData.add('recentCompleteExpenseHistory');
     warnings.push({ code: 'EXPENSE_BASELINE_UNAVAILABLE', message: 'A complete recent expense window of at least 14 days is unavailable. No general expense run rate was applied.' });
   }

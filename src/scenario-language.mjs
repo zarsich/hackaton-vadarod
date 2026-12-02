@@ -40,7 +40,7 @@ function readAmount(text, previous) {
     const after = text.slice(match.index + match[0].length);
     if (/^\s*(?:день|дня|дней|недел\p{L}*|месяц\p{L}*|число|числа|раза?|январ\p{L}*|феврал\p{L}*|март\p{L}*|апрел\p{L}*|мая|июн\p{L}*|июл\p{L}*|август\p{L}*|сентябр\p{L}*|октябр\p{L}*|ноябр\p{L}*|декабр\p{L}*)(?!\p{L})/u.test(after)) continue;
     if (!thousands && !moneyAfter.test(after) &&
-      !/(?:^|[\s,])(?:за|на|стоить|стоит|сумму|сумма|потрачу|потратить|потратим|расход|закупка|если)(?:\s+еще)?\s*$/u.test(before) &&
+      !/(?:^|[\s,])(?:за|на|стоить|стоит|сумму|сумма|потрачу|потратить|потратим|расход|закупка|если|по)(?:\s+еще)?\s*$/u.test(before) &&
       (before.trim() || !/^[\s?!.,]*$/u.test(after))) continue;
     candidates.push({ value: amountMinor(number ?? bare, thousands ? 1000 : 1, ['-', '−'].includes(sign ?? bareSign)), after, before });
   }
@@ -59,6 +59,12 @@ function readAmount(text, previous) {
   if (!delta || !/(?:^|\s)на\s*$/u.test(before)) return value;
   const adjusted = (previous?.amountMinor ?? NaN) + (delta[1] === 'больше' ? value : -value);
   return Number.isSafeInteger(adjusted) && adjusted > 0 ? adjusted : null;
+}
+
+const everyDay=/(?:ежедневн\p{L}*|кажд(?:ый|ого)\s+(?:день|дня)|(?:руб\p{L}*|byn|\d)\s+в\s+(?:день|сутки)|в день\s+по)/u;
+const spending=/трат|расход|платить|плачу|трач|бюджет/u;
+export function isDailyExpense(text){
+  return everyDay.test(text)&&spending.test(text);
 }
 
 function readDates(text, asOf, previous) {
@@ -115,7 +121,7 @@ export function parseScenarioLanguage(text, { asOf, previous } = {}) {
   const onlyAccount = previous && !previous.missing?.includes('amountMinor') &&
     (/^by\d{2}[a-z0-9]+$/u.test(bare) ||
       /^\d{4}$/u.test(bare) && (previous.missing?.includes('account') ||
-        previous.result?.accountComparisons.some(row => row.accountId.endsWith(bare)))) ? bare : false;
+        previous.result?.accountComparisons?.some(row => row.accountId.endsWith(bare)))) ? bare : false;
   const ordinal = normalized.match(/(?:^|\s)(?:с|со)\s+(первого|второго|третьего|четвертого)(?!\p{L}|\s+числа)/u);
   if (explicitAccounts.length || onlyAccount || ordinal) {
     patch.accountStrategy = 'specific';
@@ -126,7 +132,20 @@ export function parseScenarioLanguage(text, { asOf, previous } = {}) {
   else if (/сравни.{0,24}счет|все\p{L}*\s+(?:подходящ\p{L}*\s+)?счет/u.test(normalized)) patch.accountStrategy = 'all';
   else if (/не\s*важно|без разницы|(?:с\s+)?люб(?:ой|ого|ым)(?!\p{L})/u.test(normalized)) patch.accountStrategy = 'any';
 
-  const dates = readDates(normalized, anchor, previous);
+  const daily=isDailyExpense(normalized)||previous?.intent==='dailyExpense';
+  const span=daily&&normalized.match(/(?:на|в течение)\s+(\d{1,3})\s+(?:день|дня|дней)(?!\p{L})/u);
+  const dateText=(span?normalized.replace(span[0],''):normalized)
+    .replace(/с завтрашнего дня/gu,'завтра').replace(/с сегодняшнего дня/gu,'сегодня');
+  const dates=readDates(dateText,anchor,previous);
+  if(daily&&/(?:^|\s)с\s/u.test(dateText)){
+    const range=parseDateRange(dateText.replace(/до конца месяца/gu,''),anchor);
+    if(range.dateFrom)dates.date=range.dateFrom;
+    if(range.dateFrom&&range.dateTo&&range.dateTo!==range.dateFrom)dates.endDate=range.dateTo;
+  }
+  if(span){
+    const count=Number(span[1]);
+    dates.endDate=count>0?shiftDay(dates.date??previous?.date??anchor,count-1):null;
+  }
   Object.assign(patch, dates);
   const currencies = Object.entries(currencyWords).filter(([, pattern]) => pattern.test(normalized)).map(([code]) => code);
   if (currencies.length) patch.currency = currencies.length === 1 ? currencies[0] : null;

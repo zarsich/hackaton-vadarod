@@ -1,3 +1,4 @@
+import {isDailyExpense} from './scenario-language.mjs';
 import { day, daysBetween, monthEnd } from './analytics/shared.mjs';
 import {isEvidenceQuestion} from './conversation.mjs';
 
@@ -67,7 +68,8 @@ function completeTurn(scenario, asOf) {
     reserveMinor: 'Укажите резерв не меньше нуля в валюте счёта, например «резерв 500 BYN».',
   };
   const missing = [];
-  if (scenario.intent === 'purchase' && scenario.amountMinor == null) missing.push('amountMinor');
+  if (scenario.intent === 'dailyExpense') questions.amountMinor='Сколько вы планируете тратить в день? Укажите положительную сумму.';
+  if (['dailyExpense','purchase'].includes(scenario.intent) && scenario.amountMinor == null) missing.push('amountMinor');
   if (!scenario.currency) missing.push('currency');
   if (scenario.query === 'maximum' && scenario.reserveMinor === null) missing.push('reserveMinor');
   if (!scenario.date || scenario.date < asOf || daysBetween(asOf, scenario.date) > 366) missing.push('date');
@@ -92,6 +94,17 @@ export function resolveFinancialTurn({ text, previous, patch, localIntent, model
   const distinct = ['payment', 'transfer', 'repeat', 'view'].includes(localIntent) || payment.test(normalized) ||
     localIntent === 'pay' && !isPurchase || explicitSearch ||
     localIntent === 'balance' && !query && !isPurchase && !isLiquidity && !(previous && follows);
+  if(isDailyExpense(normalized)){
+    const start=previous?.intent==='dailyExpense'?previous:{goal:text.trim(),intent:'dailyExpense',accountStrategy:'all'};
+    return completeTurn(runScenario(start,clean,'daily',asOf),asOf);
+  }
+  if(previous?.intent==='dailyExpense'){
+    if(cancel.test(normalized))return {action:'cancel'};
+    if(explain.test(normalized)||isEvidenceQuestion(normalized))return {action:'explain',scenario:previous};
+    if(!distinct&&!isPurchase&&!isLiquidity&&!query&&patchPresent)return completeTurn(runScenario(previous,clean,'daily',asOf),asOf);
+    if(!isPurchase&&!isLiquidity&&!query)return {action:'clear'};
+    previous=null;
+  }
   if (distinct) return previous ? { action: 'clear' } : null;
 
   if (previous) {

@@ -2,7 +2,7 @@ import { asOf, amounts, money } from '../bank.mjs';
 import { compareAccounts } from './account-comparison.mjs';
 import { normalizeMockBankSnapshot } from './analytics/mock-bank-adapter.mjs';
 import { normalizeFinancialData } from './analytics/normalize.mjs';
-import { FinancialError, add, shiftDay } from './analytics/shared.mjs';
+import { FinancialError, add, shiftDay, daysBetween } from './analytics/shared.mjs';
 import {forecastCashflow,detectCashGaps} from './analytics/index.mjs';
 import {appendWorkspaceObligations,potentialCrmReceipts} from './business-financial-sources.mjs';
 import { financialNarrative,formatDisplayDate } from './finance-response.mjs';
@@ -78,6 +78,27 @@ export function analyzeFinancialTurn(get, root, scenario, state) {
   }
   const workspace=state&&scenario.query!=='maximum'?appendWorkspaceObligations(data,state,profile):null;
   if(workspace)data=workspace.data;
+  if(scenario.intent==='dailyExpense'){
+    if(failedAccounts.length||!balances.some(b=>b.currency.alphaCode===scenario.currency))
+      throw new FinancialError('MISSING_BALANCE','Недостаточно данных об остатках в выбранной валюте для ежедневного прогноза.');
+    const accountId=scenario.accountStrategy==='specific'?accountIds[0]:undefined;
+    const days=daysBetween(scenario.date,scenario.endDate)+1;
+    const operations=Array.from({length:days},(_,i)=>({
+      id:'daily-spend:'+i,date:shiftDay(scenario.date,i),accountId:accountId??null,currency:scenario.currency,
+      amount:scenario.amountMinor,direction:'out',
+    }));
+    const available={...data,accounts:data.accounts.map(a=>({...a,balance:a.availableBalance??a.balance}))};
+    const forecast=forecastCashflow(available,{accountId,currency:scenario.currency,endDate:scenario.endDate,
+      includeUnassigned:!accountId,knownOnly:true,operations});
+    const gap=detectCashGaps(forecast);
+    const total=add(...operations.map(op=>op.amount));
+    return {currency:scenario.currency,days,total,opening:forecast.initialBalance,final:forecast.finalBalance,
+      firstGap:gap.firstNegativeDate,minimum:forecast.minimumBalance,income:forecast.expectedIncome,
+      obligations:add(forecast.expectedExpenses,-total),sources:workspace?.sources.map(s=>s.title)??[],
+      incomplete:!historyRead||Boolean(workspace?.excluded.length||workspace?.warnings.length),
+      unallocated:Boolean(accountId&&data.obligations.some(row=>row.accountId==null&&row.currency===scenario.currency&&row.date<=scenario.endDate)),
+      daily:forecast.daily.map(({date,balance})=>({date,balance:balance/100}))};
+  }
   const result = compareAccounts({
     data, accountIds, currency: scenario.currency, amountMinor: scenario.amountMinor ?? 0,
     date: scenario.date, endDate: scenario.endDate, strategy: scenario.accountStrategy, query: scenario.query,
@@ -134,6 +155,7 @@ export function analyzeFinancialTurn(get, root, scenario, state) {
   return result;
 }
 export function explainFinancialQuestion(scenario,text){
+  if(scenario.intent==='dailyExpense')return scenario.answer?.why??scenario.question;
   if(!scenario.result)return scenario.answer?.why??scenario.answer?.reason;
   const result=scenario.result,format=value=>moneyText(value,result.currency);
   if(isEvidenceQuestion(text)){
@@ -217,6 +239,22 @@ export function alternateAccount(result,selected){
 
 export function describeFinancialTurn(scenario, result) {
   const format = value => moneyText(value, result.currency);
+  if(scenario.intent==='dailyExpense'){
+    const from=formatDisplayDate(scenario.date),end=formatDisplayDate(scenario.endDate);
+    const gap=result.firstGap?'Средств не хватит. Первый день с отрицательным остатком — '+formatDisplayDate(result.firstGap)+'.':'Денег хватает на каждый день периода по учтённым данным.';
+    const content='При расходе '+format(scenario.amountMinor)+' в день с '+from+' по '+end+' включительно '+
+      'остаток на конец периода составит '+format(result.final)+'. '+gap;
+    const reason='Доступно '+format(result.opening)+', ежедневные расходы '+result.days+' × '+format(scenario.amountMinor)+' = '+format(result.total)+
+      ', обязательные списания '+format(result.obligations)+', плановые поступления '+format(result.income)+'. '+
+      (result.sources.length?'Источники обязательств: '+result.sources.join(', ')+'. ':'Реестр обязательств не подключён. ')+
+      'Учтены известные платежи. Других поступлений и списаний в сценарии нет.'+
+      (result.unallocated?' Есть платежи без привязки к выбранному счёту; они не вошли в расчёт.':'')+
+      (result.incomplete?' Часть исходных данных требует уточнения.':'');
+    const rows=[['Доступно сейчас',format(result.opening)],['Ежедневные расходы',result.days+' × '+format(scenario.amountMinor)+' = '+format(result.total)],
+      ['Обязательные списания',format(result.obligations)],['Плановые поступления',format(result.income)],
+      ['На конец периода',format(result.final)],['Минимальный остаток',format(result.minimum)]];
+    return {content,reason,why:content+' '+reason,card:{kind:'analysis',title:'Прогноз ежедневных расходов',currency:result.currency,rows,daily:result.daily,explanation:reason}};
+  }
   if (scenario.query === 'maximum') return describeLimit(result,format);
   const title = scenario.query === 'gap' ? 'Прогноз кассового разрыва'
     : scenario.intent === 'purchase' ? 'Сценарий расхода' : 'Запас ликвидности';
