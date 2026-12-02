@@ -6,12 +6,35 @@ const sourceWords=/источник|откуда|на чем основан|ка
 export const isEvidenceQuestion=text=>sourceWords.test(text)&&!/подключен|добавить|подключить/u.test(text);
 // Follow-ups about a result must also work for failed and incomplete requests.
 export function explanationRequest(text){
-  const query=text.replace(/^(?:(?:а|так|и)\s+)+/u,'').replace(/[?.!]+$/u,'').trim();
+  const query=text.trim().toLowerCase().replace(/ё/gu,'е').replace(/^(?:(?:а|так|и)\s+)+/u,'').replace(/[?.!]+$/u,'').trim();
   const dataWords=/^(?:каких|какие|какой)\s+(?:(?:именно|конкретно)\s+)?(?:данных|данные|сведений|информации)(?!\p{L})/u;
   if(dataWords.test(query)&&/не хватает|недостает|недостаточно|нужн|отсутству|недоступ|нет(?:$|\s)/u.test(query))return 'gaps';
   if(/^(?:чего(?: именно)? (?:тебе |вам )?не хватает|почему (?:не хватает|недостаточно) данных)(?:$| для )/u.test(query))return 'gaps';
+  // Past-tense questions about the assistant's result ask for its provenance.
+  if(/^(?:как|откуда|где)\s+(?:(?:ты|вы|это|его|её|ее|их|именно)\s+)*(?:(?:узнал|определил|выбрал|получил|взял|решил|понял)(?:а|и)?|нашел|нашл[аи])(?!\p{L})/u.test(query)||
+     /^почему\s+(?:именно\s+)?(?:этот|тот)\s+(?:платеж|документ)\s+(?:самый\s+)?последний$/u.test(query))return 'reason';
   if(/^(?:а\s+)?(?:почему(?: (?:ты |вы )?так (?:решил[аи]?|считаешь|получилось))?|объясни(?: причину)?)[?.! ]*$/u.test(text))return 'reason';
   return null;
+}
+// The persisted card and its original trace are sufficient even for older chats.
+export function paymentLookupEvidence(message){
+  const row=message?.card?.kind==='found'&&message.card.row;
+  if(!row)return null;
+  const reads=(message.trace??[]).filter(step=>step.method==='GET'&&step.status===200);
+  const documents=reads.find(step=>/^\/api\/v1\/clients\/\d+\/documents(?:\?|$)/u.test(step.path)&&step.ids?.includes(row.id));
+  if(!documents)return null;
+  const filters=new URLSearchParams(documents.path.split('?')[1]);
+  const directory=reads.some(step=>step.path===documents.path.split('/documents')[0]+'/counterparties');
+  const source=directory?'Я запросил в API демо-банка справочник контрагентов, затем историю платёжных документов.':'Я запросил историю платёжных документов в API демо-банка.';
+  const criteria=[];
+  if(filters.has('unp'))criteria.push('по контрагенту '+row.name);
+  if(filters.has('account'))criteria.push('по счёту ••'+filters.get('account').slice(-4));
+  if(filters.has('dateFrom'))criteria.push('с '+formatDisplayDate(filters.get('dateFrom'),{year:true}));
+  if(filters.has('dateTo'))criteria.push('по '+formatDisplayDate(filters.get('dateTo'),{year:true}));
+  const order=filters.has('id')?'Поиск шёл по номеру документа.':'Банк сортирует документы по дате, начиная с самой поздней. При одинаковой дате первым идёт документ с большим ID.';
+  const selected=filters.has('id')?'Банк вернул':'Первым в ответе был';
+  return [source,criteria.length?'Отбор: '+criteria.join(', ')+'.':'',order,
+    selected+' документ № '+row.id+' от '+formatDisplayDate(row.date,{year:true})+' — '+row.name+', '+money(row.amount)+' BYN. Статус — «'+row.status+'».'].filter(Boolean).join(' ');
 }
 export const pastSpending=text=>/^(?:(?:а|покажи|скажи|посчитай|подсчитай)[, ]+)*(?:сколько|какую сумму)\s+(?:(?:денег|рублей|всего|я|мы|у меня|у нас|уже|было)\s+)*(?:потратил(?:а|и)?|израсходовал(?:а|и)?|заплатил(?:а|и)?|потрачено|ушло)(?!\p{L})/u.test(text);
 const financialWords=/финанс|деньг|денег|ликвидност/u;

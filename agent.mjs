@@ -14,7 +14,7 @@ import {parseDateRange} from './src/chat-dates.mjs';
 import {parseScenarioLanguage} from './src/scenario-language.mjs';
 import {resolveFinancialTurn} from './src/chat-context.mjs';
 import {alternateAccount,analyzeFinancialTurn,describeLimitGaps,describeFinancialTurn,explainFinancialQuestion,projectionContent} from './src/chat-finance.mjs';
-import {conversationIntent,explanationRequest,pastSpending,describeAnalysisContent,financeStamp,guidance} from './src/conversation.mjs';
+import {conversationIntent,explanationRequest,paymentLookupEvidence,pastSpending,describeAnalysisContent,financeStamp,guidance} from './src/conversation.mjs';
 import {localReadPlan,runReadPlan} from './src/conversation-tools.mjs';
 import {closePending,issuePaymentCode,partyFields,preparePayment,showPaymentForm} from './src/payments.mjs';
 
@@ -231,10 +231,12 @@ export function runAgent(ctx,session,input,expected,model) {
     if(card.kind==='installedInstrument')return answer(content,card.steps.join(' → ')+'. Генератор: '+card.planner+'.',card);
     return answer(content,'Запрос выполнен в контексте подключений этого браузера. Источник, период и отбор доступны в результате.',card);
   }
-  if(/^(?:почему|объясни|why)/iu.test(text)){
+  const followupExplanation=explanationRequest(s);
+  if(followupExplanation==='reason'||/^(?:почему|объясни|why)/iu.test(text)){
     const previous=session.messages.findLast(m=>m.role==='assistant');
     if(previous?.card?.kind==='instrumentAnswer')return answer('Расчёт использует тот же снимок API, что и предыдущий ответ.',previous.reason,{...previous.card,explain:true});
   }
+  if(followupExplanation)return explainPrevious(followupExplanation);
   const instrument=instrumentIntent(text);
   if(instrument){
     if(session.pending?.kind==='payment')session.confirmFromCard=session.pending.id;
@@ -242,14 +244,12 @@ export function runAgent(ctx,session,input,expected,model) {
     return answer('Какое представление создать для '+label+'? В форме можно уточнить показатели, группировку и действия, затем проверить результат на данных.',
       'Saldo читает доступные операции API и проверяет план представления по полям источника. Ключи вводятся отдельно.',{kind:'instrumentSetup',provider:instrument,brief:text});
   }
-  const followupExplanation=explanationRequest(s);
-  if(followupExplanation)return explainPrevious(followupExplanation);
   function explainPrevious(kind){
     const previous=session.messages.findLast(m=>m.role==='assistant');
     if(!previous)return answer('Пока нет результата для объяснения. Задайте вопрос о платеже или расчёте.','В этом диалоге ещё нет ответа.');
     const comparison=previous.card?.comparison;
     const financial=comparison||(session.financialScenario?.intent==='dailyExpense'&&previous.card?.kind==='analysis');
-    const why=previous.explanationContext?.why||(financial&&session.financialScenario?.answer?.why)||previous.reason||previous.toolEvidence?.text||previous.content;
+    const why=previous.explanationContext?.why||paymentLookupEvidence(previous)||(financial&&session.financialScenario?.answer?.why)||previous.reason||previous.toolEvidence?.text||previous.content;
     const limitGaps=comparison&&Object.hasOwn(comparison,'reserve')?describeLimitGaps(comparison):'';
     const clarification=!previous.card||previous.card.kind==='paymentForm';
     const details=clarification&&previous.content!==why?previous.content+' '+why:why;
@@ -481,7 +481,7 @@ export function runAgent(ctx,session,input,expected,model) {
   if(guidanceText)return answer(guidanceText,'Справка по возможностям Saldo.');
   if(conversation==='evidence'){
     const past=session.messages.findLast(m=>m.role==='assistant');
-    return answer(past?.explanationContext?.why??past?.toolEvidence?.text??past?.reason??'Пока нет сохранённого результата с источниками. Сначала запросите расчёт или сводку.',
+    return answer(past?.explanationContext?.why??paymentLookupEvidence(past)??past?.toolEvidence?.text??past?.reason??'Пока нет сохранённого результата с источниками. Сначала запросите расчёт или сводку.',
       'Использованы сведения из предыдущего ответа.');
   }
   const plan=localPlan||(!history&&!business&&!['pay','repeat','view','why'].includes(local)&&model?.plan);
@@ -724,7 +724,11 @@ export function runAgent(ctx,session,input,expected,model) {
         'Итог включает только исполненные документы. В карточке показаны до 12 последних операций.',
          {kind:'analysis',title:'История операций',rows,explanation:'Суммы и статусы взяты из истории платежей. Отменённые и неисполненные платежи не вошли в итог.'});
     }
-    if(intent==='search')return answer('Найдена операция'+range+' — '+row.name+', '+moneyText(row.amount)+'.','В документах банка найдено '+docs.length+' совпадений. Выбран документ № '+row.id+' от '+row.date+'.',{kind:'found',row,canRepeat:repeatableStatus(row.status)});
+    if(intent==='search'){
+      const card={kind:'found',row,canRepeat:repeatableStatus(row.status)};
+      const reason=paymentLookupEvidence({card,trace:ctx.trace})??'Найден документ № '+row.id+' от '+row.date+'.';
+      return answer('Найдена операция'+range+' — '+row.name+', '+moneyText(row.amount)+'.',reason,card);
+    }
     if(!repeatableStatus(row.status))return answer('Документ № '+row.id+' имеет статус «'+row.status+'». Повтор доступен для принятых банком и исполненных платежей.','Новый черновик не создан.');
     party=parties.find(p=>p.unp===row.unp);
     if(!party&&row.status==='Принят банком'){

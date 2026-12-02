@@ -1,3 +1,4 @@
+import {explanationRequest} from '../conversation.mjs';
 import {interpretViewTask,amendBrief} from './view-agent.mjs';
 import {randomUUID,createHash} from 'node:crypto';
 import {requireThat} from '../../bank.mjs';
@@ -118,6 +119,7 @@ export function instrumentRuntime(db){
   }
   async function route(path,b,owner,ctx,local){
     if(path==='agent-turn'){
+      if(explanationRequest(b.text))return null;
       const id=b.requestKey;
       const receipt=get.get(owner,'chat-install',id);
       if(receipt)return JSON.parse(receipt.body).reply;
