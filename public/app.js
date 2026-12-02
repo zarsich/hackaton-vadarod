@@ -1,4 +1,5 @@
 import {icon as I} from './icons.js';
+import {instrumentUI} from './instruments.js';
 import {bindServerVoice} from './server-voice.js';
 import {bindVoice} from './voice.js';
 import {renderComparison} from './finance-comparison.js';
@@ -14,7 +15,7 @@ const cleanName=s=>s.replace('Индивидуальный предприним�
 const button=(action,label,icon='',cls='btn',value='')=>`<button type="button" class="${cls}" data-action="${action}" data-value="${e(value)}">${icon?I(icon,18):''}${e(label)}</button>`;
 const iconBtn=(action,label,icon,value='')=>`<button type="button" class="iconBtn" aria-label="${e(label)}" title="${e(label)}" data-action="${action}" data-value="${e(value)}">${I(icon)}</button>`;
 const badge=(icon,tone='rose')=>`<span class="badge ${tone}">${I(icon,20)}</span>`;
-const titleNames={home:'Ассистент',chat:'Ассистент',views:'Представления',view:'Представления',integrations:'Интеграции',audit:'Журнал действий',sessions:'Чаты'};
+const titleNames={instruments:'Инструменты',instrument:'Инструмент',home:'Ассистент',chat:'Ассистент',views:'Представления',view:'Представления',integrations:'Интеграции',audit:'Журнал действий',sessions:'Чаты'};
 let ws,session=null,page='home',activeView='',busy=false,client=localStorage.getItem('saldo-client')||'2000000020',filter='',draftInput='',failedSend=null;
 let outgoing=null,workspaceRefresh=null;
 let manualSelection=null,rowSubmission=null,manualPending=false;
@@ -24,6 +25,7 @@ let fieldVoices=[];
 const analysisPrompts=['Сводка бизнеса','Дневной прогноз на неделю','Покажи регулярные платежи','Сравни сценарии','Покажи анализ расходов','Оцени безопасный лимит до конца месяца'];
 const phoneLayout=matchMedia('(max-width:800px), (pointer:coarse) and (max-width:950px)');
 const drafts=new Map();
+const viewThreads=new Map();
 const attachmentDrafts=new Map();
 const paymentRequests=new WeakMap();
 let lastChat='',routeVersion=0;
@@ -33,7 +35,8 @@ async function api(path,body,signal){
   const res=await fetch('/api/'+path,{method:body===undefined?'GET':'POST',headers:{'X-Client-Id':client,...(body===undefined?{}:{'Content-Type':'application/json'})},body:body===undefined?undefined:JSON.stringify(body),signal});
   const result=await res.json();if(!res.ok)throw Error(result.error||'Не удалось загрузить данные.');return result;
 }
-const reload=async()=>{workspaceRefresh=null;ws=await api('workspace');};
+const toolsUI=instrumentUI({api,e,button,badge,modal,closeModal,nav,send});
+const reload=async()=>{workspaceRefresh=null;const workspace=await api('workspace');const instruments=await api('instruments/list',{});ws={...workspace,screens:instruments.views};};
 function toast(text){const t=$('#toast');t.textContent=text;t.classList.add('show');clearTimeout(toast.timer);toast.timer=setTimeout(()=>t.classList.remove('show'),3500);}
 function modal(title,body){if(!$('#modal').open)lastFocus=document.activeElement;$('#modal').innerHTML=`<div class="modalHead"><h2 id="modalHeading">${e(title)}</h2>${iconBtn('close','Закрыть','x')}</div>${body}`;if(!$('#modal').open)$('#modal').showModal();}
 function closeModal(){if($('#modal').open)$('#modal').close();}
@@ -75,8 +78,10 @@ async function loadRoute(){
   const next=Object.hasOwn(titleNames,route)?route:'home';
   try{
     const nextSession=next==='chat'?await api('sessions/'+encodeURIComponent(value)):null;
+    const applyTools=['instrument','instruments'].includes(next)?await toolsUI.load(next,value):null;
     if(next==='view'&&workspaceRefresh)await workspaceRefresh;
     if(version!==routeVersion)return;
+    if(applyTools){applyTools();ws.screens=toolsUI.savedViews();}
     page=next;session=nextSession;
     if(session)lastChat=session.id;
     if(page==='home')lastChat='';
@@ -96,7 +101,7 @@ function prompts(){
   return [
     {icon:'repeat',tone:'rose',title:'Повторить платёж',desc:'По реквизитам из истории',text:'Повтори последний платёж '+p},
     {icon:'trend',tone:'mint',title:'Проверить прогноз',desc:'Хватит ли денег на месяц',text:'Хватит ли денег до конца декабря?'},
-    {icon:'users',tone:'peach',title:'Собрать команду',desc:'Создать таблицу сотрудников',text:'Создай представление для сотрудников'}
+    {icon:'layers',tone:'peach',title:'Поручить экран агенту',desc:'Расписание салона по мастерам',text:'Создай демо-экран YCLIENTS на сегодня по мастерам с переносом записи. Назови «Смена салона»'}
   ];
 }
 function totals(){
@@ -110,12 +115,13 @@ function allViews(){
     ...ws.views.map(v=>({...v,icon:v.source==='custom'?'grid':'plug',tone:'blue',sub:v.columns.join(' · ')}))];
 }
 function sidebar(){
- const links=[['home','sparkle','Ассистент'],['views','grid','Представления'],['integrations','plug','Интеграции']];
- const active=page==='chat'?'home':page==='view'?'views':page;
+ const links=[['home','sparkle','Ассистент'],['instruments','layers','Инструменты'],['views','grid','Представления'],['integrations','plug','Интеграции']];
+ const active=page==='chat'?'home':page==='instrument'?'instruments':page==='view'?'views':page;
  const short=cleanName(ws.client.name),initials=short.startsWith('ИП')?short.split(' ').slice(1,3).map(s=>s[0]).join(''):short.slice(0,2);
  $('#sidebar').innerHTML=`<div class="brandRow"><button class="brand" data-action="home"><img src="/icon.svg" alt=""><b>saldo<span>.</span></b></button>${iconBtn('closeMenu','Закрыть меню','x')}</div>
  <button class="newChat" data-action="new">${I('plus',18)} Новый чат</button>
  <div class="navLabel">Рабочее пространство</div><nav>${links.map(([p,i,t])=>button(p,t,i,'navItem '+(active===p?'on':''))).join('')}</nav>
+ ${ws.screens?.length?`<div class="screenNav"><span class="navLabel">Мои экраны</span>${ws.screens.slice(-5).reverse().map(v=>button('instrument',v.title,'layers','historyItem',v.id)).join('')}</div>`:''}
  <div class="historyLabel"><span class="navLabel">История чатов</span>${ws.sessions.length?iconBtn('history','Все чаты','list'):''}</div>
  <div class="historyList">${ws.sessions.length?ws.sessions.slice(0,15).map(s=>button('chat',s.title,'chat','historyItem '+(session?.id===s.id?'on':''),s.id)).join(''):'<p>Здесь появятся ваши диалоги</p>'}</div>
  <div class="sideBottom">${button('audit','Журнал действий','clock','navItem '+(active==='audit'?'on':''))}
@@ -149,7 +155,7 @@ function home(){
  {id:'documents',label:'Операции',value:String(ws.documents.length),unit:'',icon:'activity',tone:'mint',note:'Исполнено · '+executed.length},{id:'parties',label:'Контрагенты',value:String(ws.parties.length),unit:'',icon:'users',tone:'peach',note:'В справочнике'}];
  return `<div class="homeWrap"><section class="hero"><div class="heroText"><div class="agentLabel">Бизнес-банк</div><h1><span class="heroIntro">Финансовый ассистент</span><span class="heroWord">Saldo<span class="heroEcho" aria-hidden="true">Saldo</span></span></h1><p>Добрый день${name?', '+e(name):''}! Что сделаем для вашего бизнеса?</p></div></section>
  <div class="composerSlot">${composer(true)}</div>
-  <section class="homeSection"><div class="sectionHead"><h2>С чего начнём?</h2></div><div class="cards">${prompts().map((p,i)=>`<button class="promptCard" data-action="prompt" data-value="${i}">${badge(p.icon,p.tone)}<strong>${p.title}</strong><small>${p.desc}</small></button>`).join('')}</div><div class="analysisPrompts" aria-label="Финансовая аналитика">${analysisPrompts.map(text=>button('analyze',text,'','btn',text)).join('')}</div></section>
+  <section class="homeSection"><div class="sectionHead"><h2>С чего начнём?</h2>${button('instruments','Собрать экран из API','layers','textBtn')}</div><div class="cards">${prompts().map((p,i)=>`<button class="promptCard" data-action="prompt" data-value="${i}">${badge(p.icon,p.tone)}<strong>${p.title}</strong><small>${p.desc}</small></button>`).join('')}</div><div class="analysisPrompts" aria-label="Финансовая аналитика">${analysisPrompts.map(text=>button('analyze',text,'','btn',text)).join('')}</div></section>
  <section class="homeSection overview"><div class="sectionHead"><h2>Обзор бизнеса</h2>${button('views','Все представления','grid','textBtn')}</div><div class="metrics">${preview.map(p=>`<button data-action="view" data-value="${p.id}" class="metric"><span class="metricName">${I(p.icon,16)}${p.label}</span><strong>${e(p.value)} <small>${p.unit}</small></strong><span class="metricNote">${e(p.note)}</span></button>`).join('')}</div></section></div>`;
 }
 function detailRow(label,value){return `<div><dt>${e(label)}</dt><dd>${e(value)}</dd></div>`;}
@@ -197,6 +203,12 @@ function riskSummary(risk,row,pending){
 }
 function card(c){
  if(!c)return '';
+ if(c.kind==='installedInstrument')return `<div class="result"><div class="resultTitle">${badge('layers','mint')}<b>${e(c.title)}</b></div><p>${e(c.planner)} · ${c.mode==='demo'?'Демо API':'Подключённый API'} · версия ${e(c.revision)}</p>${button('instrument','Открыть экран','grid','primary',c.id)}<details><summary>Как агент собрал экран</summary>${c.steps.map(s=>'<p>'+e(s)+'</p>').join('')}</details></div>`;
+ if(c.kind==='awaitViewBrief')return '';
+ if(c.kind==='chooseInstrument')return '<div class="choices">'+c.choices.map(x=>button('analyze',x.label,'plug','choice',x.label)).join('')+'</div>';
+ if(c.kind==='instrumentAnswer')return `<div class="instrumentAnswer" data-answer="${e(c.id)}" data-explain="${c.explain===true}">Загружаем результат API…</div>`;
+ if(c.kind==='instrumentList')return button('instruments','Открыть инструменты','layers','btn');
+ if(c.kind==='instrumentSetup')return `<div class="result"><button class="primary" data-action="toolSetup" data-agent="${c.agent===true}" data-value="${e(c.provider)}" data-brief="${e(c.brief)}">Настроить и посмотреть экран</button></div>`;
  if(c.kind==='openView')return ws.deletedViewIds?.includes(c.id)?'':button('view','Открыть представление','grid','btn',c.id);
   const pending=session?.pending?.id===c.id&&session.messages.findLast(message=>message.card?.id===c.id)?.card===c;
   if(c.kind==='paymentForm'){
@@ -392,8 +404,9 @@ function render(){
  sidebar();top();phoneTabs();$('#mobileDock').replaceChildren();const content=$('#content');
  const writingChat=page==='chat'||Boolean(outgoing);
  content.className=writingChat?'chatPage':page==='home'?'home':'inner';
- content.innerHTML=writingChat?chat():page==='home'?home():page==='views'?viewList():page==='view'?detailView():page==='integrations'?integrations():page==='sessions'?sessionsPage():audit();
+ content.innerHTML=writingChat?chat():page==='instruments'?toolsUI.catalog():page==='instrument'?toolsUI.screen():page==='home'?home():page==='views'?viewList():page==='view'?detailView():page==='integrations'?integrations():page==='sessions'?sessionsPage():audit();
  placeComposer();syncViewport();
+ toolsUI.hydrate(content);
  const input=$('#ask');
  const voiceController=ws.serverVoice&&globalThis.isSecureContext&&navigator.mediaDevices?.getUserMedia&&globalThis.MediaRecorder?bindServerVoice:bindVoice;
  if(input){
@@ -451,30 +464,31 @@ function codeModal({revision,code}){
     <p class="formIssue" role="alert"></p>
   </form>`);
 }
-async function send(text,expected){
+async function send(text,expected,screenId){
  if(busy||!text.trim())return;
- const prevId=page==='chat'?session.id:null;
+ const prevId=page==='chat'?session.id:screenId?viewThreads.get(screenId)??null:null;
  const workspaceViewId=page==='view'&&ws.views.some(view=>view.id===activeView)?activeView:undefined;
  const key=draftKey();
  const prior=failedSend?.text===text&&failedSend?.sessionId===prevId&&
    (expected==null||expected===failedSend.expected)?failedSend:null;
  const requestId=prior?.id??uuid(),confirmation=prior?.expected??expected;
  const started=performance.now(),route=routeVersion,company=client;
- let verification;
+ let verification,installed;
  setChatBusy(true);outgoing=text;draftInput='';closeModal();switchMenu(false);
  render();scrollChat();
  performance.measure('saldo.chat.optimistic',{start:started,end:performance.now()});
  const httpStarted=performance.now();
  try{
-   const next=await api('chat',{text,sessionId:prevId,requestId,expected:confirmation,workspaceViewId},AbortSignal.timeout(15000));
+   const next=await api('chat',{text,sessionId:prevId,requestId,expected:confirmation,workspaceViewId,screenId},AbortSignal.timeout(150000));
    performance.measure('saldo.chat.http',{start:httpStarted,end:performance.now()});
    failedSend=null;drafts.delete(key);
    if(route===routeVersion&&client===company){
      lastChat=next.id;session=next;draftInput='';page='chat';history.replaceState(null,'','#chat/'+next.id);
      ws.sessions=[{id:next.id,title:next.title,count:next.messages.length},...ws.sessions.filter(item=>item.id!==next.id)];
      verification=next.paymentVerification;
+     const last=next.messages.at(-1)?.card;if(last?.kind==='installedInstrument'){viewThreads.set(last.id,next.id);installed=last.id;}
    }
-   const refresh=api('workspace').then(data=>{if(client===company&&workspaceRefresh===refresh){ws=data;sidebar();}})
+   const refresh=api('workspace').then(data=>{if(client===company&&workspaceRefresh===refresh){ws={...data,screens:ws.screens};sidebar();}})
      .catch(()=>{}).finally(()=>{if(workspaceRefresh===refresh)workspaceRefresh=null;});
    workspaceRefresh=refresh;
  }catch(err){
@@ -487,6 +501,7 @@ async function send(text,expected){
    setChatBusy(false);outgoing=null;render();
    if(page==='chat')scrollChat();
    if(verification)codeModal(verification);
+   else if(installed)nav('instrument',installed);
    performance.measure('saldo.chat.render',{start:paintStarted,end:performance.now()});
  }
 }
@@ -590,11 +605,12 @@ async function refreshManual(){
 }
 async function action(a,v,el){
  if(busy)return;
+ if(a.startsWith('tool')){await toolsUI.act(a,v,el);return;}
  if(a==='retryChat'&&failedSend){await send(failedSend.text,failedSend.expected);return;}
  if(a==='prefill'&&$('#ask')){saveDraft(v);$('#ask').value=v;$('#ask').focus();resizeComposer();return;}
  if(a==='assistantTab'){nav(lastChat?'chat':'home',lastChat);return;}
- if(a==='more'){modal('Рабочее пространство','<div class="choices">'+button('company',cleanName(ws.client.name),'building','choice')+button('integrations','Интеграции','plug','choice')+button('audit','Журнал действий','clock','choice')+button('demo','Демо-среда','shield','choice')+'</div>');return;}
- if(['home','chat','views','view','integrations','audit','sessions'].includes(a)){nav(a,v);return;}
+ if(a==='more'){modal('Рабочее пространство','<div class="choices">'+button('company',cleanName(ws.client.name),'building','choice')+button('instruments','Мои инструменты','layers','choice')+button('integrations','Интеграции','plug','choice')+button('audit','Журнал действий','clock','choice')+button('demo','Демо-среда','shield','choice')+'</div>');return;}
+ if(['home','chat','views','view','integrations','audit','sessions','instruments','instrument'].includes(a)){nav(a,v);return;}
  if(a==='new'){nav('home');requestAnimationFrame(()=>$('#ask')?.focus());}
  if(a==='menu')switchMenu(!menuOpen);
  if(a==='closeMenu')switchMenu(false);
@@ -685,6 +701,7 @@ async function compareRisk(form,data){
 document.addEventListener('submit',async ev=>{
  ev.preventDefault();const f=ev.target,data=new FormData(f);
  try{
+    if(['instrumentPlan','instrumentKey','instrumentMove','instrumentInstruction'].includes(f.id)){await toolsUI.submit(f,data);return;}
      if(f.id==='composer'){
        if(attachmentDrafts.has(draftKey()))await sendAttachment();
        else await send($('#ask').value);

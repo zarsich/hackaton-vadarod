@@ -1,0 +1,40 @@
+services:
+  agent:
+    build:
+      context: .
+      target: agent
+    init: true
+    environment:
+      SALDO_AGENT_TOKEN_FILE: /run/saldo-credentials/host-token
+      SALDO_PROVIDER: ${SALDO_PROVIDER:-deepseek}
+      SALDO_MODEL: ${SALDO_MODEL:-}
+      SALDO_ALLOW_REMOTE_MODEL: ${SALDO_ALLOW_REMOTE_MODEL:-0}
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+      SALDO_INSTRUMENT_MODEL: ${SALDO_INSTRUMENT_MODEL:-}
+      SALDO_OLLAMA_URL: ${SALDO_OLLAMA_URL:-http://host.docker.internal:11434}
+      SALDO_INSTRUMENT_ORIGINS: ${SALDO_INSTRUMENT_ORIGINS:-}
+    volumes:
+      - agent-data:/app/.runtime
+      - credentials:/run/saldo-credentials
+
+  web:
+    build:
+      context: .
+      target: web
+    init: true
+    depends_on:
+      agent:
+        condition: service_healthy
+    environment:
+      SALDO_AGENT_URL: http://agent:4318
+      SALDO_AGENT_TOKEN_FILE: /run/saldo-credentials/host-token
+      SALDO_STT_URL: ${SALDO_STT_URL:-}
+      SALDO_COMPANIES: ${SALDO_COMPANIES:-}
+    volumes:
+      - credentials:/run/saldo-credentials:ro
+    ports:
+      - "127.0.0.1:${SALDO_WEB_PORT:-4317}:4317"
+
+volumes:
+  agent-data:
+  credentials:

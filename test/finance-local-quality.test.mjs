@@ -6,7 +6,7 @@ import { existsSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { bank } from '../bank.mjs';
-import { makeServer } from '../server.mjs';
+import { makeServer } from '../support/http-fixture.mjs';
 import { modelStatus } from '../src/chat-model.mjs';
 import { localModelClient } from '../src/local-model-fixtures.mjs';
 import { describeFinancialTurn } from '../src/chat-finance.mjs';

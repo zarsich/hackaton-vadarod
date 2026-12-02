@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
-import {makeServer} from '../server.mjs';
+import {makeServer} from '../support/http-fixture.mjs';
 
 const last=session=>session.messages.at(-1);
 async function setup(t){
