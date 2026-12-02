@@ -52,6 +52,7 @@ const analyticIntents=new Set([
   'financial_forecast','detect_recurring_payments','simulate_expense','simulate_income','compare_scenarios',
   'calculate_safe_spending','get_financial_risks','analyze_expenses'
 ]);
+const crmRequest=/^(?:рассчитай\s+)?сценарий\s+с\s+(?:потенциальной\s+)?выручкой\s+(?:crm|bitrix24|битрикс24)(?:\s|$)/u;
 const retryRequest=/^(повтори запрос|попробуй снова|retry)[.!]?$/i;
 
 function classify(s) {
@@ -60,7 +61,8 @@ function classify(s) {
   if (/прогноз|хватит|останется|forecast|afford|cash.?flow/.test(s)) return 'forecast';
   if (/представлен|создай таблиц|сотрудник|персонал|команду|управлять|страниц|view|staff|employees/.test(s)) return 'view';
   if (/переве|перевод|оплати|заплати|отправь|подготовь|создай плат|pay\b|transfer|send money/.test(s)) return 'pay';
-  if (/баланс|остат[ок]|остатки|на счет|balance/.test(s)) return 'balance';
+  if (/баланс|остат[ок]|остатки|на счет|balance/.test(s) ||
+      /^(?:сколько\s+(?:сейчас\s+)?(?:денег|средств)(?:\s+доступно)?|сколько\s+доступно|покажи\s+доступные\s+средства)[\s?.!]*$/u.test(s)) return 'balance';
   if (/найди|покажи.*плат|операци|плат[её]ж|расход|поиск|истори|search|find|last payment/.test(s)) return 'search';
   return 'unknown';
 }
@@ -85,10 +87,10 @@ function paymentPurpose(text) {
   return explicit||short||(!date.dateFrom&&!date.dateTo&&!date.error?generic:undefined);
 }
 
-export async function interpretIntent(text,client,session,state) {
+export async function interpretIntent(text,client,session,state,localModelTest=false) {
   text=stripModelCommand(text);
   const s=norm(text);
-  if(businessCommand(text,state,session))return null;
+  if(crmRequest.test(s)||businessCommand(text,state,session))return null;
   const previous=session?.financialScenario;
   if(previous){
     const local=resolveFinancialTurn({text:s,previous,patch:parseScenarioLanguage(s,{asOf,previous}),localIntent:classify(s),asOf});
@@ -127,7 +129,7 @@ export async function interpretIntent(text,client,session,state) {
     previousTask:session?.financialScenario?.intent??session?.retryModel?.intent
       ??(session?.lastLookup?'search':session?.lastScenario?'simulation':undefined)
   };
-  return consultModel({message,asOf,context},parties);
+  return consultModel({message,asOf,context},parties,localModelTest);
 }
 function amountIn(s,party) {
   const clean=(party?s.replaceAll(party.unp,''):s).replace(/(?:№|#)\s*\d+|\d{2}\.\d{2}\.\d{4}|\d{4}-\d{2}-\d{2}/g,'').split(/назначение|за что/)[0];
@@ -138,6 +140,9 @@ function amountIn(s,party) {
   return /^\d+(\.\d{1,2})?$/.test(raw)&&Number(raw)>0&&Number(raw)<=1e10?Number(raw):null;
 }
 function viewProposal(text){
+  if(/создай\s+таблицу закупок\s+с\s+суммой/iu.test(text)&&/датой оплаты/iu.test(text)&&/валютой/iu.test(text)&&/статусом/iu.test(text)){
+    return {title:'Закупки',columns:['Товар','Сумма','Дата оплаты','Валюта','Статус оплаты'],layout:{type:'table'}};
+  }
   const template=templateFor(text);
   const fields=text.match(/(?:колонк\S*|полями|поля|columns)\s*[:—-]?\s*(.+)$/i);
   const title=text.match(/[«“"]([^»”"]+)[»”"]/)?.[1] || text.split(/\s+(?:с колонк|с полями|поля|columns)/i)[0].replace(/^.*?(?:представление|таблицу|доску|календарь|view|управлять)\s*/i,'').replace(/[.!?]+$/,'').trim();
@@ -168,11 +173,15 @@ export function runAgent(ctx,session,input,expected,model) {
   const patch=parseScenarioLanguage(s,{asOf,previous});
   const relatedConfirmation=pending&&String(ctx.confirmationTarget??'')===String(pending.id);
   const returnToFinance=/^(?:вернемся|вернись|вернуться)\s+к\s+(?:покупк|расчет|сценар)/u.test(s)&&session.financialReturn;
-  const turn=businessTask||relatedConfirmation&&(yes.test(s)||no.test(s)) ? null
+  if(crmRequest.test(s)&&(!patch.date||patch.date<asOf))return answer('Укажите дату сценарного поступления, например «Сценарий с выручкой CRM 10 декабря».','Открытым сделкам нужна явно заданная дата для сценария.');
+  const crmTurn=crmRequest.test(s)?{action:'run',scenario:{goal:'Сценарная выручка CRM',intent:'liquidity',
+    currency:'BYN',date:asOf,endDate:patch.date>monthEnd(asOf)?patch.date:monthEnd(asOf),crmScenarioDate:patch.date,
+    accountStrategy:'all',query:'compare'}}:null;
+  const turn=crmTurn??(businessTask||relatedConfirmation&&(yes.test(s)||no.test(s)) ? null
     : returnToFinance ? (returnToFinance.result?{action:'resume',scenario:returnToFinance}
       : {action:'ask',scenario:returnToFinance,question:returnToFinance.question??'Уточните параметры покупки.'})
     : retry&&previous ? {action:'run',scenario:{...previous}}
-      : resolveFinancialTurn({text:s,previous,patch,localIntent,modelIntent:model?.intent,asOf});
+      : resolveFinancialTurn({text:s,previous,patch,localIntent,modelIntent:model?.intent,asOf}));
   if(turn?.action==='cancel'||reset.test(s)) {
     session.financialScenario=null;
     session.financialReturn=null;
@@ -217,7 +226,7 @@ export function runAgent(ctx,session,input,expected,model) {
     session.slots=null;
     try {
       const forecastStarted=performance.now(),bankBefore=ctx.timing?.bank??0;
-      const result=analyzeFinancialTurn(get,root,scenario);
+      const result=analyzeFinancialTurn(get,root,scenario,state);
       if(ctx.timing)ctx.timing.finance=Math.max(0,performance.now()-forecastStarted-(ctx.timing.bank-bankBefore));
       const displayStarted=performance.now();
       const display=describeFinancialTurn(scenario,result);
@@ -243,7 +252,7 @@ export function runAgent(ctx,session,input,expected,model) {
       if(pending.kind==='entry'){session.businessDraft=null;session.businessEntry=null;}
       return answer('Отменено.','Вы отклонили предложение. Отправки или создания представления не было.');
     }
-    if(['entry','source','linked','extend','view','viewChange'].includes(pending.kind)&&!relatedConfirmation&&
+    if(['entry','source','linked','extend','view','viewChange','financialRegistry'].includes(pending.kind)&&!relatedConfirmation&&
         session.messages.at(-2)?.card?.id!==pending.id){
       return answer('Подтвердите изменения на актуальной карточке.','Требуется подтверждение показанного предпросмотра.');
     }
@@ -252,15 +261,15 @@ export function runAgent(ctx,session,input,expected,model) {
       return answer(result.deleted?'Представление удалено.':'Изменения сохранены.',
         'Выполнено подтверждённое изменение рабочего пространства.',result.deleted?undefined:{kind:'openView',id:result.id});
     }
-    if(['entry','source','linked','extend'].includes(pending.kind)){
+    if(['entry','source','linked','extend','financialRegistry'].includes(pending.kind)){
       const view=confirmBusiness(state,session,sid,pending);
       return answer(pending.kind==='entry'?({'removeRow':'Запись удалена.','updateRow':'Запись изменена.'}[pending.operation]??'Запись добавлена.')
-        :pending.kind==='extend'?'Поле добавлено.':'Представление готово: '+view.title+'.','Вы подтвердили предложение для «'+view.title+'».',{kind:'openView',id:view.id});
+        :pending.kind==='financialRegistry'?'Реестр подключён к финансовому прогнозу.':pending.kind==='extend'?'Поле добавлено.':'Представление готово: '+view.title+'.','Вы подтвердили предложение для «'+view.title+'».',{kind:'openView',id:view.id});
     }
     if(pending.kind==='view'){
       ensureNewTitle(state,pending.title);
       state.views.push({id:pending.id,title:pending.title,columns:pending.columns,template:pending.template,layout:pending.layout,rows:[],source:'custom'});
-      session.pending=null;event(state,sid,'view.created',{target:pending.id});
+      session.pending=null;session.workspaceViewId=pending.id;event(state,sid,'view.created',{target:pending.id});
       return answer('Представление «'+pending.title+'» создано. Теперь можно добавлять записи.','Вы подтвердили название и набор колонок.',{kind:'openView',id:pending.id});
     }
     if(pending.kind==='paymentForm'){
@@ -386,7 +395,7 @@ export function runAgent(ctx,session,input,expected,model) {
     try{
       if(dateQuery.error)throw new FinancialError('INVALID_DATE',dateQuery.error);
       const {result,nextScenario}=runAnalysis({
-        get,profile:get(root),name,period:period??model?.period,text:query,previousScenario:session.lastScenario,
+        get,profile:get(root),name,period:period??model?.period,text:query,previousScenario:session.lastScenario,state,
         days,endDate:name==='financial_forecast'?explicitHorizon:undefined,
         expenseRange:name==='analyze_expenses'?(dateHint?dateQuery:datesFromModel):undefined
       });
@@ -413,10 +422,15 @@ export function runAgent(ctx,session,input,expected,model) {
   if(session.slots&&(intent==='unknown'||intent===slots.intent||(!explicitTask&&model?.intent==='followup')))intent=slots.intent;
   else slots={};
   if(intent==='why')return {role:'assistant',content:session.reason||'Сначала задайте вопрос о финансах или создайте представление.',
-    trace:[...ctx.trace,...(session.messages.findLast(m=>m.role==='assistant'&&m.reason)?.trace??[]).filter(step=>step.path!=='DeepSeek /chat/completions')]};
+    trace:[...ctx.trace,...(session.messages.findLast(m=>m.role==='assistant'&&m.reason)?.trace??[]).filter(step=>!step.path.endsWith(' /chat/completions'))]};
   session.retry=text;
   session.retryModel={...model,intent};
-  if(intent==='unknown')return answer(model?.reply||'Могу найти операцию, подготовить платёж, рассчитать остаток или создать таблицу. Что хотите сделать?','Банковское действие по сообщению не определено.');
+  if(intent==='unknown'){
+    const greeting=/^(?:привет|здравствуй(?:те)?|добрый (?:день|вечер)|доброе утро)[\s!.,]*$/u.test(s);
+    const start=greeting?'Здравствуйте! ':'Уточните, что хотите узнать или сделать. ';
+    return answer(model?.reply||start+'Могу найти операции, показать остатки или оценить расходы. Например: «Сколько денег доступно?», «Покажи платежи за ноябрь» или «Хватит ли 500 BYN на покупку завтра?».',
+      'Для этого сообщения не определена операция или финансовый расчёт.');
+  }
   if(pending&&['repeat','pay','view'].includes(intent))closePending(state,session);
   session.slots=null;
   if(intent==='view'){

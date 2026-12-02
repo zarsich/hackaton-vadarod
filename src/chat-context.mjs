@@ -32,6 +32,7 @@ function runScenario(previous, patch, query, asOf) {
   const { goal, intent, amountMinor = null, currency = 'BYN', date = asOf,
     endDate, explicitHorizon, accountStrategy = 'any', accountHint = null, accountOrdinal = null, reserveMinor } = previous;
   const scenario = { goal, intent, amountMinor, currency, date, endDate, accountStrategy, accountHint, accountOrdinal,
+    ...(previous.crmScenarioDate&&{crmScenarioDate:previous.crmScenarioDate}),
     ...(reserveMinor !== undefined && {reserveMinor}),
     query: query ?? (previous.query === 'maximum' && !Object.hasOwn(patch,'amountMinor') ? 'maximum' :
       Object.keys(patch).length ? 'compare' : previous.query ?? 'compare'), ...patch };

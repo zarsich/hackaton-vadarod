@@ -2,6 +2,7 @@ import {icon as I} from './icons.js';
 import {bindServerVoice} from './server-voice.js';
 import {bindVoice} from './voice.js';
 import {renderComparison} from './finance-comparison.js';
+import {financeText} from './finance-format.js';
 import {createSubmission,displayCell,workspaceCsv} from './workspace-cells.js';
 import {evidenceLines,paymentForm,paymentTranscript} from './payment-ui.js';
 const $=q=>document.querySelector(q);
@@ -124,6 +125,7 @@ function home(){
  <section class="homeSection overview"><div class="sectionHead"><h2>Обзор бизнеса</h2>${button('views','Все представления','grid','textBtn')}</div><div class="metrics">${preview.map(p=>`<button data-action="view" data-value="${p.id}" class="metric"><span class="metricName">${I(p.icon,16)}${p.label}</span><strong>${e(p.value)} <small>${p.unit}</small></strong><span class="metricNote">${e(p.note)}</span></button>`).join('')}</div></section></div>`;
 }
 function detailRow(label,value){return `<div><dt>${e(label)}</dt><dd>${e(value)}</dd></div>`;}
+function financeRow(label,value){return `<div><dt>${e(label)}</dt><dd>${financeText(value,e)}</dd></div>`;}
 const riskLabels={high:'Высокий',medium:'Средний',low:'Низкий',insufficient_data:'Недостаточно данных'};
 const minorMoney=value=>value==null?'Нет оценки':money(value/100)+' BYN';
 function riskComparisonForm(row,endDate){
@@ -183,16 +185,24 @@ function card(c){
      ${report?(c.sources.length?'<div class="sourceLinks">'+c.sources.map(x=>button('view',x.title+(x.origin==='demo'?' · демо':'')+(x.stamp?' · '+new Date(x.stamp).toLocaleDateString('ru-RU'):''),'link','btn',x.id)).join('')+'</div>':'')+(c.missing.length?button('integrations','Не подключены: '+c.missing.join(', '),'plug','textBtn'):''):
      table(c.columns,c.rows.map(row=>row.map(value=>e(displayCell(value)))))+'<div class="actions">'+(ws.views.some(v=>v.id===c.viewId)?button('view','Открыть источник','grid','btn',c.viewId):'')+(current&&ws.views.some(v=>v.id===c.viewId)?button('saveQuery','Сохранить выборку','plus','btn'):'')+'</div>'}</div>`;
  }
+ if(c.kind==='financialRegistry'){
+   const fields=Object.entries(c.mapping).map(([field,column])=>detailRow(({amount:'Сумма',currency:'Валюта',dueDate:'Дата оплаты',paymentStatus:'Статус оплаты',direction:'Направление',accountId:'Счёт',externalId:'Внешний ID',counterparty:'Контрагент',bankDocument:'Документ банка'})[field]??field,column)).join('');
+   const exclusions=new Map();
+   for(const row of c.excluded)exclusions.set(row.reason,(exclusions.get(row.reason)??0)+1);
+   return '<div class="result"><b>'+e(c.title)+'</b><dl>'+fields+detailRow('Будут учтены',c.eligible)+detailRow('Без счёта',c.unallocated)+'</dl>'+
+     (c.entries.length?table(['Дата оплаты','Сумма','Распределение'],c.entries.map(row=>[e(financeDate(row.date)),e(money(row.amount/100)+' '+row.currency),row.allocated?'Указан счёт':'Без счёта'])):'')+
+     (exclusions.size?'<p>'+e([...exclusions].map(([reason,n])=>(({'missing-date':'Нет даты','missing-currency':'Нет валюты','invalid-date':'Некорректная дата','unconfirmed-status':'Неопределённый статус'})[reason]??'Некорректные данные')+': '+n).join(' · '))+'</p>':'')+decision(c,pending)+'</div>';
+ }
  if(c.kind==='entry')return `<div class="result"><b>${e(c.title)}</b><dl>${c.columns.map((k,i)=>detailRow(k,displayCell(c.cells[i]))).join('')}</dl>${decision(c,pending)}</div>`;
  if(c.kind==='viewChange')return `<div class="result"><b>${e(c.title)}${c.nextTitle?' → '+e(c.nextTitle):''}</b>
  <dl>${detailRow('Записей',c.matchCount??c.rowCount)}${detailRow('Зависимых представлений',c.dependents.length)}${c.query?detailRow('Условия',c.query.filters.map(f=>f.column+' '+(f.op??'=')+' '+f.values.join(' / ')).join('; ')||'Все строки'):''}</dl>
  ${decision(c,pending)}</div>`;
  if(['view','source','linked','extend'].includes(c.kind))return `<div class="result"><div class="resultTitle">${badge('grid')}<b>${e(c.title)}</b></div><div class="chips">${c.columns.map(x=>'<span>'+e(x)+'</span>').join('')}</div>${c.layout&&c.layout.type!=='table'?'<small>'+e((c.layout.type==='board'?'Доска':'Календарь')+' · '+c.layout.column)+'</small>':''}${decision(c,pending)}</div>`;
-  if(c.kind==='forecast')return `<div class="result"><div class="resultTitle">${badge('trend','mint')}<b>Прогноз на декабрь</b></div><dl>${detailRow('Доступно сейчас',money(c.total)+' BYN')}${detailRow('Расходы по сценарию',money(c.spend)+' BYN')}${detailRow('Расчётный остаток',money(c.left)+' BYN')}</dl><small>Допущение · расходы как в ноябре, без новых поступлений.</small></div>`;
+  if(c.kind==='forecast')return `<div class="result financeResult"><div class="resultTitle">${badge('trend','mint')}<b>Прогноз на декабрь</b></div><dl>${financeRow('Доступно сейчас',money(c.total)+' BYN')}${financeRow('Расходы по сценарию',money(c.spend)+' BYN')}${financeRow('Расчётный остаток',money(c.left)+' BYN')}</dl><small>Допущение · расходы как в ноябре, без новых поступлений.</small></div>`;
   if(c.kind==='analysis'&&c.comparison)return renderComparison(c,{escape:e,money,formatDate:financeDate,button,
     active:Boolean(session?.financialScenario?.result&&session.messages.findLast(m=>m.card?.comparison)?.card===c)});
-  if(c.kind==='analysis')return `<div class="result"><div class="resultTitle">${badge('trend','mint')}<b>${e(c.title)}</b></div><dl>${c.rows.map(([label,value])=>detailRow(label,value)).join('')}</dl>${c.daily?.length?`<details><summary>Остатки по дням</summary><dl>${c.daily.map(point=>detailRow(date(point.date),money(point.balance)+' BYN')).join('')}</dl></details>`:''}<p class="analysisNote">${e(c.explanation)}</p></div>`;
- if(c.kind==='balance')return `<div class="result"><dl>${c.balances.map(a=>detailRow('Счёт •• '+a.accountNumber.slice(-4),money(a.balance)+' BYN')).join('')}</dl></div>`;
+  if(c.kind==='analysis')return `<div class="result financeResult"><div class="resultTitle">${badge('trend','mint')}<b>${e(c.title)}</b></div><dl>${c.rows.map(([label,value])=>financeRow(label,value)).join('')}</dl>${c.daily?.length?`<details><summary>Остатки по дням</summary><dl>${c.daily.map(point=>financeRow(date(point.date),money(point.balance)+' BYN')).join('')}</dl></details>`:''}<p class="analysisNote">${financeText(c.explanation,e)}</p></div>`;
+ if(c.kind==='balance')return `<div class="result financeResult"><dl>${c.balances.map(a=>financeRow('Счёт •• '+a.accountNumber.slice(-4),money(a.balance)+' BYN')).join('')}</dl></div>`;
   const r=c.row;
   const risk=c.risk?.revision===c.id?c.risk:null;
    const edit=c.kind==='payment'&&pending?`<details class="paymentEdit"><summary>Изменить реквизиты</summary>${renderPaymentForm(c.id,{
@@ -206,7 +216,7 @@ function renderPaymentForm(revision,fields){
 function decision(c,pending){
  if(!pending)return '<small class="muted">Запрос закрыт</small>';
  const label=({removeRow:'Удалить запись',updateRow:'Сохранить правку'})[c.operation]??
-   ({payment:'Подтвердить · получить код',view:'Создать представление',linked:'Сохранить выборку',entry:'Добавить запись',extend:'Добавить поле',source:'Подключить источник',viewChange:'Подтвердить изменение'})[c.kind]??'Подтвердить';
+   ({payment:'Подтвердить · получить код',view:'Создать представление',linked:'Сохранить выборку',entry:'Добавить запись',extend:'Добавить поле',source:'Подключить источник',financialRegistry:'Подключить к прогнозу',viewChange:'Подтвердить изменение'})[c.kind]??'Подтвердить';
  return `<div class="actions">${button('approve',label,'check','primary',c.id)}${button('cancel','Отменить','','btn',c.id)}</div>`;
 }
 function evidence(message){

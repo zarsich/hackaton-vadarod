@@ -170,7 +170,9 @@ export function forecastCashflow(data, options = {}) {
     fail('MISSING_BALANCE', 'A selected account has no confirmed balance.', { accountIds: accounts.filter(account => account.balance == null).map(account => account.id) });
   }
   const initialBalance = roundRatio(accounts.reduce((sum, account) => sum + BigInt(account.balance), 0n), 1);
-  const obligations = data.obligations.filter(row => accountSet.has(row.accountId));
+  const includeUnassigned=options.includeUnassigned===true&&options.accountId==null;
+  const obligations=data.obligations.filter(row=>row.currency===currency&&
+    (accountSet.has(row.accountId)||includeUnassigned&&row.accountId==null));
   const known = obligations.filter(row => row.date >= startDate && row.date <= endDate).map(row => ({
     id: row.id, accountId: row.accountId, currency, direction: row.direction, amount: row.amount,
     date: row.date, kind: 'known', sourceIds: [row.sourceId ?? row.id],
@@ -189,7 +191,7 @@ export function forecastCashflow(data, options = {}) {
   if (!Array.isArray(extra) || !Array.isArray(changes)) fail('INVALID_SCENARIO', 'Forecast operations and changes must be arrays.');
   const adjusted = applyForecastChanges(base, [
     ...extra.map(operation => ({ type: 'add', operation })), ...changes,
-  ], { startDate, endDate, accountIds, currency });
+  ], { startDate, endDate, accountIds, currency, includeUnassigned });
   const operations = adjusted.operations.sort(orderOperations);
   const result = rollBalances(operations, startDate, horizon, initialBalance);
 

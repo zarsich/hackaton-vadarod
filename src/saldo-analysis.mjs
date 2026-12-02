@@ -4,6 +4,7 @@ import {
   detectFinancialRisks, detectRecurringTransactions, FinancialError, forecastCashflow, simulateFinancialDecision,
 } from './analytics/index.mjs';
 import { normalizeMockBankSnapshot } from './analytics/mock-bank-adapter.mjs';
+import {appendWorkspaceObligations} from './business-financial-sources.mjs';
 import { day, daysBetween, shiftDay } from './analytics/shared.mjs';
 
 const tools = {
@@ -124,13 +125,19 @@ export function explainAnalysis(name, result) {
         `${format(scenario.forecast.finalBalance)} · минимум ${format(scenario.forecast.minimumBalance)}`]);
     }
   }
-  const explanation = name === 'detect_recurring_payments' || name === 'analyze_expenses'
+  const workspace=result.workspace;
+  const explanation = workspace?.sources.length?[
+    'Источники — доступные остатки, исполненные документы и '+workspace.sources.map(source=>source.title).join(', ')+'.',
+    'Учтены известные обязательства и подтверждённые в реестрах поступления. Часть будущих потоков неизвестна.',
+    workspace.excluded&&'Исключено неполных или неподтверждённых строк: '+workspace.excluded+'.',
+    workspace.warnings&&'Неоднозначные совпадения требуют сверки.',
+  ].filter(Boolean).join(' '):name === 'detect_recurring_payments' || name === 'analyze_expenses'
     ? 'Источник — исполненные платёжные документы. При неполной истории показаны только наблюдаемые данные.'
     : 'Источники — доступные остатки и исполненные документы. Будущие поступления и обязательства не подтверждены; расчёт использует доступную историю и указанные условия.';
   return { title, rows, daily, explanation };
 }
 
-export function runAnalysis({ get, profile, name, period, days, endDate, expenseRange, text, previousScenario }) {
+export function runAnalysis({ get, profile, name, period, days, endDate, expenseRange, text, previousScenario,state }) {
   const single = ['simulate_expense', 'simulate_income', 'calculate_safe_spending'].includes(name);
   const simulation = name === 'simulate_expense' || name === 'simulate_income';
   const followup = name === 'calculate_safe_spending' || name === 'get_financial_risks';
@@ -146,12 +153,16 @@ export function runAnalysis({ get, profile, name, period, days, endDate, expense
   }
   const input = scenarioInput(text);
   if (simulation && !input.value) throw new FinancialError('AMOUNT_REQUIRED', 'Укажите положительную сумму в BYN, например 500 BYN.');
-  const data = snapshot(get, profile, accounts);
+  const original=snapshot(get,profile,accounts);
+  const workspace=state&&name==='financial_forecast'?appendWorkspaceObligations(original,state,profile):null;
+  const data=workspace?.data??original;
   const scenario = followup && previousScenario?.operation.accountId === accounts[0] && accounts.length === 1
     ? previousScenario : null;
   const activePeriod = period ?? scenario?.period;
   const horizon = days ?? (activePeriod === 'week' ? 7 : activePeriod === 'month-end' ? 'month-end' : 30);
-  const options = { ...(endDate?{endDate}:{horizon}), ...(accounts.length === 1 && { accountId: accounts[0] }) };
+  const aggregate=workspace?.sources.length&&!accountHint;
+  const options = { ...(endDate?{endDate}:{horizon}),
+    ...(aggregate?{includeUnassigned:true}:accounts.length===1?{accountId:accounts[0]}:{}) };
   if (scenario) options.operations = [scenario.operation];
 
   let result;
@@ -163,7 +174,8 @@ export function runAnalysis({ get, profile, name, period, days, endDate, expense
     nextScenario = { operation, period: activePeriod };
   } else if (name === 'financial_forecast') {
     const forecast = forecastCashflow(data, options);
-    result = { forecast, cashGaps: detectCashGaps(forecast) };
+    result = { forecast, cashGaps: detectCashGaps(forecast),
+      ...(workspace&&{workspace:{sources:workspace.sources,excluded:workspace.excluded.length,warnings:workspace.warnings.length}}) };
   } else if (name === 'detect_recurring_payments') {
     result = detectRecurringTransactions(data, options);
   } else if (name === 'compare_scenarios') {
