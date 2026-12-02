@@ -1,4 +1,4 @@
-import {requireThat} from '../bank.mjs';
+import {requireThat} from './errors.mjs';
 
 const maxBytes = 5 * 1024 * 1024;
 

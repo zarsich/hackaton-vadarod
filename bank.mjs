@@ -1,3 +1,4 @@
+import {requireThat} from './src/errors.mjs';
 import { readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
 import { demoFixtures } from './data/demo-fixtures.mjs';
@@ -6,9 +7,7 @@ const originalFixtures = JSON.parse(readFileSync(new URL('./data/bank.json', imp
 export const fixtures = { ...originalFixtures, ...demoFixtures };
 export const asOf = '2026-12-01';
 export const money = n => new Intl.NumberFormat('ru-RU', {minimumFractionDigits:2,maximumFractionDigits:2}).format(n);
-export const requireThat = (condition, message, status = 400) => {
-  if (!condition) throw Object.assign(new Error(message), { status });
-};
+export {requireThat} from './src/errors.mjs';
 export const amounts = value => Math.round(Number(value) * 100);
 export const repeatableStatus = status => status === 'Исполнен' || status === 'Принят банком';
 export function unpack(doc) {

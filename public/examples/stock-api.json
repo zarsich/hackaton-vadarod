@@ -1,0 +1,8 @@
+{
+  "openapi":"3.0.3","info":{"title":"Склад мастерской","version":"1"},
+  "paths":{"/stock":{"get":{"operationId":"listStock","summary":"Материалы","responses":{"200":{"description":"Остатки","content":{"application/json":{
+    "schema":{"type":"array","items":{"type":"object","properties":{
+      "name":{"type":"string","title":"Материал"},"zone":{"type":"string","title":"Зона"},"quantity":{"type":"integer","title":"Количество"}
+    }}},"example":[{"name":"Краситель","zone":"Салон","quantity":12},{"name":"Бумага","zone":"Офис","quantity":5},{"name":"Перчатки","zone":"Салон","quantity":40}]
+  }}}}}}}
+}

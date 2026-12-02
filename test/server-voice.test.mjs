@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import {setImmediate as tick} from 'node:timers/promises';
-import {makeServer} from '../server.mjs';
+import {makeServer} from '../support/http-fixture.mjs';
 import {bindServerVoice} from '../public/server-voice.js';
 import {paymentTranscript} from '../public/payment-ui.js';
 
