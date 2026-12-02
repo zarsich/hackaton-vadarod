@@ -82,11 +82,11 @@ export function instrumentRuntime(db){
   }
   async function actionRow(owner,c,v,b,ctx){
     const p=b.panelIndex==null?v.plan.panels.find(p=>p.resource===b.resource&&p.control==='reschedule'):v.plan.panels[b.panelIndex];
-    requireThat(p&&p.resource===b.resource&&p.control==='reschedule'&&c.provider==='yclients'&&(c.mode==='demo'||c.allowMoves),'Этот экран не разрешает перенос.',403);
+    requireThat(p&&p.resource===b.resource&&p.control==='reschedule'&&c.provider==='yclients'&&(c.mode==='demo'||c.allowMoves),'В этом представлении перенос недоступен.',403);
     const r=c.contract.resources.find(x=>x.id===p.resource);
     const rows=await readResource(c,r,p,authFor(owner,c),ctx);
     const row=selectRows(rows,r,p,clockDay(c)).find(x=>String(x.id)===b.rowId);
-    requireThat(row&&fingerprint(row)===b.stamp,'Запись изменилась. Обновите экран.',409);
+    requireThat(row&&fingerprint(row)===b.stamp,'Запись изменилась. Обновите представление.',409);
     requireThat(validTime(b.to)&&b.to.slice(0,10)>=clockDay(c)&&b.to!==row.time.slice(0,16),'Выберите новую дату и время.');
     if(c.mode==='demo'){
       const ms=s=>Date.parse(s.slice(0,16)+'Z'),start=ms(b.to),end=start+row.minutes*60000;
@@ -100,7 +100,7 @@ export function instrumentRuntime(db){
       const prior=get.get(owner,'view',p.viewId);
       const current=prior?JSON.parse(prior.body):null;
       if(current?.proposalId===p.id)return summary(current);
-      requireThat((current?.revision??0)===p.baseRevision,'Экран уже изменился. Подготовьте новую версию.',409);
+      requireThat((current?.revision??0)===p.baseRevision,'Представление уже изменилось. Подготовьте новую версию.',409);
       return summary(write(owner,'view',{id:p.viewId,connectionId:c.id,providerName:c.contract.name,mode:c.mode,proposalId:p.id,revision:p.baseRevision+1,plan:p.plan}));
   }
   function installForChat(owner,id,preview,local,prior){
@@ -109,9 +109,9 @@ export function instrumentRuntime(db){
       const cached=get.get(owner,'chat-install',id);
       if(cached){db.exec('COMMIT');return JSON.parse(cached.body).reply;}
       const saved=publish(owner,preview.proposalId,local);
-      const reply={content:(prior?'Обновил экран':'Создал экран')+' «'+saved.title+'».',
+      const reply={content:(prior?'Обновил представление':'Создал представление')+' «'+saved.title+'».',
         card:{kind:'installedInstrument',id:saved.id,revision:saved.revision,title:saved.title,mode:saved.mode,
-          planner:preview.result.planner,steps:['Нашёл источник '+saved.providerName,...(read(owner,'plan',preview.proposalId).plan.inspected??preview.result.panels.map(p=>p.path)).map(path=>'Прочитал схему '+path),'Составил описание экрана',...preview.result.panels.map(p=>'Проверил GET '+p.path+' · '+p.count+' зап.'),'Сохранил версию '+saved.revision]}};
+          planner:preview.result.planner,steps:['Нашёл источник '+saved.providerName,...(read(owner,'plan',preview.proposalId).plan.inspected??preview.result.panels.map(p=>p.path)).map(path=>'Прочитал схему '+path),'Составил описание представления',...preview.result.panels.map(p=>'Проверил GET '+p.path+' · '+p.count+' зап.'),'Сохранил версию '+saved.revision]}};
       write(owner,'chat-install',{id,reply});db.exec('COMMIT');return reply;
     }catch(err){db.exec('ROLLBACK');throw err;}
   }
@@ -131,11 +131,11 @@ export function instrumentRuntime(db){
       const brief=picked?b.previous.brief:responseToSource?'Создай экран '+(providers[b.previous.provider]?.name??'Свой API')+' · '+b.text:b.text;
       const intro=instrumentIntent(b.text);
       if(!focused&&!responseToSource&&intro&&!/экран|дашборд|график|покаж|расписани|по мастерам|по дням|сводк|screen|show|view|dashboard|schedule|chart|see /iu.test(b.text)&&/подключ|использу|пользу|у нас|we use|connect/i.test(b.text))
-        return {content:'Что должен показывать ваш экран '+(providers[intro]?.name??'API')+'? Опишите своими словами период, показатели и нужные действия.',card:{kind:'awaitViewBrief',provider:intro}};
+        return {content:'Что должно показывать представление '+(providers[intro]?.name??'API')+'? Опишите своими словами период, показатели и нужные действия.',card:{kind:'awaitViewBrief',provider:intro}};
       const task=picked?(picked.connectionId?{op:'create',connectionId:picked.connectionId}:picked.provider==='custom'?{setup:'custom'}:{op:'create',provider:picked.provider,mode:'demo'}):await interpretViewTask(brief,discovery);
-      if(!task&&focused)return {content:'Уточните, как изменить этот экран, например: «Сгруппируй по статусу».',card:{kind:'instrumentList'}};
+      if(!task&&focused)return {content:'Уточните, как изменить это представление, например: «Сгруппируй по статусу».',card:{kind:'instrumentList'}};
       if(!task)return route('chat-read',{text:b.text,previous:b.previous?.kind==='instrumentAnswer'?b.previous.id:null},owner,ctx,local);
-      if(task.setup)return {content:'Для нового API нужны описание или данные доступа. После подключения я соберу экран по вашему запросу.',card:{kind:'instrumentSetup',provider:task.setup,brief,agent:true}};
+      if(task.setup)return {content:'Для нового API нужны описание или данные доступа. После подключения я соберу представление по вашему запросу.',card:{kind:'instrumentSetup',provider:task.setup,brief,agent:true}};
       if(task.question){
         const choices=task.choices.map(c=>({label:c.contract.name+(c.account?' · '+c.account:'')+' · '+(c.mode==='demo'?'демо':'API'),connectionId:c.id}));
         if(!choices.length)for(const [provider,c] of Object.entries(providers))choices.push({label:c.name,provider});
@@ -147,10 +147,10 @@ export function instrumentRuntime(db){
         const request=prior?amendBrief(prior.plan.brief,brief):brief;
         const preview=await prepare(owner,{...task,brief:request,instruction:brief},ctx,local,true);
         const plan=read(owner,'plan',preview.proposalId);
-        if(prior&&prior.revision!==plan.baseRevision)throw Object.assign(new Error('Экран изменился одновременно. Повторите уточнение.'),{status:409});
+        if(prior&&prior.revision!==plan.baseRevision)throw Object.assign(new Error('Представление уже изменилось. Повторите уточнение.'),{status:409});
         return installForChat(owner,id,preview,local,prior);
       }catch(err){
-        return {content:err.status?err.message:'Не удалось собрать экран. Попробуйте уточнить источник и задачу.',card:{kind:'instrumentList'}};
+        return {content:err.status?err.message:'Не удалось создать представление. Попробуйте уточнить источник и задачу.',card:{kind:'instrumentList'}};
       }
     }
     if(path==='chat-read'){
@@ -223,7 +223,7 @@ export function instrumentRuntime(db){
     if(path==='action-confirm'){
       const p=timely(owner,'move',b.proposalId),v=read(owner,'view',p.viewId),c=connection(owner,v.connectionId,local);
       if(p.status==='done')return {ok:true,to:p.to};
-      requireThat(p.status==='ready'&&p.version===v.revision,'Этот перенос устарел или уже выполнялся. Обновите экран.',409);
+      requireThat(p.status==='ready'&&p.version===v.revision,'Этот перенос устарел или уже выполнялся. Обновите представление.',409);
       const row=await actionRow(owner,c,v,p,ctx);
       const auth=authFor(owner,c);
       const slot=c.mode==='live'?await availableSlot(auth,row,p.to):p.to;
@@ -233,7 +233,7 @@ export function instrumentRuntime(db){
         requireThat(latest.status==='ready'&&read(owner,'view',v.id).revision===v.revision,'Предложение уже использовано.',409);
         if(c.mode==='demo'){
           const fresh=connection(owner,c.id,local),rows=fresh.demoRows[p.resource],record=rows.find(x=>String(x.id)===p.rowId);
-          requireThat(record&&fingerprint(record)===p.stamp&&JSON.stringify(rows)===JSON.stringify(c.demoRows[p.resource]),'Расписание изменилось. Обновите экран.',409);
+          requireThat(record&&fingerprint(record)===p.stamp&&JSON.stringify(rows)===JSON.stringify(c.demoRows[p.resource]),'Расписание изменилось. Обновите представление.',409);
           record.time=p.to;write(owner,'connection',fresh);
         }
         p.status=c.mode==='demo'?'done':'sending';write(owner,'move',p);db.exec('COMMIT');

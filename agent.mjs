@@ -221,8 +221,8 @@ export function runAgent(ctx,session,input,expected,model) {
   if(instrument){
     if(session.pending?.kind==='payment')session.confirmFromCard=session.pending.id;
     const label=providers[instrument]?.name??'Свой API';
-    return answer('Какой экран собрать для '+label+'? В форме можно уточнить показатели, группировку и действия, затем проверить результат на данных.',
-      'Saldo читает доступные операции API и проверяет план экрана по полям источника. Ключи вводятся отдельно.',{kind:'instrumentSetup',provider:instrument,brief:text});
+    return answer('Какое представление создать для '+label+'? В форме можно уточнить показатели, группировку и действия, затем проверить результат на данных.',
+      'Saldo читает доступные операции API и проверяет план представления по полям источника. Ключи вводятся отдельно.',{kind:'instrumentSetup',provider:instrument,brief:text});
   }
   const followupExplanation=explanationRequest(s);
   if(followupExplanation)return explainPrevious(followupExplanation);

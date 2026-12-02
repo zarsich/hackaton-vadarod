@@ -15,7 +15,7 @@ const cleanName=s=>s.replace('Индивидуальный предприним�
 const button=(action,label,icon='',cls='btn',value='')=>`<button type="button" class="${cls}" data-action="${action}" data-value="${e(value)}">${icon?I(icon,18):''}${e(label)}</button>`;
 const iconBtn=(action,label,icon,value='')=>`<button type="button" class="iconBtn" aria-label="${e(label)}" title="${e(label)}" data-action="${action}" data-value="${e(value)}">${I(icon)}</button>`;
 const badge=(icon,tone='rose')=>`<span class="badge ${tone}">${I(icon,20)}</span>`;
-const titleNames={instruments:'Инструменты',instrument:'Инструмент',home:'Ассистент',chat:'Ассистент',views:'Представления',view:'Представления',integrations:'Интеграции',audit:'Журнал действий',sessions:'Чаты'};
+const titleNames={home:'Ассистент',chat:'Ассистент',views:'Представления',view:'Представления',integrations:'Интеграции',audit:'Журнал действий',sessions:'Чаты'};
 let ws,session=null,page='home',activeView='',busy=false,client=localStorage.getItem('saldo-client')||'2000000020',filter='',draftInput='',failedSend=null;
 let outgoing=null,workspaceRefresh=null;
 let manualSelection=null,rowSubmission=null,manualPending=false;
@@ -73,12 +73,16 @@ function nav(next,value=''){
 }
 async function loadRoute(){
   if(!ws)return;
-  const [route,value]=(location.hash.slice(1)||'home').split('/');
+  let [route,value]=(location.hash.slice(1)||'home').split('/');
+  if(route==='instruments'||route==='instrument'){
+    route=route==='instrument'?'view':'views';
+    history.replaceState(history.state,'','#'+route+(value?'/'+value:''));
+  }
   const version=++routeVersion;
   const next=Object.hasOwn(titleNames,route)?route:'home';
   try{
     const nextSession=next==='chat'?await api('sessions/'+encodeURIComponent(value)):null;
-    const applyTools=['instrument','instruments'].includes(next)?await toolsUI.load(next,value):null;
+    const applyTools=['views','view','integrations'].includes(next)?await toolsUI.load(next,value):null;
     if(next==='view'&&workspaceRefresh)await workspaceRefresh;
     if(version!==routeVersion)return;
     if(applyTools){applyTools();ws.screens=toolsUI.savedViews();}
@@ -101,7 +105,7 @@ function prompts(){
   return [
     {icon:'repeat',tone:'rose',title:'Повторить платёж',desc:'По реквизитам из истории',text:'Повтори последний платёж '+p},
     {icon:'trend',tone:'mint',title:'Проверить прогноз',desc:'Хватит ли денег на месяц',text:'Хватит ли денег до конца декабря?'},
-    {icon:'layers',tone:'peach',title:'Поручить экран агенту',desc:'Расписание салона по мастерам',text:'Создай демо-экран YCLIENTS на сегодня по мастерам с переносом записи. Назови «Смена салона»'}
+    {icon:'layers',tone:'peach',title:'Создать представление',desc:'Расписание салона по мастерам',text:'Создай представление YCLIENTS на сегодня по мастерам с переносом записи. Назови «Смена салона»'}
   ];
 }
 function totals(){
@@ -112,16 +116,16 @@ function allViews(){
   return [{id:'accounts',title:'Счета и остатки',icon:'wallet',tone:'rose',sub:'Доступные средства по счетам'},
     {id:'documents',title:'Операции',icon:'activity',tone:'mint',sub:'История платёжных документов'},
     {id:'parties',title:'Контрагенты',icon:'users',tone:'peach',sub:'Справочник получателей'},
-    ...ws.views.map(v=>({...v,icon:v.source==='custom'?'grid':'plug',tone:'blue',sub:v.columns.join(' · ')}))];
+    ...ws.views.map(v=>({...v,icon:v.source==='custom'?'grid':'plug',tone:'blue',sub:v.columns.join(' · ')})),
+    ...(ws.screens??[]).map(v=>({id:v.id,title:v.title,icon:'layers',tone:'mint',sub:v.providerName+(v.mode==='demo'?' · демо':' · API')}))];
 }
 function sidebar(){
- const links=[['home','sparkle','Ассистент'],['instruments','layers','Инструменты'],['views','grid','Представления'],['integrations','plug','Интеграции']];
- const active=page==='chat'?'home':page==='instrument'?'instruments':page==='view'?'views':page;
+ const links=[['home','sparkle','Ассистент'],['views','grid','Представления'],['integrations','plug','Интеграции']];
+ const active=page==='chat'?'home':page==='view'?'views':page;
  const short=cleanName(ws.client.name),initials=short.startsWith('ИП')?short.split(' ').slice(1,3).map(s=>s[0]).join(''):short.slice(0,2);
  $('#sidebar').innerHTML=`<div class="brandRow"><button class="brand" data-action="home"><img src="/icon.svg" alt=""><b>saldo<span>.</span></b></button>${iconBtn('closeMenu','Закрыть меню','x')}</div>
  <button class="newChat" data-action="new">${I('plus',18)} Новый чат</button>
  <div class="navLabel">Рабочее пространство</div><nav>${links.map(([p,i,t])=>button(p,t,i,'navItem '+(active===p?'on':''))).join('')}</nav>
- ${ws.screens?.length?`<div class="screenNav"><span class="navLabel">Мои экраны</span>${ws.screens.slice(-5).reverse().map(v=>button('instrument',v.title,'layers','historyItem',v.id)).join('')}</div>`:''}
  <div class="historyLabel"><span class="navLabel">История чатов</span>${ws.sessions.length?iconBtn('history','Все чаты','list'):''}</div>
  <div class="historyList">${ws.sessions.length?ws.sessions.slice(0,15).map(s=>button('chat',s.title,'chat','historyItem '+(session?.id===s.id?'on':''),s.id)).join(''):'<p>Здесь появятся ваши диалоги</p>'}</div>
  <div class="sideBottom">${button('audit','Журнал действий','clock','navItem '+(active==='audit'?'on':''))}
@@ -155,7 +159,7 @@ function home(){
  {id:'documents',label:'Операции',value:String(ws.documents.length),unit:'',icon:'activity',tone:'mint',note:'Исполнено · '+executed.length},{id:'parties',label:'Контрагенты',value:String(ws.parties.length),unit:'',icon:'users',tone:'peach',note:'В справочнике'}];
  return `<div class="homeWrap"><section class="hero"><div class="heroText"><div class="agentLabel">Бизнес-банк</div><h1><span class="heroIntro">Финансовый ассистент</span><span class="heroWord">Saldo<span class="heroEcho" aria-hidden="true">Saldo</span></span></h1><p>Добрый день${name?', '+e(name):''}! Что сделаем для вашего бизнеса?</p></div></section>
  <div class="composerSlot">${composer(true)}</div>
-  <section class="homeSection"><div class="sectionHead"><h2>С чего начнём?</h2>${button('instruments','Собрать экран из API','layers','textBtn')}</div><div class="cards">${prompts().map((p,i)=>`<button class="promptCard" data-action="prompt" data-value="${i}">${badge(p.icon,p.tone)}<strong>${p.title}</strong><small>${p.desc}</small></button>`).join('')}</div><div class="analysisPrompts" aria-label="Финансовая аналитика">${analysisPrompts.map(text=>button('analyze',text,'','btn',text)).join('')}</div></section>
+  <section class="homeSection"><div class="sectionHead"><h2>С чего начнём?</h2>${button('views','Представления','grid','textBtn')}</div><div class="cards">${prompts().map((p,i)=>`<button class="promptCard" data-action="prompt" data-value="${i}">${badge(p.icon,p.tone)}<strong>${p.title}</strong><small>${p.desc}</small></button>`).join('')}</div><div class="analysisPrompts" aria-label="Финансовая аналитика">${analysisPrompts.map(text=>button('analyze',text,'','btn',text)).join('')}</div></section>
  <section class="homeSection overview"><div class="sectionHead"><h2>Обзор бизнеса</h2>${button('views','Все представления','grid','textBtn')}</div><div class="metrics">${preview.map(p=>`<button data-action="view" data-value="${p.id}" class="metric"><span class="metricName">${I(p.icon,16)}${p.label}</span><strong>${e(p.value)} <small>${p.unit}</small></strong><span class="metricNote">${e(p.note)}</span></button>`).join('')}</div></section></div>`;
 }
 function detailRow(label,value){return `<div><dt>${e(label)}</dt><dd>${e(value)}</dd></div>`;}
@@ -203,12 +207,12 @@ function riskSummary(risk,row,pending){
 }
 function card(c){
  if(!c)return '';
- if(c.kind==='installedInstrument')return `<div class="result"><div class="resultTitle">${badge('layers','mint')}<b>${e(c.title)}</b></div><p>${e(c.planner)} · ${c.mode==='demo'?'Демо API':'Подключённый API'} · версия ${e(c.revision)}</p>${button('instrument','Открыть экран','grid','primary',c.id)}<details><summary>Как агент собрал экран</summary>${c.steps.map(s=>'<p>'+e(s)+'</p>').join('')}</details></div>`;
+ if(c.kind==='installedInstrument')return `<div class="result"><div class="resultTitle">${badge('layers','mint')}<b>${e(c.title)}</b></div><p>${e(c.planner)} · ${c.mode==='demo'?'Демо API':'Подключённый API'} · версия ${e(c.revision)}</p>${button('view','Открыть представление','grid','primary',c.id)}<details><summary>Как создано представление</summary>${c.steps.map(s=>'<p>'+e(s)+'</p>').join('')}</details></div>`;
  if(c.kind==='awaitViewBrief')return '';
  if(c.kind==='chooseInstrument')return '<div class="choices">'+c.choices.map(x=>button('analyze',x.label,'plug','choice',x.label)).join('')+'</div>';
  if(c.kind==='instrumentAnswer')return `<div class="instrumentAnswer" data-answer="${e(c.id)}" data-explain="${c.explain===true}">Загружаем результат API…</div>`;
- if(c.kind==='instrumentList')return button('instruments','Открыть инструменты','layers','btn');
- if(c.kind==='instrumentSetup')return `<div class="result"><button class="primary" data-action="toolSetup" data-agent="${c.agent===true}" data-value="${e(c.provider)}" data-brief="${e(c.brief)}">Настроить и посмотреть экран</button></div>`;
+ if(c.kind==='instrumentList')return button('integrations','Открыть подключения','plug','btn');
+ if(c.kind==='instrumentSetup')return `<div class="result"><button class="primary" data-action="toolSetup" data-agent="${c.agent===true}" data-value="${e(c.provider)}" data-brief="${e(c.brief)}">Настроить представление</button></div>`;
  if(c.kind==='openView')return ws.deletedViewIds?.includes(c.id)?'':button('view','Открыть представление','grid','btn',c.id);
   const pending=session?.pending?.id===c.id&&session.messages.findLast(message=>message.card?.id===c.id)?.card===c;
   if(c.kind==='paymentForm'){
@@ -277,12 +281,12 @@ function viewList(){
  const built=allViews().slice(0,3),custom=allViews().slice(3);
  const tiles=vs=>`<div class="cards">${vs.map(v=>`<button class="listCard" data-action="view" data-value="${e(v.id)}">${badge(v.icon,v.tone)}<strong>${e(v.title)}</strong><small>${e(v.sourceTitle?'Выборка · '+v.sourceTitle:v.sub)}</small></button>`).join('')}</div>`;
  const starters=ws.templates.map(t=>`<button class="listCard" data-action="analyze" data-value="${e('Создай представление «'+t.title+'»')}">${badge(t.icon,'peach')}<strong>${e(t.title)}</strong><small>${e(t.description)}</small></button>`).join('');
- return pageTitle('Бизнес','Ваши реестры, банковские данные и сохранённые выборки.',button('createView','Своя таблица','plus','btn'))+
-   `<div class="briefBanner"><div>${badge('layers','rose')}<h2>Платёжная неделя</h2><p>Остатки банка, ближайшие счета и показатели продаж.</p></div>${button('analyze','Получить сводку','sparkle','primary','Сводка бизнеса')}</div>`+
+ return pageTitle('Представления','Ваши реестры, графики и сохранённые выборки.',button('createView','Своя таблица','plus','btn'))+
    (custom.length?'<div class="sectionHead"><h2>Мои представления</h2></div>'+tiles(custom):'')+
+   `<div class="briefBanner"><div>${badge('layers','rose')}<h2>Платёжная неделя</h2><p>Остатки банка, ближайшие счета и показатели продаж.</p></div>${button('analyze','Получить сводку','sparkle','primary','Сводка бизнеса')}</div>`+
    '<div class="sectionHead spaced"><h2>Создать с ассистентом</h2></div><div class="cards">'+starters+'</div>'+
    '<div class="sectionHead spaced"><h2>Банк</h2></div>'+tiles(built)+
-   '<div class="sectionHead spaced"><h2>Данные компании</h2></div>'+button('integrations','Подключения CRM, ERP и BI','plug','btn');
+   '<div class="sectionHead spaced"><h2>Данные компании</h2></div>'+button('integrations','Подключения сервисов','plug','btn');
 }
 function table(headers,rows,empty='Записей пока нет'){
  const heading=headers.map(h=>'<th scope="col">'+e(h)+'</th>').join('');
@@ -339,7 +343,7 @@ function sessionsPage(){
    (list?'<div class="choices sessionsList">'+list+'</div>':'<p class="emptyTable">Здесь появится ваш первый диалог.</p>');
 }
 function phoneTabs(){
- const tabs=[['assistantTab','Ассистент','sparkle'],['sessions','Чаты','chat'],['views','Бизнес','grid'],['more','Ещё','options']];
+ const tabs=[['assistantTab','Ассистент','sparkle'],['sessions','Чаты','chat'],['views','Представления','grid'],['more','Ещё','options']];
  const active=page==='chat'||page==='home'?'assistantTab':page==='view'?'views':['audit','integrations'].includes(page)?'more':page;
  $('#phoneTabs').innerHTML=tabs.map(([action,label,icon])=>`<button data-action="${action}" ${active===action?'aria-current="page"':''}>${I(icon,20)}<span>${label}</span></button>`).join('');
 }
@@ -378,7 +382,7 @@ window.visualViewport?.addEventListener('scroll',syncViewport);
 document.addEventListener('focusin',syncViewport);
 document.addEventListener('focusout',()=>requestAnimationFrame(syncViewport));
 function integrations(){
- return pageTitle('Интеграции','Выберите демо-набор, JSON-выгрузку или настроенное API компании.')+
+ return pageTitle('Интеграции','Подключите сервис для работы с его данными в представлениях.')+toolsUI.connectionsPanel()+'<h2>CRM, ERP и BI</h2>'+
    '<div class="integrationGrid">'+ws.sources.map(src=>{
      const v=ws.views.find(x=>x.source===src.id);
      return `<article class="integration"><div class="integrationTop"><span class="service ${src.id}">${e(({bitrix:'b24',onec:'1С',bi:'BI'})[src.id])}</span><span class="tag">${src.type}</span></div><h2>${src.label}</h2><p>${src.description}</p>
@@ -404,7 +408,7 @@ function render(){
  sidebar();top();phoneTabs();$('#mobileDock').replaceChildren();const content=$('#content');
  const writingChat=page==='chat'||Boolean(outgoing);
  content.className=writingChat?'chatPage':page==='home'?'home':'inner';
- content.innerHTML=writingChat?chat():page==='instruments'?toolsUI.catalog():page==='instrument'?toolsUI.screen():page==='home'?home():page==='views'?viewList():page==='view'?detailView():page==='integrations'?integrations():page==='sessions'?sessionsPage():audit();
+ content.innerHTML=writingChat?chat():page==='home'?home():page==='views'?viewList():page==='view'?(toolsUI.isCurrentView(activeView)?toolsUI.screen():detailView()):page==='integrations'?integrations():page==='sessions'?sessionsPage():audit();
  placeComposer();syncViewport();
  toolsUI.hydrate(content);
  const input=$('#ask');
@@ -501,7 +505,7 @@ async function send(text,expected,screenId){
    setChatBusy(false);outgoing=null;render();
    if(page==='chat')scrollChat();
    if(verification)codeModal(verification);
-   else if(installed)nav('instrument',installed);
+   else if(installed)nav('view',installed);
    performance.measure('saldo.chat.render',{start:paintStarted,end:performance.now()});
  }
 }
@@ -609,8 +613,8 @@ async function action(a,v,el){
  if(a==='retryChat'&&failedSend){await send(failedSend.text,failedSend.expected);return;}
  if(a==='prefill'&&$('#ask')){saveDraft(v);$('#ask').value=v;$('#ask').focus();resizeComposer();return;}
  if(a==='assistantTab'){nav(lastChat?'chat':'home',lastChat);return;}
- if(a==='more'){modal('Рабочее пространство','<div class="choices">'+button('company',cleanName(ws.client.name),'building','choice')+button('instruments','Мои инструменты','layers','choice')+button('integrations','Интеграции','plug','choice')+button('audit','Журнал действий','clock','choice')+button('demo','Демо-среда','shield','choice')+'</div>');return;}
- if(['home','chat','views','view','integrations','audit','sessions','instruments','instrument'].includes(a)){nav(a,v);return;}
+ if(a==='more'){modal('Рабочее пространство','<div class="choices">'+button('company',cleanName(ws.client.name),'building','choice')+button('integrations','Интеграции','plug','choice')+button('audit','Журнал действий','clock','choice')+button('demo','Демо-среда','shield','choice')+'</div>');return;}
+ if(['home','chat','views','view','integrations','audit','sessions'].includes(a)){nav(a,v);return;}
  if(a==='new'){nav('home');requestAnimationFrame(()=>$('#ask')?.focus());}
  if(a==='menu')switchMenu(!menuOpen);
  if(a==='closeMenu')switchMenu(false);
