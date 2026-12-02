@@ -1,17 +1,47 @@
 export const MAX_ATTACHMENT_BYTES=5*1024*1024;
+export const MAX_DOCUMENT_FILES=3;
 export const isDatasetFile=file=>/\.(csv|xlsx)$/i.test(file?.name??'');
+export const isDocumentFile=file=>/\.(pdf|docx|txt|md)$/i.test(file?.name??'');
 
-export function attachmentError(file){
-  if(!/\.(pdf|docx|txt|csv|xlsx)$/i.test(file?.name??''))
-    return 'Выберите PDF, DOCX, TXT, CSV или XLSX размером до 5 МБ.';
-  if(!file.size)return 'Выберите непустой файл.';
-  if(file.size>MAX_ATTACHMENT_BYTES)return 'Размер файла не должен превышать 5 МБ.';
+export function attachmentError(input){
+  const files=Array.isArray(input)?input:[input];
+  if(!files.length||files.some(file=>!file))return 'Выберите файл.';
+  const datasets=files.filter(isDatasetFile).length;
+  if(datasets&&(datasets!==1||files.length!==1))
+    return 'Таблицу CSV или XLSX нужно выбирать отдельно, без документов.';
+  if(!datasets&&files.length>MAX_DOCUMENT_FILES)
+    return 'Можно выбрать не более 3 документов за один раз.';
+  if(files.some(file=>!isDatasetFile(file)&&!isDocumentFile(file)))
+    return 'Выберите PDF, DOCX, TXT, MD, CSV или XLSX размером до 5 МБ.';
+  if(files.some(file=>!file.size))return 'Выберите непустой файл.';
+  if(files.some(file=>file.size>MAX_ATTACHMENT_BYTES))return 'Размер файла не должен превышать 5 МБ.';
   return '';
 }
 
 const typeNames={string:'Текст',number:'Число',date:'Дата',boolean:'Логический'};
 const viewNames={table:'Таблица',calendar:'Календарь',group:'Группировка'};
 const previewCell=value=>value==null||typeof value==='string'&&!value.trim()?'—':String(value);
+
+const documentStatuses={
+  ok:{label:'Документ загружен, текст извлечён.',icon:'check',tone:'mint'},
+  partial:{label:'Документ загружен, текст извлечён частично.',icon:'info',tone:'peach'},
+  error:{label:'Документ загружен, но текст не извлечён.',icon:'info',tone:'rose'},
+};
+export function documentImportCard(c,{escape:e,badge}){
+  const status=Object.hasOwn(documentStatuses,c.status)?c.status:'error';
+  const view=documentStatuses[status];
+  const format=String(c.format??'').replace(/^\./,'').toUpperCase()||'—';
+  const issues=(title,items)=>{
+    if(!Array.isArray(items)||!items.length)return '';
+    return `<div class="formNote"><b>${title}</b><ul>${items.map(item=>
+      `<li>${item?.code?`<small>${e(item.code)}</small> — `:''}${e(item?.message||'Без описания')}</li>`).join('')}</ul></div>`;
+  };
+  return `<section class="result documentImportResult" data-status="${status}">
+    <div class="resultTitle">${badge(view.icon,view.tone)}<div><small>Импорт документа · ${e(format)}</small><b>${e(c.name||'Документ')}</b></div></div>
+    <p><span class="status">${e(view.label)}</span></p>
+    ${issues('Предупреждения',c.warnings)}${issues('Ошибки извлечения',c.errors)}
+  </section>`;
+}
 
 // Group equivalent date representations without changing the saved cell value.
 export function calendarDay(value){

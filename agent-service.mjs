@@ -15,15 +15,19 @@ import {compareDraftRisk} from './src/saldo-analysis.mjs';
 import {fetchSource} from './src/business-connectors.mjs';
 import {syncSource} from './src/business-sources.mjs';
 import {serviceToken,hostDirectory,identifyHost} from './src/service/access.mjs';
-import {readAttachment} from './src/attachments.mjs';
+import {documentExtension,extractDocument} from './src/attachments.mjs';
+import {documentUploadReply,runDocumentTurn} from './src/documents/agent.mjs';
 import {datasetExtension,storeDataset,datasetChat,datasetAction,isDatasetTurn,datasetState,uploadReply} from './src/datasets/service.mjs';
-import {applyPaymentForm,closePending,showPaymentForm,verifyPaymentCode} from './src/payments.mjs';
+import {applyPaymentForm,verifyPaymentCode} from './src/payments.mjs';
 import {newState,snapshot,changeView,publicWorkspaceView} from './workspace.mjs';
 
 const base=dirname(fileURLToPath(import.meta.url));
 const isLocalModelTest=()=>process.env.SALDO_PROVIDER==='openai-compatible' && process.env.SALDO_LOCAL_MODEL_TEST==='1';
 const validRequestId=id=>typeof id==='string'&&id.length>0&&id.length<=80;
 const maxUploadBytes=5*1024*1024;
+const maxSessionDocuments=12;
+const maxWorkspaceDocuments=240;
+const maxWorkspaceDocumentChars=2*1024*1024;
 function decodeFileName(header){
   if(typeof header!=='string')return undefined;
   let name;
@@ -41,10 +45,9 @@ async function readUploadedBytes(req){
     requireThat(size<=maxUploadBytes,'Файл должен быть не больше 5 МБ.',413);
     chunks.push(chunk);
   }
-  requireThat(size>0,'Файл пуст.',422);
   return Buffer.concat(chunks);
 }
-function publicSession({paymentCode,actor,datasetOwner,datasets,...session},verification){
+function publicSession({paymentCode,actor,datasetOwner,datasets,documentOwner,documents,documentFocus,attachmentKind,...session},verification){
   return verification?{...session,paymentVerification:verification}:session;
 }
 function appendAction(session,ctx,content,reply,meta={}){
@@ -93,7 +96,8 @@ export function makeAgentServer({dbPath=process.env.SALDO_DB||resolve(base,'.run
       const sourceScope=identity.host.id==='saldo'?id:identity.host.id+'_'+id;
       const allowedClients=identity.host.companies?Object.fromEntries(Object.entries(clients).filter(([key])=>identity.host.companies.includes(key))):clients;
       const visible=session=>(identity.host.id==='saldo'||session.actor===identity.user)&&
-        (session.datasetOwner==null||session.datasetOwner===owner);
+        (session.datasetOwner==null||session.datasetOwner===owner)&&
+        (session.documentOwner==null||session.documentOwner===owner);
       const findSession=(state,sessionId,requestId)=>state.sessions.find(s=>visible(s)&&(sessionId?s.id===sessionId:requestId&&s.firstRequest===requestId));
       if(req.method==='GET'){
         const state=read(namespace);
@@ -132,11 +136,16 @@ export function makeAgentServer({dbPath=process.env.SALDO_DB||resolve(base,'.run
          requireThat(validRequestId(requestId),'Некорректный идентификатор загрузки.');
          const existing=findSession(read(namespace),sessionId,requestId);
          requireThat(!sessionId||existing,'Чат не найден.',404);
+         requireThat(!existing||existing.actor===identity.user,'Чат не найден.',404);
          if(existing?.messages.some(m=>m.requestId===requestId))return send(200,publicSession(existing));
-           const fileName=decodeFileName(req.headers['x-file-name']);
-           if(fileName!==undefined&&datasetExtension(fileName)){
-             body={requestId,sessionId,dataset:true,name:fileName,bytes:await readUploadedBytes(req)};
-           }else body={requestId,sessionId,...await readAttachment(req)};
+         const name=decodeFileName(req.headers['x-file-name']);
+         requireThat(name,'Недопустимое имя файла.');
+         const dataset=Boolean(datasetExtension(name));
+         requireThat(dataset||documentExtension(name),'Прикрепите PDF, DOCX, TXT, MD, CSV или XLSX.',415);
+         const bytes=await readUploadedBytes(req);
+         if(dataset)requireThat(bytes.length>0,'Файл пуст.',422);
+         body={requestId,sessionId,dataset,name,size:bytes.length,
+           ...(dataset?{bytes}:{document:await extractDocument({name,bytes})})};
          }else{
          requireThat(req.method==='POST' && req.headers['content-type']?.startsWith('application/json'),'Требуется JSON-запрос.',415);
          const chunks=[];let size=0;
@@ -168,6 +177,9 @@ export function makeAgentServer({dbPath=process.env.SALDO_DB||resolve(base,'.run
       const chat=url.pathname==='/v1/chat';
       const datasetRequest=url.pathname==='/v1/chat/dataset';
        if(chat)requireThat(typeof body.text==='string'&&body.text.trim()&&body.text.length<=2000&&validRequestId(body.requestId),'Введите сообщение длиной до 2000 символов.');
+      if(chat&&body.documentIds!==undefined)requireThat(typeof body.sessionId==='string'&&Array.isArray(body.documentIds)&&
+        body.documentIds.length>=1&&body.documentIds.length<=3&&body.documentIds.every(validRequestId)&&
+        new Set(body.documentIds).size===body.documentIds.length,'Проверьте выбранные документы.');
       if(datasetRequest)requireThat(typeof body.sessionId==='string'&&validRequestId(body.requestId)&&typeof body.draftId==='string'&&body.draftId.length<=160&&
         ['selectSheet','confirm'].includes(body.action),'Проверьте параметры импорта.');
       let model=null;
@@ -182,7 +194,7 @@ export function makeAgentServer({dbPath=process.env.SALDO_DB||resolve(base,'.run
           text:body.text,draftId:body.dataset?.draftId,workspaceViewId:body.workspaceViewId,
           datasetSession:existing?.datasetOwner!=null,contextViewId:existing?.workspaceViewId});
         if(datasetTurn&&existing)requireThat(existing.actor===identity.user,'Чат не найден.',404);
-        if(!existing?.messages.some(m=>m.requestId===body.requestId)&&!datasetTurn){
+        if(!existing?.messages.some(m=>m.requestId===body.requestId)&&!datasetTurn&&!existing?.documentOwner&&!body.documentIds){
           const key=JSON.stringify([owner,body.sessionId??null,body.requestId]);
           let request=modelRequests.get(key);
           if(!request){
@@ -215,34 +227,39 @@ export function makeAgentServer({dbPath=process.env.SALDO_DB||resolve(base,'.run
            session.datasetOwner=owner;
            if(!session.messages.some(m=>m.requestId===body.requestId)){
              const {draft}=storeDataset(state,{owner,sessionId:session.id,name:body.name,bytes:body.bytes,requestId:body.requestId});
+             session.attachmentKind='dataset';
              const ctx={client,state,sid:session.id,trace:[]};
              appendAction(session,ctx,'Прикреплён файл',uploadReply(state,draft),{requestId:body.requestId,attachment:{name:draft.name,size:body.bytes.length}});
            }
            result=publicSession(session);
          }else if(upload){
            let session=findSession(state,body.sessionId,body.requestId);
+           requireThat(!session||session.actor===identity.user,'Чат не найден.',404);
            requireThat(!body.sessionId||session,'Чат не найден.',404);
            if(!session){
-             session={id:randomUUID(),actor:identity.user,title:body.attachment.name.slice(0,55),firstRequest:body.requestId,messages:[],pending:null};
+             session={id:randomUUID(),actor:identity.user,title:body.name.slice(0,55),firstRequest:body.requestId,messages:[],pending:null};
              state.sessions.unshift(session);
            }
            if(!session.messages.some(m=>m.requestId===body.requestId)){
+             const stored=state.sessions.flatMap(item=>item.documents??[]);
+             requireThat((session.documents?.length??0)<maxSessionDocuments,'В этом чате уже 12 документов. Начните новый чат.',429);
+             requireThat(stored.length<maxWorkspaceDocuments&&stored.reduce((sum,doc)=>sum+doc.text.length,body.document.text.length)
+               <=maxWorkspaceDocumentChars,'Достигнут лимит хранения документов в рабочем пространстве.',429);
+             session.documentOwner=owner;
+             session.attachmentKind='document';
+             (session.documents??=[]).push({...body.document,id:body.requestId});
+             const lastUpload=session.messages.at(-1)?.card?.kind==='documentImport';
+             session.documentFocus=[...(lastUpload?session.documentFocus??[]:[]),body.requestId].slice(-3);
              const ctx={client,state,sid:session.id,trace:[]};
-             if(session.pending)event(state,session.id,'action.superseded',{target:session.pending.id});
-             closePending(state,session);
-             session.slots=null;
-             session.financialScenario=null;
-             session.analysisRequest=null;
-             session.retry=null;
-             session.retryModel=null;
-             const bankAccount=client.profile.accounts.find(account=>Object.hasOwn(client.balances,account));
-             const card=showPaymentForm(session,{source:bankAccount,...body.fields},body.attachment);
-             appendAction(session,ctx,'Прикреплён документ',{
-               content:Object.keys(body.fields).length?'Перенёс найденные реквизиты. Сверьте их с документом и заполните пустые поля.'
-                 :'Не нашёл однозначных реквизитов. Заполните форму по документу.',
-               reason:'Поля извлечены из текста вложения. Платёж ещё не создан.',
-               card,
-             },{requestId:body.requestId,attachment:body.attachment});
+             if(session.pending?.kind==='payment')session.confirmFromCard=session.pending.id;
+             const {format,status,text,warnings,errors}=body.document;
+             event(state,session.id,'document.received',{size:body.size});
+             event(state,session.id,'document.format',{format});
+             event(state,session.id,'document.extract',{tool:'extractDocument',format});
+             event(state,session.id,'document.extracted',{format,status,characters:text.length,
+               warnings:warnings.map(x=>x.code),errors:errors.map(x=>x.code)});
+             appendAction(session,ctx,'Прикреплён документ',documentUploadReply(body.document),
+               {requestId:body.requestId,attachment:{name:body.name,size:body.size}});
            }
            result=publicSession(session);
          }else if(chat){
@@ -262,6 +279,7 @@ export function makeAgentServer({dbPath=process.env.SALDO_DB||resolve(base,'.run
              session.messages.push({role:'user',content:body.text.trim(),requestId:body.requestId});
              const ctx={client,state,sid:session.id,trace:[],timing,
                confirmationTarget:body.expected==null?undefined:expected,requestId:body.requestId};
+             if(session.documentOwner)model=null;
              if(model&&!model.instrumentReply){
                const request={method:'POST',path:model.path,status:model.status};
                 event(state,session.id,'model.request',{...request,intent:model.intent,outcome:model.outcome,chatRequestId:body.requestId});
@@ -285,7 +303,13 @@ export function makeAgentServer({dbPath=process.env.SALDO_DB||resolve(base,'.run
               draftId:body.dataset?.draftId,workspaceViewId:body.workspaceViewId,contextViewId:session.workspaceViewId,
               expected:body.expected};
             try{
-              reply=datasetTurn?{role:'assistant',...datasetChat(state,datasetArgs).reply}
+              const fromDocuments=session.documentOwner&&runDocumentTurn(ctx,session,body.text,
+                {owner,requestId:body.requestId,documentIds:body.documentIds,
+                  preferDataset:session.attachmentKind==='dataset'&&datasetTurn});
+              reply=fromDocuments?{...fromDocuments,trace:[...ctx.trace]}
+                :body.documentIds?{role:'assistant',content:'Выбранные документы не найдены в этом чате.'}
+                :datasetTurn&&!(session.pending?.kind==='payment'&&String(body.expected)===String(session.pending.id))
+                  ?{role:'assistant',...datasetChat(state,datasetArgs).reply}
                 :runAgent(ctx,session,body.text,expected,model);
             }
             catch(e){

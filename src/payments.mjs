@@ -59,7 +59,8 @@ export function preparePayment(ctx, session, {profile, party, source, balance, v
   };
   const attributes = Object.entries(fields).map(([enumName, value]) => ({enumName,value}));
   const row = unpack(call('PATCH', `${root}/${id}`, {attributes}));
-  const card = {kind:'payment',id,row,risk:{...risk,revision:id}};
+  const documentOrigin=origin==='document'||previous?.documentOrigin===true;
+  const card = {kind:'payment',id,row,risk:{...risk,revision:id},...(documentOrigin&&{documentOrigin:true})};
   session.pending = card;
   session.slots = null;
 
@@ -118,7 +119,10 @@ export function applyPaymentForm(ctx, session, revision, fields) {
   const party = known ?? {name,unp,account,bic};
   requireThat(!profile.accounts.includes(party.account), 'Укажите счёт получателя вне счетов этой компании.');
   const balance = bank(ctx, 'GET', `/api/v1/accounts/${source}/balance`);
-  return preparePayment(ctx, session, {profile,party,source,balance,value,purpose,origin:'form'});
+  const origin=pending.attachment?.origin==='document'||pending.documentOrigin?'document':'form';
+  const result=preparePayment(ctx, session, {profile,party,source,balance,value,purpose,origin});
+  if(origin==='document')event(ctx.state,ctx.sid,'document.used',{tool:'payment.draft',count:1,status:'ok'});
+  return result;
 }
 
 export function issuePaymentCode(ctx, session) {
@@ -152,7 +156,8 @@ export function verifyPaymentCode(ctx, session, revision, code) {
   ctx.confirmed = pending.id;
   const doc = bank(ctx, 'POST', `/api/v1/clients/${ctx.client.profile.id}/documents/${pending.id}/sign`);
   closePending(ctx.state, session);
-  event(ctx.state, ctx.sid, 'payment.confirmed', {target:pending.id,amount:pending.row.amount,to:pending.row.to});
+  event(ctx.state, ctx.sid, 'payment.confirmed', {target:pending.id,
+    ...(pending.documentOrigin?{source:'document'}:session.documentOwner?{}:{amount:pending.row.amount,to:pending.row.to})});
   return {
     content:`Документ № ${doc.id} принят банком в симуляции.`,
     reason:`Код подтверждён. Банк проверил средства и зарезервировал ${byn(pending.row.amount)} для ${pending.row.name}. Зачисление ещё не подтверждено.`,

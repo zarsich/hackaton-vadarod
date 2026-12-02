@@ -21,6 +21,10 @@ const descriptor=(description,sources,run,parameters=schema)=>({
 });
 
 export const readTools=new Map([
+  ['document_context',{...descriptor('Локальный текст выбранных документов текущего чата',['attachments'],({documents})=>{
+    if(!documents)throw Error('SOURCE_UNAVAILABLE');
+    return {data:documents.slice(0,3)};
+  }),localOnly:true}],
   ['balances',descriptor('Доступные остатки компании',['bank'],({profile,get})=>{
     const balances=new Map();
     let missing=0;
@@ -101,7 +105,7 @@ export function localReadPlan(text,intent){
     requested.map(([tool])=>({tool,args:{}})):null;
 }
 
-export function runReadPlan(plan,{ctx,text,get,root}){
+export function runReadPlan(plan,{ctx,text,get,root,documents}){
   plan=validatePlan(plan,readTools,MAX_AGENT_STEPS);
   if(!plan)return [];
   const started=performance.now();
@@ -121,7 +125,7 @@ export function runReadPlan(plan,{ctx,text,get,root}){
     date:asOf,endDate:parseScenarioLanguage(text,{asOf}).endDate??monthEnd(asOf),
     currency:'BYN',showProjection:true,query:'compare',
   },ctx.state);
-  const scope={get:read,root,text,profile:()=>read(root),projection,state:ctx.state};
+  const scope={get:read,root,text,profile:()=>read(root),projection,state:ctx.state,documents};
   for(const {tool,args} of plan){
     if(performance.now()-started>budgetMs){
       responses.push({tool,error:'TIME_BUDGET',partial:true});break;

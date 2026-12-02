@@ -16,13 +16,16 @@ async function setup(t,path=':memory:'){
   const server=makeServer(path);
   await new Promise((ok,fail)=>server.once('error',fail).listen(0,'127.0.0.1',ok));
   t.after(()=>server.listening?new Promise(r=>server.close(r)):undefined);
+  let cookie;
+  const rememberCookie=res=>{cookie=res.headers.get('set-cookie')?.split(';')[0]??cookie;};
   const api=async(route,body,client='2000000020')=>{
     const res=await fetch('http://127.0.0.1:'+server.address().port+'/api/'+route,{
-      method:body===undefined?'GET':'POST',headers:{'Content-Type':'application/json','X-Client-Id':client},body:body===undefined?undefined:JSON.stringify(body)});
+      method:body===undefined?'GET':'POST',headers:{'Content-Type':'application/json','X-Client-Id':client,...(cookie&&{cookie})},body:body===undefined?undefined:JSON.stringify(body)});
+    rememberCookie(res);
     return {code:res.status,...await res.json()};
   };
   const chat=(text,sessionId,extra={})=>api('chat',{text,sessionId,requestId:randomUUID(),...extra});
-  return {api,chat,server};
+  return {api,chat,server,rememberCookie};
 }
 const last=s=>s.messages.at(-1);
 const verify=(api,session,code=session.paymentVerification.code,requestId=randomUUID())=>api('payment/verify',{
@@ -111,8 +114,8 @@ test('Clarify incomplete and invalid payments, preserve amount while receiving p
   s=await chat('За услуги по договору 2026',s.id);assert.equal(s.pending.row.amount,123.45);assert.equal(s.pending.row.purpose,'За услуги по договору 2026');
   s=await chat('Переведи 5000000 BYN Альфе',s.id);assert.match(last(s).content,/недостаточно/);assert.equal(s.pending.kind,'paymentForm');
 });
-test('An attached invoice pre-fills a form, and editing its draft revokes the old code',async t=>{
-  const {chat,api,server}=await setup(t);
+test('An attached invoice pre-fills a form on request, and editing its draft revokes the old code',async t=>{
+  const {chat,api,server,rememberCookie}=await setup(t);
   const requestId=randomUUID();
   const document=readFileSync(new URL('../public/demo-invoice.txt',import.meta.url));
   const response=await fetch(`http://127.0.0.1:${server.address().port}/api/chat/attachment`,{
@@ -120,8 +123,11 @@ test('An attached invoice pre-fills a form, and editing its draft revokes the ol
       'X-File-Name':encodeURIComponent('Счёт DEMO-104.txt'),'X-Request-Id':requestId},body:document,
   });
   assert.equal(response.status,200);
-  const form=await response.json();
-  assert.equal(form.messages[0].attachment.name,'Счёт DEMO-104.txt');
+  rememberCookie(response);
+  const attached=await response.json();
+  assert.equal(attached.messages[0].attachment.name,'Счёт DEMO-104.txt');
+  assert.equal(attached.pending,null);
+  const form=await chat('Создай платёж на основании документа',attached.id,{documentIds:[requestId]});
   assert.equal(form.pending.kind,'paymentForm');
   const fields=form.pending.fields;
   assert.equal(fields.recipientName,'ООО ДемоФлекс');
@@ -583,7 +589,7 @@ test('Payment edits invalidate the displayed revision and an analytical yes cann
 });
 
 test('Model receives only allowlisted text and cannot turn a purchase question into a payment',async t=>{
-  const {chat,api,server}=await setup(t);
+  const {chat,api,server,rememberCookie}=await setup(t);
   const requests=[];
   const modelStub=createServer(async (req,res)=>{
     const chunks=[];
@@ -621,10 +627,13 @@ test('Model receives only allowlisted text and cannot turn a purchase question i
       'X-File-Name':`${marker}.txt`,'X-Request-Id':randomUUID()},body:`Назначение платежа: ${marker}`,
   });
   assert.equal(response.status,200);
+  rememberCookie(response);
   const attached=await response.json();
-  assert.equal(attached.pending.fields.purpose,marker);
+  assert.equal(attached.pending,null);
+  assert.equal(last(attached).card.status,'ok');
   assert.equal(requests.length,1);
-  const explanation=await chat('Почему?',attached.id);
+  const explanation=await chat('Кратко перескажи этот документ',attached.id);
+  assert.match(last(explanation).content,new RegExp(marker));
   assert.deepEqual(last(explanation).trace,[]);
   assert.equal(requests.length,1);
   assert.doesNotMatch(JSON.stringify(requests),new RegExp(marker));

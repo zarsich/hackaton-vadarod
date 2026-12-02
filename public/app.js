@@ -6,7 +6,7 @@ import {renderComparison} from './finance-comparison.js';
 import {financeText} from './finance-format.js';
 import {createSubmission,displayCell,workspaceCsv} from './workspace-cells.js';
 import {evidenceLines,paymentForm,paymentTranscript} from './payment-ui.js';
-import {attachmentError,calendarDay,datasetImportedCard,datasetPreviewCard,isDatasetFile} from './dataset-import.js';
+import {attachmentError,calendarDay,datasetImportedCard,datasetPreviewCard,documentImportCard,isDatasetFile} from './dataset-import.js';
 const $=q=>document.querySelector(q);
 const e=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const money=v=>new Intl.NumberFormat('ru-RU',{minimumFractionDigits:2,maximumFractionDigits:2}).format(v);
@@ -139,19 +139,20 @@ function top(){
 function composer(home=false){
   const failed=!busy&&failedSend?.sessionId===(page==='chat'?session?.id:null);
   const attachment=attachmentDrafts.get(draftKey());
-  const file=attachment?.file,dataset=isDatasetFile(file);
+  const files=attachment?.files??[],file=files[0]?.file,dataset=attachment?.dataset??isDatasetFile(file);
+  const names=files.map(item=>item.file.name).join(', ');
   return `<form class="composer ${home?'homeComposer':''}" id="composer">
     <label class="sr" for="ask">Сообщение ассистенту</label><textarea rows="2" maxlength="2000" id="ask" placeholder="Спросите о финансах или поручите задачу…" ${busy?'readonly':''}>${e(draftInput)}</textarea>
-    ${file?`<div class="attachmentChip">${I('doc',17)}<span>${e(file.name)}</span>${iconBtn('removeAttachment','Убрать файл','x')}</div>
-      <p class="formNote">${dataset?'Инструкция будет отправлена после загрузки таблицы.':session?.pending?'Документ заменит текущую форму или черновик.':'Текст сообщения останется в черновике.'}</p>
+    ${file?`<div class="attachmentChip" title="${e(names)}">${I('doc',17)}<span>${e(names)}</span>${iconBtn('removeAttachment',files.length>1?'Убрать документы':'Убрать файл','x')}</div>
+      <p class="formNote">${dataset?'Инструкция будет отправлена после загрузки таблицы.':'Можно добавить инструкцию: она будет отправлена один раз после последовательной загрузки всех документов.'}</p>
       <p class="formIssue" id="attachmentStatus" role="${attachment.error?'alert':'status'}" aria-live="polite">${e(attachment.error||'')}</p>`:''}
     <div class="composeFoot"><button type="button" class="scope" data-action="context">${I('bank',16)} Бизнес-банк ${I('down',13)}</button>
       <div class="sendGroup"><span id="composeHint">Enter для отправки</span>
-        <label class="sr" for="attachmentFile">Документ PDF, DOCX, TXT или таблица CSV, XLSX</label>
-        <input id="attachmentFile" type="file" class="sr" tabindex="-1" accept=".pdf,.docx,.txt,.csv,.xlsx">
-        <button id="attachButton" class="iconBtn" type="button" data-action="attach" aria-label="Прикрепить документ или таблицу" title="PDF, DOCX, TXT, CSV или XLSX до 5 МБ" ${busy?'disabled':''}>${I('attach',19)}</button>
+        <label class="sr" for="attachmentFile">До 3 документов PDF, DOCX, TXT, MD или одна таблица CSV, XLSX</label>
+        <input id="attachmentFile" type="file" class="sr" tabindex="-1" accept=".pdf,.docx,.txt,.md,.csv,.xlsx" multiple>
+        <button id="attachButton" class="iconBtn" type="button" data-action="attach" aria-label="Прикрепить документы или таблицу" title="До 3 документов PDF, DOCX, TXT, MD или одна таблица CSV/XLSX; каждый файл до 5 МБ" ${busy?'disabled':''}>${I('attach',19)}</button>
         <button id="voiceButton" class="iconBtn" type="button" aria-label="Голосовой ввод" aria-pressed="false" ${busy?'disabled':''}>${I('mic',19)}</button>
-        <button class="send" type="submit" aria-label="${file?dataset?'Загрузить таблицу':'Отправить документ':'Отправить сообщение'}" ${busy?'disabled':''}>${I('send',20)}</button></div>
+        <button class="send" type="submit" aria-label="${file?dataset?'Загрузить таблицу':files.length>1?'Загрузить документы':'Загрузить документ':'Отправить сообщение'}" ${busy?'disabled':''}>${I('send',20)}</button></div>
     </div>${failed?`<p class="formNote" role="status">${e(failedSend.error)} ${button('retryChat','Повторить отправку','','textBtn')}</p>`:''}
     <p class="voiceStatus" id="voiceStatus" role="status" hidden></p><button class="textBtn" id="voice-setup" type="button" hidden>Подготовить локальный русский пакет</button>
   </form>`;
@@ -220,6 +221,7 @@ function card(c){
  if(!c)return '';
  if(c.kind==='datasetPreview')return datasetPreviewCard(c,{escape:e,button,badge,table,active:latestDatasetPreview()===c,busy});
  if(c.kind==='datasetImported')return ws.deletedViewIds?.includes(c.id)?'<small class="muted">Представление недоступно</small>':datasetImportedCard(c,{escape:e,button,badge});
+ if(c.kind==='documentImport')return documentImportCard(c,{escape:e,badge});
  if(c.kind==='installedInstrument'&&!ws.screens?.some(v=>v.id===c.id))return '<small class="muted">Представление недоступно</small>';
  if(c.kind==='installedInstrument')return `<div class="result"><div class="resultTitle">${badge('layers','mint')}<b>${e(c.title)}</b></div><p>${e(c.planner)} · ${c.mode==='demo'?'Демо API':'Подключённый API'} · версия ${e(c.revision)}</p>${button('view','Открыть представление','grid','primary',c.id)}<details><summary>Как создано представление</summary>${c.steps.map(s=>'<p>'+e(s)+'</p>').join('')}</details></div>`;
  if(c.kind==='awaitViewBrief')return '';
@@ -283,9 +285,14 @@ function evidence(message){
   return `<details class="answerEvidence"><summary>${I('layers',15)} Основание ответа</summary><p>${e(message.reason)}</p>
     ${steps.length?`<p><b>Что проверил Saldo</b></p><ul>${steps.map(step=>`<li>${e(step)}</li>`).join('')}</ul>`:''}</details>`;
 }
+function messageAttachment(attachment){
+  const value=Number(attachment.size);
+  const size=Number.isFinite(value)&&value>=0?(value<1024?value+' Б':value<1024*1024?Math.ceil(value/1024)+' КБ':(value/(1024*1024)).toFixed(1)+' МБ'):'';
+  return `<div class="messageFile">${I('doc',18)}<span>${e(attachment.name)}${size?' · '+e(size):''}</span></div>`;
+}
 function chat(){
   const list=(session?.messages??[]).map(m=>`<article class="msg ${m.role}">${m.role==='assistant'?'<div class="agentMini"><img src="/icon.svg" alt="">Saldo</div>':''}
-    ${m.attachment?`<div class="messageFile">${I('doc',18)}<span>${e(m.attachment.name)}</span></div>`:`<p>${e(m.content)}</p>`}
+    ${m.attachment?messageAttachment(m.attachment):`<p>${e(m.content)}</p>`}
     ${card(m.card)}${evidence(m)}</article>`).join('');
  const transient=outgoing?`<article class="msg user"><p>${e(outgoing)}</p></article><div class="thinking" role="status">Обрабатываю запрос…</div>`:'';
  return `<div class="chatWrap"><div class="sectionHead"><h2>${e(session?.title??'Новый чат')}</h2>${iconBtn('new','Новый чат','plus')}</div><div class="messages" role="log">${list}${transient}</div><div class="chatCompose composerSlot">${composer()}</div></div>`;
@@ -421,8 +428,12 @@ async function previewSource(source,mode,records){
    ${table(result.columns,result.preview.map(r=>r.cells.map(e)))}<div class="actions"><button class="primary" data-action="commitSource" data-value="${e(source)}" data-preview="${e(result.id)}">Сохранить снимок</button>${button('close','Отменить')}</div>`);
 }
 function audit(){
+ const result=t=>t.method?t.method+' '+t.path+' · '+t.status:t.kind?.startsWith('document.')?
+   [t.format,t.tool,({ok:'Прочитан',partial:'Прочитан частично',error:'Не прочитан'})[t.status],
+     Number.isFinite(t.characters)?t.characters+' зн.':null,...(t.warnings??[]),...(t.errors??[])].filter(Boolean).join(' · ')||'—':
+   [t.target,t.source,t.amount].filter(Boolean).join(' · ')||'—';
  return pageTitle('Журнал действий','Вызовы банковского API, подтверждения и изменения в рабочем пространстве.',button('demo','Настройки демо','options','btn'))+
- table(['Время','Событие','Результат'],ws.audit.map(t=>[e(new Date(t.time).toLocaleTimeString('ru-RU')),e(t.kind),e(t.method?t.method+' '+t.path+' · '+t.status:[t.target,t.source,t.amount].filter(Boolean).join(' · ')||'—')]));
+ table(['Время','Событие','Результат'],ws.audit.map(t=>[e(new Date(t.time).toLocaleTimeString('ru-RU')),e(t.kind),e(result(t))]));
 }
 function render(){
  voice?.cancel();voice=null;
@@ -492,13 +503,16 @@ function codeModal({revision,code}){
     <p class="formIssue" role="alert"></p>
   </form>`);
 }
-async function send(text,expected,screenId){
+async function send(text,expected,screenId,documentIds){
  if(busy||!text.trim())return;
  const prevId=page==='chat'?session.id:screenId?viewThreads.get(screenId)??null:null;
  const workspaceViewId=page==='view'&&ws.views.some(view=>view.id===activeView)?activeView:undefined;
  const key=draftKey();
- const prior=failedSend?.text===text&&failedSend?.sessionId===prevId&&
-   (expected==null||expected===failedSend.expected)?failedSend:null;
+ const sameFailure=failedSend?.text===text&&failedSend?.sessionId===prevId&&
+   (expected==null||expected===failedSend.expected);
+ const requestedIds=documentIds??(sameFailure?failedSend.documentIds:undefined);
+ const documents=Array.isArray(requestedIds)?[...requestedIds]:[];
+ const prior=sameFailure&&JSON.stringify(documents)===JSON.stringify(failedSend.documentIds??[])?failedSend:null;
  const requestId=prior?.id??uuid(),confirmation=prior?.expected??expected;
  const started=performance.now(),route=routeVersion,company=client;
  let verification,installed;
@@ -507,7 +521,7 @@ async function send(text,expected,screenId){
  performance.measure('saldo.chat.optimistic',{start:started,end:performance.now()});
  const httpStarted=performance.now();
  try{
-   const next=await api('chat',{text,sessionId:prevId,requestId,expected:confirmation,workspaceViewId,screenId},AbortSignal.timeout(150000));
+   const next=await api('chat',{text,sessionId:prevId,requestId,expected:confirmation,workspaceViewId,screenId,...(documents.length?{documentIds:documents}:{})},AbortSignal.timeout(150000));
    performance.measure('saldo.chat.http',{start:httpStarted,end:performance.now()});
    failedSend=null;drafts.delete(key);
    if(route===routeVersion&&client===company){
@@ -521,7 +535,7 @@ async function send(text,expected,screenId){
    workspaceRefresh=refresh;
  }catch(err){
    const error=err.name==='TimeoutError'?'Сервер не успел ответить.':(err.message||'Не удалось отправить сообщение.');
-   failedSend={text,expected:confirmation,sessionId:prevId,id:requestId,error};
+   failedSend={text,expected:confirmation,sessionId:prevId,id:requestId,error,screenId,...(documents.length?{documentIds:documents}:{})};
    drafts.set(key,text);if(route===routeVersion)draftInput=text;
  }
  finally{
@@ -533,41 +547,37 @@ async function send(text,expected,screenId){
    performance.measure('saldo.chat.render',{start:paintStarted,end:performance.now()});
  }
 }
-async function sendAttachment(){
-  const key=draftKey();
-  const queued=attachmentDrafts.get(key);
-  if(!queued||busy)return;
-  const {file,id}=queued,dataset=isDatasetFile(file);
+async function uploadAttachment({file,id},sessionId,company,dataset=false){
+  const response=await fetch('/api/chat/attachment',{method:'POST',headers:{
+    'X-Client-Id':company,'Content-Type':'application/octet-stream','X-Request-Id':id,
+    'X-File-Name':encodeURIComponent(file.name),...(sessionId&&{'X-Session-Id':sessionId}),
+  },body:file,signal:AbortSignal.timeout(150000)});
+  const next=await response.json();
+  if(!response.ok)throw Error(next.error||`Не удалось прочитать ${dataset?'таблицу':'документ'}.`);
+  if(!next?.id)throw Error('Сервер вернул некорректный ответ на загрузку файла.');
+  return next;
+}
+function rememberSession(next,company){
+  if(client!==company)return;
+  ws.sessions=[{id:next.id,title:next.title,count:next.messages?.length??0},...ws.sessions.filter(item=>item.id!==next.id)];
+}
+async function sendDatasetAttachment(queued,key){
+  const {file,id}=queued.files[0];
   const sessionId=page==='chat'?session.id:null;
   const instruction=$('#ask')?.value??draftInput;
-  const company=client,route=routeVersion;
+  const company=client,route=routeVersion,hash=location.hash;
   let followUp='';
   saveDraft(instruction);queued.error='';
-  const status=$('#attachmentStatus');if(status){status.textContent=dataset?'Загружаем таблицу…':'Читаем документ…';status.setAttribute('role','status');}
+  const status=$('#attachmentStatus');if(status){status.textContent='Загружаем таблицу…';status.setAttribute('role','status');}
   setChatBusy(true);voice?.cancel();fieldVoices.forEach(controller=>controller.cancel());
   try{
-    const response=await fetch('/api/chat/attachment',{method:'POST',headers:{
-      'X-Client-Id':company,'Content-Type':'application/octet-stream','X-Request-Id':id,
-      'X-File-Name':encodeURIComponent(file.name),...(sessionId&&{'X-Session-Id':sessionId}),
-    },body:file,signal:AbortSignal.timeout(150000)});
-    const next=await response.json();
-    if(!response.ok)throw Error(next.error||`Не удалось прочитать ${dataset?'таблицу':'документ'}.`);
-    if(!dataset){
-      await reload();
-      attachmentDrafts.delete(key);
-      if(!sessionId&&drafts.has(key)){
-        drafts.set(client+'/'+next.id,drafts.get(key));
-        drafts.delete(key);
-      }
-      showChat(next);
-      return;
-    }
+    const next=await uploadAttachment({file,id},sessionId,company,true);
     if(client!==company)return;
     attachmentDrafts.delete(key);
     drafts.set(company+'/'+next.id,instruction);
     if(!sessionId)drafts.delete(key);
-    ws.sessions=[{id:next.id,title:next.title,count:next.messages.length},...ws.sessions.filter(item=>item.id!==next.id)];
-    if(route!==routeVersion){toast('Таблица загружена. Инструкция сохранена в черновике чата.');return;}
+    rememberSession(next,company);
+    if(route!==routeVersion||location.hash!==hash){toast('Таблица загружена. Инструкция сохранена в черновике чата.');return;}
     failedSend=null;
     setChatBusy(false);showChat(next);
     if(instruction.trim())followUp=instruction;
@@ -580,6 +590,70 @@ async function sendAttachment(){
     }
   }finally{setChatBusy(false);}
   if(followUp)await send(followUp);
+}
+function preserveDocumentDraft(queued,key,instruction,company,sessionId){
+  const nextKey=company+'/'+sessionId;
+  if(nextKey===key)return key;
+  if(attachmentDrafts.get(key)===queued){
+    attachmentDrafts.delete(key);
+    attachmentDrafts.set(nextKey,queued);
+  }
+  drafts.set(nextKey,drafts.has(key)?drafts.get(key):instruction);
+  drafts.delete(key);
+  return nextKey;
+}
+async function sendDocumentAttachment(queued,key){
+  const instruction=$('#ask')?.value??draftInput;
+  const company=client,route=routeVersion,hash=location.hash;
+  let activeKey=key,followUp=null;
+  queued.sessionId??=page==='chat'?session.id:null;
+  queued.nextIndex??=0;queued.documentIds??=[];
+  saveDraft(instruction);queued.error='';
+  setChatBusy(true);voice?.cancel();fieldVoices.forEach(controller=>controller.cancel());
+  const current=()=>client===company&&route===routeVersion&&location.hash===hash;
+  try{
+    for(let index=queued.nextIndex;index<queued.files.length;index++){
+      if(!current())return;
+      const item=queued.files[index];
+      const status=$('#attachmentStatus');
+      if(status){status.textContent=`Загружаем документ ${index+1} из ${queued.files.length}…`;status.setAttribute('role','status');}
+      const next=await uploadAttachment(item,queued.sessionId,company);
+      queued.nextIndex=index+1;
+      if(!queued.documentIds.includes(item.id))queued.documentIds.push(item.id);
+      queued.sessionId=next.id;queued.latest=next;
+      activeKey=preserveDocumentDraft(queued,activeKey,instruction,company,next.id);
+      rememberSession(next,company);
+      if(!current())return;
+    }
+    if(!queued.latest)throw Error('Не удалось получить состояние загруженных документов.');
+    const next=queued.latest;
+    attachmentDrafts.delete(activeKey);
+    drafts.set(activeKey,instruction);
+    if(!current())return;
+    failedSend=null;
+    setChatBusy(false);showChat(next);
+    if(instruction.trim())followUp={text:instruction,documentIds:[...queued.documentIds]};
+  }catch(error){
+    const detail=error.name==='TimeoutError'?'Сервер не успел ответить.':(error.message||'Не удалось загрузить документ.');
+    const progress=queued.nextIndex?`Загружено документов: ${queued.nextIndex} из ${queued.files.length}. `:'';
+    queued.error=progress+detail+' Повторите отправку: подтверждённые документы не будут загружены заново.';
+    if(current()){
+      if(queued.latest){setChatBusy(false);showChat(queued.latest);}
+      else{
+        const output=$('#attachmentStatus');
+        if(output){output.textContent=queued.error;output.setAttribute('role','alert');}
+        else toast(queued.error);
+      }
+    }
+  }finally{setChatBusy(false);}
+  if(followUp)await send(followUp.text,undefined,undefined,followUp.documentIds);
+}
+async function sendAttachment(){
+  const key=draftKey();
+  const queued=attachmentDrafts.get(key);
+  if(!queued||busy)return;
+  if(queued.dataset)await sendDatasetAttachment(queued,key);
+  else await sendDocumentAttachment(queued,key);
 }
 function refreshDatasetWorkspace(company){
   const refresh=api('workspace').then(data=>{
@@ -723,7 +797,7 @@ async function action(a,v,el){
    }
    return;
  }
- if(a==='retryChat'&&failedSend){await send(failedSend.text,failedSend.expected);return;}
+ if(a==='retryChat'&&failedSend){await send(failedSend.text,failedSend.expected,failedSend.screenId,failedSend.documentIds);return;}
  if(a==='prefill'&&$('#ask')){saveDraft(v);$('#ask').value=v;$('#ask').focus();resizeComposer();return;}
  if(a==='assistantTab'){nav(lastChat?'chat':'home',lastChat);return;}
  if(a==='more'){modal('Рабочее пространство','<div class="choices">'+button('company',cleanName(ws.client.name),'building','choice')+button('integrations','Интеграции','plug','choice')+button('audit','Журнал действий','clock','choice')+button('demo','Демо-среда','shield','choice')+'</div>');return;}
@@ -888,14 +962,18 @@ document.addEventListener('input',ev=>{
 });
 document.addEventListener('change',ev=>{
   if(ev.target.id==='attachmentFile'){
-    const file=ev.target.files[0];
-    if(!file||busy)return;
-    const error=attachmentError(file);
+    const files=[...ev.target.files];
+    if(!files.length||busy)return;
+    const error=attachmentError(files);
     if(error){
       toast(error);
       ev.target.value='';return;
     }
-    attachmentDrafts.set(draftKey(),{file,id:uuid(),error:''});
+    const dataset=isDatasetFile(files[0]);
+    attachmentDrafts.set(draftKey(),{
+      files:files.map(file=>({file,id:uuid()})),dataset,error:'',
+      nextIndex:0,documentIds:[],sessionId:page==='chat'?session.id:null,latest:null,
+    });
     render();$('.send')?.focus();
   }
   if(ev.target.matches('.paymentForm [data-party]')){

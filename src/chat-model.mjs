@@ -3,7 +3,8 @@ import {MAX_AGENT_STEPS,readTools} from './conversation-tools.mjs';
 import {validatePlan} from './plan.mjs';
 import {validatePhrasing} from './phrasing.mjs';
 
-const steps=[...readTools].map(([name,tool])=>({type:'function',function:{name,description:tool.description,parameters:tool.schema}}));
+const modelReadTools=new Map([...readTools].filter(([,tool])=>!tool.localOnly));
+const steps=[...modelReadTools].map(([name,tool])=>({type:'function',function:{name,description:tool.description,parameters:tool.schema}}));
 const styles=new Set(['summary','next']);
 const planIntents=new Set(['unknown','balance','search','forecast','financial_forecast','detect_recurring_payments','get_financial_risks','analyze_expenses']);
 
@@ -101,7 +102,7 @@ export async function consultModel(input, parties, localModelTest = false, summa
     const result=native?{intent:'unknown',plan:native.map(call=>({tool:call.function.name,args:JSON.parse(call.function.arguments)}))}:parse(message?.content);
     if (!intents.has(result?.intent)) return { path, status, outcome: 'invalid' };
     const { intent, party, period, days, list } = result;
-    const plan=result.plan!==undefined?validatePlan(result.plan,readTools,MAX_AGENT_STEPS):undefined;
+    const plan=result.plan!==undefined?validatePlan(result.plan,modelReadTools,MAX_AGENT_STEPS):undefined;
     if(plan===null||plan&&!planIntents.has(intent))return {path,status,outcome:'invalid'};
     let phrasing;
     if(plan&&syntheticAgentEnabled(localModelTest)&&summarizeSyntheticPlan){
