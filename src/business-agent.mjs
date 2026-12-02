@@ -26,6 +26,10 @@ export function businessCommand(text,state,session){
   const s=normalized(text);
   if(/^(?:почему|объясни|why|explain)/u.test(s))return null;
   if(/^(?:учитывай|учти|подключи)\s+.*(?:таблиц|реестр|представлен|[«“"]).*(?:финансов|прогноз)/iu.test(s))return 'financialRegistry';
+  if(session?.lastQuery&&/^(?:учти|учитывай|включи)\s+.*обязательств.*прогноз/u.test(s))return 'financialRegistry';
+  if(session?.lastQuery&&/^(?:вернись|вернемся)\s+к\s+(?:таблиц|реестр)/u.test(s))return 'refine';
+  if(session?.lastQuery&&/^(?:покажи|открой)\s+все\s+(?:записи|строки)/u.test(s))return 'read';
+  if(session?.lastQuery&&/^(?:какая|каков|сколько|посчитай|суммируй).{0,25}(?:общая|итого|всего).{0,15}сумм/u.test(s))return 'refine';
   if(/сводк\S*\s+(?:по\s+)?бизнес|обзор бизнес|business brief|хватит.*(?:по счетам из|из 1[сc]|по календарю)/iu.test(s))return 'brief';
   if(/^(?:подключи|подключить|connect)\s/iu.test(s))return 'connect';
   if(/^(?:сохрани|сохранить|закрепи|save)\s+(?:как\s+|.*(?:выборк|представлен|фильтр|view))/iu.test(s)||session?.businessNaming&&nameReply.test(s))return 'save';
@@ -268,7 +272,9 @@ export function runBusiness(ctx,session,text,command,answer,replacePending){
   if(command==='financialRegistry'){
     const found=findViews(state,text,session);
     if(found.length!==1)return answer('Укажите исходную таблицу для финансового прогноза.','Для подключения нужен один пользовательский реестр.');
-    const view=found[0],overrides=Object.create(null);
+    const view=state.views.find(v=>v.id===(found[0].query?.sourceId??found[0].id));
+    if(!view)return answer('Исходная таблица недоступна.','Сопоставление не изменено.');
+    const overrides=Object.create(null);
     const explicit=text.match(/(?:^|\s)с полями\s+(.+)$/iu)?.[1];
     if(explicit)for(const clause of splitWorkspaceClauses(explicit)){
       const pair=clause.match(/^(\w+)\s*=\s*(.+)$/u);
@@ -278,7 +284,8 @@ export function runBusiness(ctx,session,text,command,answer,replacePending){
     const preview=registryPreview(view,ctx.client.profile,overrides);
     replacePending();session.pending={kind:'financialRegistry',id:randomUUID(),viewId:view.id,title:view.title,...preview};
     return answer('Учитывать «'+view.title+'» в финансовом прогнозе?',
-      'Запланированных записей: '+preview.eligible+'. Без счёта: '+preview.unallocated+'. Исключено: '+preview.excluded.length+'.',session.pending);
+      'Весь исходный реестр будет проверяться при расчёте. Запланированных записей: '+preview.eligible+
+        '. Без счёта: '+preview.unallocated+'. Исключено: '+preview.excluded.length+'.',session.pending);
   }
   if(command==='list'){
     const views=state.views.map(v=>[v.title,v.source==='linked'?'Живая выборка':v.readOnly?'Из интеграции':'Пользовательская таблица']);
@@ -336,7 +343,11 @@ export function runBusiness(ctx,session,text,command,answer,replacePending){
   if(['row','updateRow','removeRow'].includes(command))return proposeRow(state,session,text,command,raw,answer,replacePending);
   const source=state.views.find(v=>v.id===(raw.query?.sourceId??raw.id));
   if(!source)return answer('Источник таблицы недоступен.','У сохранённой выборки отсутствует исходный реестр.');
-  const refinements=selectionEdit(text,command==='refine'?source:view,{continuation:command==='refine'});
+  const contextualTotal=command==='refine'&&/общая.{0,8}сумма|итого.{0,8}сумма/u.test(normalized(text));
+  const totalColumns=contextualTotal?source.columns.filter(c=>/сумм|стоимост|цен/u.test(normalized(c))):[];
+  if(contextualTotal&&totalColumns.length!==1)return answer('Укажите колонку, которую нужно суммировать.','Фильтры выборки сохранены.');
+  const refinements=contextualTotal?{filters:[],totalColumn:totalColumns[0]}:
+    selectionEdit(text,command==='refine'?source:view,{continuation:command==='refine'});
   if(refinements.error)return answer(refinements.error,'Прежние условия выборки сохранены.');
   const prior=command==='refine'?session.lastQuery:raw.query;
   const filters=[...(prior?.filters??[]),...refinements.filters];
