@@ -889,3 +889,35 @@ test('Unknown commands never default to financial reads, including after a balan
   const next=await chat('фывапролдж',pending.id);
   assert.equal(next.pending.id,pending.pending.id);assert.deepEqual(last(next).trace,[]);
 });
+
+test('Explain how the last payment was found from its saved bank response, without repeating the search',async t=>{
+  const {chat,api}=await setup(t);
+  let s=await chat('Повтори платёж Альфе');
+  const id=s.pending.id;
+  await chat('Нет',s.id);
+  s=await chat('покажи последний платёж');
+  const found=last(s).card.row;
+  assert.equal(found.id,id);assert.equal(found.status,'Отменён');
+  const audit=(await api('workspace')).audit.length;
+  for(const prompt of ['как ты узнал какой последний платёж','Откуда ты взял эти данные?','Почему именно этот платёж последний?']){
+    s=await chat(prompt,s.id);const reply=last(s);
+    assert.equal(reply.card,undefined);assert.deepEqual(reply.trace,[]);
+    assert.match(reply.content,/API демо-банка.*справочник контрагентов.*историю платёжных документов/u);
+    assert.match(reply.content,/по дате.*большим ID/u);assert.match(reply.content,/Отменён/u);
+    assert.ok(reply.content.includes(String(id)));assert.ok(reply.content.includes(found.name));
+  }
+  assert.equal((await api('workspace')).audit.length,audit);
+  s=await chat('Покажи последний платёж Беты',s.id);
+  assert.equal(last(s).card.kind,'found');assert.ok(last(s).trace.length);
+});
+
+test('A source question about an exact document explains the ID filter instead of calling it the latest',async t=>{
+  const {chat}=await setup(t);
+  let s=await chat('Найди платёж № 20095192');
+  assert.equal(last(s).card.row.id,20095192);
+  s=await chat('Как ты его нашёл?',s.id);
+  const reply=last(s);
+  assert.match(reply.content,/по номеру документа/iu);
+  assert.doesNotMatch(reply.content,/Первым в ответе/iu);
+  assert.deepEqual(reply.trace,[]);assert.equal(reply.card,undefined);
+});
