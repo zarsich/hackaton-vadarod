@@ -1,6 +1,8 @@
 FROM node:24-bookworm-slim
 WORKDIR /app
-COPY --chown=node:node package.json server.mjs agent.mjs bank.mjs workspace.mjs ./
+COPY --chown=node:node package.json package-lock.json ./
+RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund
+COPY --chown=node:node server.mjs agent.mjs bank.mjs workspace.mjs ./
 COPY --chown=node:node src ./src
 COPY --chown=node:node data ./data
 COPY --chown=node:node public ./public

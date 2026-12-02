@@ -135,7 +135,7 @@ export function explainAnalysis(name, result) {
   return { title, rows, daily, explanation };
 }
 
-export function runAnalysis({ get, profile, name, period, days, endDate, expenseRange, text, previousScenario,state }) {
+export function runAnalysis({ get, profile, name, period, days, endDate, expenseRange, text, previousScenario,state,structuredInput }) {
   const single = ['simulate_expense', 'simulate_income', 'calculate_safe_spending'].includes(name);
   const simulation = name === 'simulate_expense' || name === 'simulate_income';
   const followup = name === 'calculate_safe_spending' || name === 'get_financial_risks';
@@ -149,7 +149,7 @@ export function runAnalysis({ get, profile, name, period, days, endDate, expense
     const unique = new Set(endings).size === accounts.length;
     throw new FinancialError('ACCOUNT_REQUIRED', `Укажите ${unique ? 'последние 4 цифры счёта' : 'номер счёта'}: ${(unique ? endings : accounts).join(', ')}.`);
   }
-  const input = scenarioInput(text);
+  const input = structuredInput ?? scenarioInput(text);
   if (simulation && !input.value) throw new FinancialError('AMOUNT_REQUIRED', 'Укажите положительную сумму в BYN, например 500 BYN.');
   const original=snapshot(get,profile,accounts);
   const workspace=state&&name==='financial_forecast'?appendWorkspaceObligations(original,state,profile):null;

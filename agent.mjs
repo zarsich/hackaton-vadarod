@@ -18,6 +18,10 @@ const templateName=p=>p.name.replace(/^(ооо|оао|зао|руп|ип)\s+/i,'
 const moneyText=n=>money(n)+' BYN';
 const yes=/^(?:да|подтверждаю(?: отправку| платеж)?|подтвердить|да,?\s+(?:подтверждаю|отправляй)|yes|confirm)[.!]?$/i;
 const no=/^(?:нет|отмена|отменить|отмени(?: платеж)?|нет,?\s+(?:не отправляй|отмени)|no|cancel)[.!]?$/i;
+export function explicitAgentDecision(text) {
+  const input=norm(text);
+  return yes.test(input)?'confirm':no.test(input)?'cancel':null;
+}
 const reset=/^(?:начн[её]м заново|начать заново|с начала|сначала)[.!]?$/iu;
 const stripModelCommand=text=>text.trim().replace(/^\/(?:ai|ии)(?:\s+|$)/iu,'');
 // Only fixed banking vocabulary and server-generated markers may leave the server.

@@ -3,6 +3,16 @@
   "private": true,
   "type": "module",
   "version": "0.1.0",
-  "engines": { "node": ">=22.13" },
-  "scripts": { "start": "node server.mjs", "test": "node --test" }
+  "engines": {
+    "node": ">=22.13"
+  },
+  "scripts": {
+    "start": "node server.mjs",
+    "test": "node --test"
+  },
+  "dependencies": {
+    "@ai-sdk/openai-compatible": "2.0.96",
+    "ai": "6.0.341",
+    "zod": "4.6.7"
+  }
 }

@@ -37,6 +37,7 @@ export function bank(ctx, method, path, body={}) {
   let status = 200;
   try {
     if (state.failNext) {state.failNext=false; requireThat(false,'Банковский сервис временно недоступен.',500);}
+    if (state.failMethod && state.failMethod === method) {state.failMethod=null; requireThat(false,'Банковский сервис временно недоступен.',500);}
     if (p===root && method==='GET') result=client.profile;
     else if (p===root+'/counterparties' && method==='GET') result={counterparties:client.counterparties};
     else if (p.startsWith('/api/v1/accounts/') && p.endsWith('/balance') && method==='GET') {
