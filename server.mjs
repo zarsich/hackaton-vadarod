@@ -29,6 +29,7 @@ function appendAction(session,ctx,content,reply,meta={}){
 }
 export function makeServer(dbPath=process.env.SALDO_DB||resolve(base,'.runtime/saldo.sqlite')){
   const localModelTest=isLocalModelTest();
+  if(process.env.SALDO_SYNTHETIC_AGENT==='1'&&!localModelTest)throw Error('Synthetic Agent requires the isolated local model workspace');
   const clients=localModelTest?{[localModelClient.profile.id]:localModelClient}:fixtures;
   if(localModelTest)dbPath=':memory:';
   if(dbPath!==':memory:')mkdirSync(dirname(dbPath),{recursive:true});
@@ -111,7 +112,10 @@ export function makeServer(dbPath=process.env.SALDO_DB||resolve(base,'.runtime/s
          try{body=JSON.parse(raw);}catch{requireThat(false,'Проверьте формат запроса.');}
          requireThat(body && typeof body==='object'&&!Array.isArray(body),'Некорректный запрос.');
        }
-      if(url.pathname==='/api/sources/preview'&&body.mode==='api')body.records=await fetchSource(body.source,client.profile.id);
+      if(url.pathname==='/api/sources/preview'&&body.mode==='api'){
+        requireThat(!localModelTest||process.env.SALDO_SYNTHETIC_AGENT!=='1','В Synthetic Agent доступны только локальные демо-источники.',403);
+        body.records=await fetchSource(body.source,client.profile.id);
+      }
       const chat=url.pathname==='/api/chat';
        if(chat)requireThat(typeof body.text==='string'&&body.text.trim()&&body.text.length<=2000&&validRequestId(body.requestId),'Введите сообщение длиной до 2000 символов.');
       let model=null;

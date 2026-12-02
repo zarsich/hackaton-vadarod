@@ -6,6 +6,7 @@ import { FinancialError, add, shiftDay } from './analytics/shared.mjs';
 import {forecastCashflow,detectCashGaps} from './analytics/index.mjs';
 import {appendWorkspaceObligations,potentialCrmReceipts} from './business-financial-sources.mjs';
 import { financialNarrative,formatDisplayDate } from './finance-response.mjs';
+import {isEvidenceQuestion} from './conversation.mjs';
 
 const moneyText = (value, currency) => value == null ? 'нет данных' : `${money(value / 100)} ${currency}`;
 const suffix = account => '••' + String(account).slice(-4);
@@ -87,33 +88,40 @@ export function analyzeFinancialTurn(get, root, scenario, state) {
     outgoingHistoryComplete:data.coverage.expensesComplete,
     futureObligationsComplete:data.coverage.obligationsComplete,incomeHistoryComplete:data.coverage.incomeComplete,
   };
+  const history=data.transactions.map(row=>row.executionDate).sort();
+  result.evidence={method:'daily_cashflow',asOf,historyRead,observedFrom:history[0],observedThrough:history.at(-1),
+    usedBalances:balances.length,recurrences:result.accountComparisons.some(row=>row.assumptions.some(a=>a.code==='EXPECTED_RECURRING'&&a.seriesIds.length)),
+    historyRate:result.accountComparisons.some(row=>row.assumptions.some(a=>a.code==='HISTORICAL_EXPENSE_RATE'))};
+  const pipeline=state&&scenario.currency==='BYN'&&scenario.crmScenarioDate<=scenario.endDate?potentialCrmReceipts(state):null;
   if(workspace&&(workspace.sources.length||scenario.crmScenarioDate)){
     const events=workspace.events.filter(event=>event.currency===scenario.currency&&event.date<=scenario.endDate);
-    const pipeline=scenario.currency==='BYN'&&scenario.crmScenarioDate<=scenario.endDate?potentialCrmReceipts(state):null;
-    const crm=pipeline?.rows.map(row=>({...row,date:scenario.crmScenarioDate}))??[];
     result.workspaceSources={excluded:workspace.excluded.length,warnings:workspace.warnings,
       sources:[...workspace.sources,...(pipeline?[pipeline.source]:[])],
       crmExcluded:pipeline?.excluded??0,
       accountsWithoutAllocation:events.filter(event=>!event.accountId).length,
       obligations:events.map(({sourceTitle,status,date,amount,currency,direction,accountId})=>
         ({sourceTitle,status,date,amount,currency,direction,unallocated:!accountId}))};
-    if((workspace.sources.length||crm.length)&&!result.missingData.includes('matchingCurrencyAccounts')&&
+  }
+  if((result.workspaceSources||scenario.showProjection)&&!result.missingData.includes('matchingCurrencyAccounts')&&
         !failedAccounts.length&&scenario.accountStrategy!=='specific'&&
         !data.accounts.some(account=>account.currency===scenario.currency&&account.balance==null)){
-      const options={currency:scenario.currency,endDate:scenario.endDate,includeUnassigned:true,operations:[]};
-      if(scenario.amountMinor>0)options.operations.push({id:'workspace-chat-what-if',accountId:null,currency:scenario.currency,
-        amount:scenario.amountMinor,date:scenario.date,direction:'out'});
-      const baseline=forecastCashflow(data,options);
-      const aggregate=crm.length?forecastCashflow(data,{...options,operations:[...options.operations,...crm]}):baseline;
+      const crm=pipeline?.rows.map(row=>({...row,date:scenario.crmScenarioDate}))??[];
+      const events=result.workspaceSources?.obligations??[];
+      const options={currency:scenario.currency,endDate:scenario.endDate,includeUnassigned:true};
+      const base=forecastCashflow(data,options);
+      const purchase=scenario.amountMinor>0?[{id:'workspace-chat-what-if',accountId:null,currency:scenario.currency,
+        amount:scenario.amountMinor,date:scenario.date,direction:'out'}]:[];
+      const baseline=purchase.length?forecastCashflow(data,{...options,operations:purchase}):base;
+      const aggregate=crm.length?forecastCashflow(data,{...options,operations:[...purchase,...crm]}):baseline;
       const gap=detectCashGaps(aggregate);
       result.aggregate={initial:aggregate.initialBalance,final:aggregate.finalBalance,minimum:aggregate.minimumBalance,
+        withoutPurchase:base.finalBalance,
         gapDate:gap.firstNegativeDate??(aggregate.minimumBalance<0?data.asOf:null),
         deficit:Math.max(gap.maxDeficit??0,-aggregate.minimumBalance),daily:aggregate.daily.map(({date,balance})=>({date,balance})),
         scheduledOut:add(...events.filter(e=>e.direction==='out').map(e=>e.amount)),
         scheduledIn:add(...events.filter(e=>e.direction==='in').map(e=>e.amount)),
         ...(crm.length&&{crmScenarioIn:add(...crm.map(e=>e.amount)),crmScenarioDate:scenario.crmScenarioDate,
           crmSource:pipeline.source.title,baselineFinal:baseline.finalBalance,baselineMinimum:baseline.minimumBalance})};
-    }
   }
   for (const row of result.accountComparisons) {
     row.forecastOpeningBalance = row.balance;
@@ -128,11 +136,28 @@ export function analyzeFinancialTurn(get, root, scenario, state) {
 export function explainFinancialQuestion(scenario,text){
   if(!scenario.result)return scenario.answer?.why??scenario.answer?.reason;
   const result=scenario.result,format=value=>moneyText(value,result.currency);
-  if(/источник|откуда.*данн/u.test(text)&&result.workspaceSources?.sources?.length){
-    const cited=result.workspaceSources.sources.map(source=>source.title).join(', ');
-    return 'Использованы доступные остатки и исполненные документы банка. Подключённые источники: '+cited+'.'+
-      (result.workspaceSources.excluded?' Строк с неполными данными исключено: '+result.workspaceSources.excluded+'.':'')+
-      (result.missingData.length?' Часть будущих расходов или поступлений неизвестна.':'');
+  if(isEvidenceQuestion(text)){
+    const coverage=result.inputCoverage,evidence=result.evidence,workspace=result.workspaceSources;
+    const range=evidence?.observedFrom&&formatDisplayDate(evidence.observedFrom,{year:true})+' — '+formatDisplayDate(evidence.observedThrough,{year:true});
+    const used=workspace?.obligations.filter(row=>scenario.accountStrategy!=='specific'||!row.unallocated)??[];
+    const cited=[...new Set(used.map(row=>row.sourceTitle))];
+    return [
+      'Метод — дневной расчёт по доступным остаткам и учтённым операциям.',
+      evidence&&'Бизнес-дата '+formatDisplayDate(evidence.asOf,{year:true})+'. Проверено остатков: '+evidence.usedBalances+'.',
+      coverage&&'Принято '+coverage.acceptedTransactionCount+' из '+coverage.executedDocumentCount+' полученных банковских документов.',
+      range&&'Период наблюдаемой истории: '+range+'.',
+      cited.length&&'Учтённые реестры: '+cited.join(', ')+'. Строк в расчёте: '+used.length+'.',
+      /операци/u.test(text)&&used.length&&'Ближайшие учтённые записи: '+[...used].sort((a,b)=>a.date.localeCompare(b.date))
+        .slice(0,3).map(row=>row.sourceTitle+' · '+format(row.amount)+' на '+formatDisplayDate(row.date)).join('; ')+'.',
+      result.aggregate?.crmScenarioIn&&'CRM использована как условное поступление: '+format(result.aggregate.crmScenarioIn)+'.',
+      evidence&&!evidence.historyRate&&'Общая экстраполяция расходов не применялась: нет достаточного непрерывного периода.',
+      evidence?.recurrences&&'Регулярные операции оценены по повторениям в истории.',
+      scenario.projectionVariant==='baseline'?'Этот вариант рассчитан без дополнительной покупки.':
+        result.requestedAmount>0&&'Добавлен один сценарный расход '+format(result.requestedAmount)+' на '+formatDisplayDate(result.requestedDate)+'.',
+      workspace?.excluded&&'Исключено строк с неполными или неподтверждёнными данными: '+workspace.excluded+'.',
+      evidence?.historyRead===false&&'Банковская история получена частично или недоступна.',
+      result.missingData.length&&'Часть будущих обязательств или поступлений неизвестна.',
+    ].filter(Boolean).join(' ');
   }
   if(/кассов|разрыв|дефицит/u.test(text)&&result.aggregate){
     const {gapDate,deficit,minimum}=result.aggregate;
@@ -159,6 +184,35 @@ export function explainFinancialQuestion(scenario,text){
     return 'В этом периоде в расчёте нет других денежных потоков. Поэтому перенос даты списания может не изменить итоговый остаток. Источники — доступные остатки и исполненные документы. Будущие обязательства и поступления могут изменить картину.';
   }
   return scenario.answer?.why??financialNarrative(scenario,result,format).why;
+}
+
+export function projectionContent(result,variant){
+  const account=result.accountComparisons.length===1&&!result.unavailableAccounts.length?result.accountComparisons[0]:null;
+  const baseline=result.aggregate?.withoutPurchase??account?.baselineFinalBalance;
+  const active=result.aggregate?.final??account?.finalBalance;
+  const format=value=>moneyText(value,result.currency);
+  if(baseline==null||variant!=='baseline'&&active==null)return 'Для этого прогноза не хватает подтверждённых остатков.';
+  const date=formatDisplayDate(result.endDate);
+  return (variant==='baseline'||variant==='both'?'К '+date+' без покупки — '+format(baseline)+'. ':'')+
+    (variant!=='baseline'?'С покупкой к '+date+' — '+format(active)+'. ':'')+
+    (variant==='both'?'Разница — '+format(Math.abs(add(active,-baseline)))+'. ':'')+
+    'Расчёт по одной дневной модели и учтённым обязательствам.'+
+    (result.missingData.length?' Часть будущих потоков неизвестна.':'');
+}
+
+export function alternateAccount(result,selected){
+  const from=selected??result.recommendedAccount;
+  const options=result.accountComparisons.filter(row=>row.accountId!==from);
+  if(!from||!options.length)return {content:'Не удалось определить другой проверенный счёт. Укажите последние цифры счёта.'};
+  if(options.length>1)return {content:'Проверено несколько альтернатив: '+options.map(row=>suffix(row.accountId)).join(', ')+'. Какой счёт сравнить?'};
+  const row=options[0],format=value=>moneyText(value,result.currency);
+  const opening=row.availableBalance==null?'Доступный остаток неизвестен.':'На момент расчёта было доступно '+format(row.availableBalance)+'.';
+  const effect=row.adequacy==='insufficient'&&row.usableAtStart!=null?'Для покупки не хватало '+format(add(result.requestedAmount,-row.usableAtStart))+'.':
+    row.adequacy==='cash-gap'?'Прогноз показывает дефицит '+format(row.deficitAmount)+' с '+formatDisplayDate(row.deficitDate)+'.':
+    row.adequacy==='sufficient'?'По учтённым операциям счёт подходит. Минимальный дневной остаток — '+format(row.minimumBalance)+'.':
+    'Данных для вывода о покупке недостаточно.';
+  return {account:row.accountId,content:'Счёт '+suffix(row.accountId)+'. '+opening+' '+effect+
+    (row.adequacy!=='sufficient'&&result.recommendedAccount?' По этому расчёту предпочтителен '+suffix(result.recommendedAccount)+'.':'')};
 }
 
 export function describeFinancialTurn(scenario, result) {
@@ -204,7 +258,7 @@ export function describeFinancialTurn(scenario, result) {
   const main=overall?.gapDate&&result.requestedAmount>0?
     'После покупки возможен общий дефицит. Проверьте обязательства до выбора счёта.':content;
   const message=[main,aggregateText,crmHint].filter(Boolean).join(' ');
-  const reason = why+' Остаток после покупки рассчитан от прогнозного начала дня. Движения внутри дня могут изменить результат.';
+  const reason = why+(result.requestedAmount>0?' Остаток после покупки рассчитан от прогнозного начала дня. Движения внутри дня могут изменить результат.':'');
   return { content:message, reason, why, card: { kind: 'analysis', title, rows,
     explanation:[explanation,workspaceExplanation].filter(Boolean).join(' '), comparison: result } };
 }

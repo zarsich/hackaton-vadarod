@@ -1,4 +1,5 @@
 import { day, daysBetween, monthEnd } from './analytics/shared.mjs';
+import {isEvidenceQuestion} from './conversation.mjs';
 
 const strategies = new Set(['specific', 'any', 'all', 'recommend', 'highest']);
 const payment = /^(?:переведи|перекинь|оплати|заплати|подготовь|отправь|создай платеж|перечисли|повтори)(?!\p{L})/u;
@@ -11,6 +12,10 @@ const liquidity = /хватит.{0,45}(?:конца\s+месяца|до\s+зар
 const purchase = /(?:могу|можно|смогу|сможем|хочу|планирую|хватит|потяну|позвол\p{L}*).{0,35}(?:куп|покуп|приобрет|потра[тч]|оплат)|(?:если|смоделируй|сценарий).{0,35}(?:потра[тч]|расход|закуп|куп|покуп|оплат)|^(?:(?:я|мы)\s+)?(?:куплю|купим|потрачу|потратим)(?!\p{L})/u;
 const whatIf = /^(?:а[, ]*если|что будет[, ]*если|лучше|тогда)(?!\p{L})/u;
 const yes = /^(?:да|ага|давай|конечно|ок|окей|угу|yes)[.!?]*$/u;
+const futureBalance=/сколько.{0,30}останет|(?:какой|каким|какие).{0,36}(?:останет|остаток|остатки).{0,38}(?:месяц|недел|после|к концу)|(?:деньг|денег|средств).{0,24}останет|^прогноз\s+до\s+конца\s+месяца/u;
+const alternative=/друг(?:ой|ого|им|ом|ому)\s+счет|(?:счет|вариант).{0,12}друг|^(?:используй|возьми|покажи|выбери)\s+друг(?:ой|ого)[.!?]*$/u;
+const baseline=/без\s+(?:этой\s+)?(?:покупк|сценари|дополнительн\p{L}*\s+расход)|(?:обычн|базов)\p{L}*\s+прогноз/u;
+const compare=/сравни\p{L}*.{0,24}(?:оба|вариант|с покупкой|без покупки)/u;
 
 function sanitizePatch(patch) {
   const clean = {};
@@ -80,10 +85,10 @@ export function resolveFinancialTurn({ text, previous, patch, localIntent, model
   const patchPresent = Object.keys(clean).length > 0;
   const query = maximum.test(normalized) ? 'maximum' : gap.test(normalized) ? 'gap' : null;
   const isPurchase = purchase.test(normalized);
-  const isLiquidity = liquidity.test(normalized);
+  const isLiquidity = liquidity.test(normalized)||futureBalance.test(normalized);
   const explicitSearch = search.test(normalized) && !query;
   const follows = patchPresent && (whatIf.test(normalized) || Boolean(clean.accountStrategy) || Object.hasOwn(clean,'reserveMinor') ||
-    normalized.split(/\s+/u).length <= 4 || modelIntent === 'followup');
+    /^перен(?:ес|ос|ести)/u.test(normalized)||normalized.split(/\s+/u).length <= 4 || modelIntent === 'followup');
   const distinct = ['payment', 'transfer', 'repeat', 'view'].includes(localIntent) || payment.test(normalized) ||
     localIntent === 'pay' && !isPurchase || explicitSearch ||
     localIntent === 'balance' && !query && !isPurchase && !isLiquidity && !(previous && follows);
@@ -91,7 +96,17 @@ export function resolveFinancialTurn({ text, previous, patch, localIntent, model
 
   if (previous) {
     if (cancel.test(normalized)) return { action: 'cancel' };
-    if (localIntent === 'why' || explain.test(normalized)) return { action: 'explain', scenario: previous };
+    if (localIntent === 'why' || explain.test(normalized)||isEvidenceQuestion(normalized)) return { action: 'explain', scenario: previous };
+    if (alternative.test(normalized))return {action:'alternative'};
+    if (/первоначальн|исходн\p{L}*\s+вариант/u.test(normalized)&&previous.initialPlan)
+      return completeTurn(runScenario(previous.initialPlan,{},'compare',asOf),asOf);
+    if (previous.intent==='purchase'&&(futureBalance.test(normalized)||baseline.test(normalized)||compare.test(normalized))){
+      const variant=compare.test(normalized)?'both':baseline.test(normalized)?'baseline':'active';
+      const projection=completeTurn(runScenario(previous,clean,'compare',asOf),asOf);
+      return projection.action==='ask'?projection:{action:'projection',scenario:projection.scenario,variant};
+    }
+    if (!patchPresent&&whatIf.test(normalized)&&/дороже|дешевле/u.test(normalized))
+      return {action:'clarify',question:'На сколько изменить сумму покупки или какой будет новая цена?'};
     if (yes.test(normalized)) {
       if (previous.missing?.[0] === 'account' && previous.question) {
         return { action: 'ask', scenario: previous, question: previous.question };
@@ -104,7 +119,10 @@ export function resolveFinancialTurn({ text, previous, patch, localIntent, model
 
   const modelPurchase = modelIntent === 'simulate_expense' && clean.amountMinor != null &&
     /(?:если|расход|покуп)/u.test(normalized);
-  if (!isPurchase && !isLiquidity && !query && !modelPurchase) return null;
+  if (!isPurchase && !isLiquidity && !query && !modelPurchase && !baseline.test(normalized)) return null;
   const goal = { goal: text.trim(), intent: isPurchase || modelPurchase ? 'purchase' : 'liquidity' };
-  return completeTurn(runScenario(goal, clean, query, asOf), asOf);
+  const turn=completeTurn(runScenario(goal, clean, query, asOf), asOf);
+  if(turn.action==='run'&&(futureBalance.test(normalized)||baseline.test(normalized)))
+    return {action:'projection',scenario:turn.scenario,variant:'baseline'};
+  return turn;
 }

@@ -34,6 +34,7 @@ function compareAccount(data, account, { amountMinor, date, endDate, query, rese
       ...summary, afterPurchase: beforePurchase == null ? null : add(beforePurchase, -amountMinor),
       purchaseDayClosingBalance: purchaseDay?.balance ?? null,
       finalBalance: forecast.finalBalance, minimumBalance: forecast.minimumBalance,
+      baselineFinalBalance: projection.finalBalance, usableAtStart,
       deficitDate: gaps.firstNegativeDate ?? (hasGap ? data.asOf : null),
       deficitAmount: hasGap ? Math.max(gaps.maxDeficit ?? 0, -forecast.minimumBalance) : 0,
       hasGap, adequacy, maximumSpend: limit?.amount ?? null,
