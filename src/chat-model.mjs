@@ -14,8 +14,8 @@ const intents = new Set([
 ]);
 
 const instructions = `You plan Russian-language Saldo requests. Return a JSON object or use the provided tools.
-For a read-only question that combines topics, select just the necessary tools. If native tools are absent, place only the requested reads in the plan array.
-For unsupported, unclear, unrelated or masked-only messages return {"intent":"unknown"} without a plan or tool calls. Balances and obligations are never default tools.
+For a read-only question that combines topics, select just the necessary tools. When native tools are absent, return
+{"intent":"unknown","plan":[{"tool":"balances","args":{}},{"tool":"obligations","args":{}}]}.
 Available named tools: ${steps.map(step=>step.function.name+' ('+step.function.description+')').join(', ')}.
 Only expenses accepts an optional argument: period, one of previous-month, previous-week or last-30-days.
 Every other tool takes an empty args object. Put tools that share data together in one plan.

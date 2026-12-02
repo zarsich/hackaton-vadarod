@@ -21,10 +21,10 @@ const tools = {
 const rules = [
   ['calculate_safe_spending', /безопасн.{0,12}лимит|лимит расход|сколько.{0,22}(?:могу|можно).{0,16}(?:трат|потрат)|safe spend/u],
   ['compare_scenarios', /сравн.{0,25}сценар|сценар.{0,25}сравн|compare scenarios/u],
-  ['detect_recurring_payments', /(?:регулярн|повторяющ)[а-я]*\s+(?:платеж|операци|списан|расход|поступлен)|recurring (?:payment|transaction|expense)/u],
+  ['detect_recurring_payments', /регуляр|повторяющ|recurring/u],
   ['get_financial_risks', /кассов.{0,10}разрыв|дефицит|финансов.{0,10}риск|cash gap/u],
   ['analyze_expenses', /(?:структур|анализ|крупнейш).{0,15}расход|расход.{0,24}крупн|крупн.{0,16}расход|expense breakdown/u],
-  ['financial_forecast', /дневн.{0,15}прогноз|прогноз\s+(?:на неделю|по дням|денежн|на месяц)|ежедневн.{0,15}остат|cash.?flow/u],
+  ['financial_forecast', /дневн.{0,15}прогноз|прогноз.{0,22}(?:недел|по дням|денежн|на месяц)|ежедневн.{0,15}остат|cash.?flow/u],
 ];
 
 export function projectAnalysis(text) {

@@ -88,25 +88,15 @@ function historyRequest(s,session,client){
   if(dateRefinement||partyRefinement||accountRefinement)return {list:lookup.list,spent:lookup.spent,previous:lookup};
   return null;
 }
-// A generic verb, a date or a prior banking conversation cannot by itself authorize a bank lookup.
-function bankingSubject(text){
-  return /(?<![\p{L}\p{N}_])(?:финанс[а-я]*|ликвидност[а-я]*|деньг[а-я]*|денег|средств[а-я]*|банк[а-я]*|баланс(?:а|е|у|ом|ы|ов)?|остат(?:ок|к[а-я]*)|плат[её]ж[а-я]*|оплат[а-я]*|контрагент[а-я]*|расход[а-я]*|потра[тч][а-я]*|обязательств[а-я]*|поступлен[а-я]*|кассов[а-я]*|бюджет[а-я]*|транзакц[а-я]*|реквизит[а-я]*|рубл[а-я]*|byn|usd|eur|rub|balance|funds|payments?|expenses?|cashflow|money|income|liquidity|account|party_\d+)(?![\p{L}\p{N}_])/iu.test(text)||
-    /(?:на|со|по)\s+счет(?:ах|ам|е|у|а)?(?!\p{L})/u.test(text);
-}
-const bankingShortcut=/^(?:(?:покажи|рассчитай)\s+)?(?:прогноз(?: на (?:неделю|месяц))?|история операций|сколько доступно|повтори(?: его| этот)?|forecast|last payment)[.!? ]*$/u;
-function classify(s,client) {
-  const subject=bankingSubject(s);
-  const knownParty=()=>matchParty(s,client.counterparties).length>0;
-  if (/почему|объясни|основани|why|explain/.test(s)&&(subject||/^(?:почему|объясни|why|explain)(?: так| это| вывод)?[?.! ]*$/u.test(s))) return 'why';
-  if (/повтори|повторить|повторный|repeat/.test(s)&&(subject||bankingShortcut.test(s)||knownParty())) return 'repeat';
-  if (/прогноз|хватит|останется|forecast|afford|cash.?flow/.test(s)&&(subject||bankingShortcut.test(s))) return 'forecast';
+function classify(s) {
+  if (/почему|объясни|основани|why|explain/.test(s)) return 'why';
+  if (/повтори|повторить|повторный|repeat/.test(s)) return 'repeat';
+  if (/прогноз|хватит|останется|forecast|afford|cash.?flow/.test(s)) return 'forecast';
   if (/представлен|создай таблиц|сотрудник|персонал|команду|управлять|страниц|view|staff|employees/.test(s)) return 'view';
-  if (/^(?:сделай|оформи|создай) перевод[.!? ]*$/u.test(s)||/оплати|заплати|создай плат|pay\b|transfer|send money/.test(s)) return 'pay';
-  if (/переве|перевод|отправь|подготовь/.test(s)&&(subject||knownParty()||/^(?:переведи|отправь)\s+\d+(?:[.,]\d+)?[.!? ]*$/u.test(s))) return 'pay';
-  if ((subject&&/баланс|остат[ок]|на счет|balance/.test(s))||
+  if (/переве|перевод|оплати|заплати|отправь|подготовь|создай плат|pay\b|transfer|send money/.test(s)) return 'pay';
+  if (/баланс|остат[ок]|остатки|на счет|balance/.test(s) ||
       /^(?:сколько\s+(?:сейчас\s+)?(?:денег|средств)(?:\s+доступно)?|сколько\s+доступно|покажи\s+доступные\s+средства)[\s?.!]*$/u.test(s)) return 'balance';
-  if (/операци|плат[её]ж|расход|last payment/.test(s)||/^(?:покажи )?(?:историю|история|поиск)[.!? ]*$/u.test(s)) return 'search';
-  if (/найди|поиск|истори|search|find/.test(s)&&(subject||knownParty())) return 'search';
+  if (/найди|покажи.*плат|операци|плат[её]ж|расход|поиск|истори|search|find|last payment/.test(s)) return 'search';
   return 'unknown';
 }
 function matchParty(text,parties) {
@@ -141,7 +131,7 @@ export async function interpretIntent(text,client,session,state,localModelTest=f
       conversation&&conversation!=='greeting'&&conversation!=='evidence'||conversation==='evidence'&&!session?.financialScenario)return null;
   const previous=session?.financialScenario;
   if(previous){
-    const local=resolveFinancialTurn({text:s,previous,patch:parseScenarioLanguage(s,{asOf,previous}),localIntent:classify(s,client),asOf});
+    const local=resolveFinancialTurn({text:s,previous,patch:parseScenarioLanguage(s,{asOf,previous}),localIntent:classify(s),asOf});
     if(localActions.includes(local?.action))return null;
   }
   const parties={};
@@ -171,12 +161,6 @@ export async function interpretIntent(text,client,session,state,localModelTest=f
   message=message.replace(/[\p{L}\p{N}_]+|⟦⟧|[^\p{L}\p{N}_\s,.!?]/gu,word=>
     modelMarker.test(word)||modelWords.has(norm(word))||/^[,.!?]$/u.test(word)?word:' UNKNOWN ')
     .replace(/\s+/gu,' ').trim();
-  const financial=bankingSubject(message)||bankingShortcut.test(s);
-  // Preserve purpose/confirmation handling and explanations, but never let an unrelated
-  // utterance become a read plan just because only UNKNOWN markers survived masking.
-  const contextOnly=conversation==='greeting'||yes.test(s)||no.test(s)||message==='PURPOSE'||
-    /^(?:обоснуй вывод|объясни причину)[?.! ]*$/u.test(s)||session?.pending&&/отправить|подтверждаю/u.test(s);
-  if(!financial&&!contextOnly)return null;
   const context={
     pending:session?.pending?.kind, waitingFor:session?.slots?.needPurpose?'payment_purpose'
       :session?.financialScenario?.missing?.[0]??session?.analysisRequest?.code??session?.slots?.intent,
@@ -190,9 +174,7 @@ export async function interpretIntent(text,client,session,state,localModelTest=f
     return runReadPlan(plan,{ctx,text:s,root,get:path=>bank(ctx,'GET',path)})
       .map(({tool,error,partial})=>({tool,available:!error,partial:Boolean(partial)}));
   }:undefined;
-  const parsed=await consultModel({message,asOf,context},parties,localModelTest,financial?summarize:undefined);
-  if(financial||!parsed)return parsed;
-  return {...parsed,plan:undefined,phrasing:undefined,intent:['why','confirm','cancel','followup'].includes(parsed.intent)?parsed.intent:'unknown'};
+  return consultModel({message,asOf,context},parties,localModelTest,summarize);
 }
 function amountIn(s,party) {
   const clean=(party?s.replaceAll(party.unp,''):s).replace(/(?:№|#)\s*\d+|\d{2}\.\d{2}\.\d{4}|\d{4}-\d{2}-\d{2}/g,'').split(/назначение|за что/)[0];
@@ -268,7 +250,7 @@ export function runAgent(ctx,session,input,expected,model) {
   const conversation=conversationIntent(s);
   const localPlan=!history&&localReadPlan(s,conversation);
   const businessTask=!history&&!retry&&!localPlan&&businessCommand(text,state,session);
-  const localIntent=history?'search':classify(s,client);
+  const localIntent=history?'search':classify(s);
   const patch=parseScenarioLanguage(s,{asOf,previous});
   const relatedConfirmation=pending&&String(ctx.confirmationTarget??'')===String(pending.id);
   const returnToFinance=/^(?:вернемся|вернись|вернуться)\s+к\s+(?:покупк|расчет|сценар)/u.test(s)&&session.financialReturn;
@@ -475,7 +457,7 @@ export function runAgent(ctx,session,input,expected,model) {
       closePending(state,session);
     });
   }
-  const local=history?'search':business==='create'?'view':classify(s,client);
+  const local=history?'search':business==='create'?'view':classify(s);
   const contextualExpenses=expensesFollowup(s,session);
   const guidanceText=guidance(conversation,session);
   if(guidanceText)return answer(guidanceText,'Справка по возможностям Saldo.');
@@ -597,7 +579,9 @@ export function runAgent(ctx,session,input,expected,model) {
     if(/финанс|деньг|денег|ликвидност/u.test(s))return answer(
       'Могу найти операции и рассчитать остатки. Что важнее выяснить: сколько доступно сейчас, на что ушли деньги за период или хватит ли средств на обязательства?',
       'Нужно уточнить финансовую задачу.');
-    return answer('Не понял запрос. Что вы хотите сделать в Saldo? Например, найти платёж, посмотреть остаток или создать представление.',
+    const greeting=/^(?:привет|здравствуй(?:те)?|добрый (?:день|вечер)|доброе утро)[\s!.,]*$/u.test(s);
+    const start=greeting?'Здравствуйте! ':'Уточните, что хотите узнать или сделать. ';
+    return answer(start+'Могу найти операции, показать остатки или оценить расходы. Например: «Сколько денег доступно?», «Покажи платежи за ноябрь» или «Хватит ли 500 BYN на покупку завтра?».',
       'Для этого сообщения не определена операция или финансовый расчёт.');
   }
   if(history&&pending?.kind==='paymentForm')closePending(state,session);

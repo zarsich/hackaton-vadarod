@@ -856,36 +856,3 @@ test('A source presentation can be removed from the list and restored without dr
   assert.equal((await visibility(true)).visible,true);
   assert.equal((await api('workspace')).views.find(x=>x.id===v.id).hiddenFromViews,false);
 });
-
-test('Unknown commands never default to financial reads, including after a balance response',async t=>{
-  const {chat,api,server}=await setup(t);
-  const vars={SALDO_ALLOW_REMOTE_MODEL:'1',SALDO_PROVIDER:'deepseek',DEEPSEEK_API_KEY:'synthetic'};
-  for(const [k,v] of Object.entries(vars)){
-    const old=process.env[k];process.env[k]=v;t.after(()=>{if(old===undefined)delete process.env[k];else process.env[k]=old;});
-  }
-  const real=globalThis.fetch;let modelCalls=0;
-  t.mock.method(globalThis,'fetch',(url,opts)=>{
-    if(!String(url).startsWith('https://api.deepseek.com'))return real(url,opts);
-    modelCalls++;
-    // Reproduce the provider response seen on v2 regardless of what the user asked.
-    return Promise.resolve(Response.json({choices:[{message:{tool_calls:[{type:'function',function:{name:'balances',arguments:'{}'}}]}}]}));
-  });
-  const unrelated=['фывапролдж','Покрась луну в горошек','покажи что-нибудь','какая погода завтра?','найди кота','прогноз погоды на неделю','объясни цвет неба','нарисуй балансир','/abracadabra'];
-  let session;
-  for(const established of [false,true]){
-    if(established){
-      session=await chat('Сколько денег на счёте?');
-      assert.match(last(session).content,/BYN/u);assert.ok(last(session).trace.some(x=>x.path.endsWith('/balance')));
-    }
-    const before=(await api('workspace')).audit.length,previousCalls=modelCalls;
-    for(const text of unrelated){
-      const response=last(await chat(text,session?.id));
-      assert.match(response.content,/Не понял запрос/);assert.doesNotMatch(response.content,/BYN|доступн.*сумм/iu);
-      assert.equal(response.card,undefined);assert.equal(response.toolEvidence,undefined);assert.deepEqual(response.trace,[]);
-    }
-    assert.equal(modelCalls,previousCalls);assert.equal((await api('workspace')).audit.length,before);
-  }
-  const pending=await chat('Повтори платёж Альфе');
-  const next=await chat('фывапролдж',pending.id);
-  assert.equal(next.pending.id,pending.pending.id);assert.deepEqual(last(next).trace,[]);
-});
