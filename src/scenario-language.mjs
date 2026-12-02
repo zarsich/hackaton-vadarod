@@ -62,7 +62,7 @@ function readAmount(text, previous) {
 }
 
 function readDates(text, asOf, previous) {
-  const moved = /перен(?:ес|осу|ести|осим|осить)\p{L}*.{0,32}\sна\s+(?:одну\s+)?неделю(?!\p{L})/u.test(text);
+  const moved = /перен(?:ес|ос|ести)\p{L}*.{0,32}\s(?:еще\s+)?на\s+(?:одну\s+)?неделю(?!\p{L})/u.test(text);
   if (moved) return { date: previous?.date ? shiftDay(previous.date, 7) : null };
   const horizon = /(?:до|к)\s+конца\s+месяца(?!\p{L})/u;
   if (horizon.test(text)) return { ...readDates(text.replace(horizon, ''), asOf, previous), endDate: monthEnd(asOf) };
@@ -71,7 +71,7 @@ function readDates(text, asOf, previous) {
   if (relative) {
     const count = relative[2] ? smallNumbers[relative[2]] ?? Number(relative[2]) : 1;
     const offset = count * (relative[3].startsWith('недел') ? 7 : 1);
-    const key = relative[1] === 'на' && /горизонт|прогноз|период/u.test(text) ? 'endDate' : 'date';
+    const key = relative[1] === 'на' && /горизонт|прогноз|период|лимит|сколько/u.test(text) ? 'endDate' : 'date';
     return { [key]: offset > 0 ? shiftDay(asOf, offset) : null };
   }
   const weekday = text.match(/(?:^|\s)(в|во|до|к)\s+(воскресенье|понедельник|вторник|среду|четверг|пятницу|субботу)(?!\p{L})/u);
@@ -93,8 +93,23 @@ function readDates(text, asOf, previous) {
 
 export function parseScenarioLanguage(text, { asOf, previous } = {}) {
   const anchor = day(asOf);
-  const normalized = text.toLowerCase().replace(/ё/gu, 'е').trim();
+  let normalized = text.toLowerCase().replace(/ё/gu, 'е').trim();
   const patch = {};
+  const reserve = /(?<!\p{L})(?:с\s+резервом|резерв(?:\s+в)?|остав(?:ить|ь|ьте)(?:\s+(?:в резерве|на счете))?|неснижаем\p{L}*\s+остат\p{L}*)(?!\p{L})\s*[:=]?\s*/u;
+  const reserveLabel = normalized.match(reserve);
+  if (reserveLabel) {
+    const start = reserveLabel.index + reserveLabel[0].length;
+    const number = normalized.slice(start).match(/^(?<raw>\d+(?:[ \u00a0\u202f]\d{3})*(?:[.,]\d+)?)(?<thousands>\s*(?:тыс\.?|тысяч(?:а|и|у)?|[кk])(?!\p{L}))?(?![\d.,])/u);
+    const words = normalized.slice(start).match(/^(?:полторы|одну?|одной|две|два|трех|три|четыре|пять)\s+тысяч(?:а|у|и)?(?!\p{L})/u);
+    const tail = normalized.slice(start + (number?.[0].length ?? words?.[0].length ?? 0));
+    const reserveCurrency = tail.match(moneyAfter);
+    const foreign = reserveCurrency && /eur|usd|rub(?!л)|российск|евро|доллар|[$€]/u.test(reserveCurrency[0]);
+    patch.reserveMinor = foreign ? null : number
+      ? amountMinor(number.groups.raw, number.groups.thousands ? 1000 : 1, false)
+      : words ? readAmount(words[0], previous) : null;
+    normalized = normalized.slice(0,reserveLabel.index) + ' ' +
+      tail.slice(reserveCurrency?.[0].length ?? 0);
+  }
   const explicitAccounts = [...normalized.matchAll(/(?:счет\p{L}*\s*(?:номер\s+)?[•*№]?\s*|(?<!\p{L})account\s+)(by\d{2}[a-z0-9]+|\d{4,})(?![\p{L}\d])/gu)];
   const bare = normalized.replace(/[.!?]$/u, '');
   const onlyAccount = previous && !previous.missing?.includes('amountMinor') &&

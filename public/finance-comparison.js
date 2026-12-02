@@ -16,6 +16,8 @@ function graph(points,formatDate,format,escape){
 
 function renderAccounts(card,{escape,money,formatDate,button,active=false}){
   const c=card.comparison;
+  const showingLimit=Object.hasOwn(c,'reserve');
+  const recommendedAccount=showingLimit?c.limitAccount:c.recommendedAccount;
   const format=value=>value==null?'—':money(value/100)+' '+c.currency;
   const item=(label,value)=>'<div><dt>'+escape(label)+'</dt><dd>'+financeText(format(value),escape)+'</dd></div>';
   const requested=Number.isSafeInteger(c.requestedAmount)&&c.requestedAmount>0?c.requestedAmount:0;
@@ -24,7 +26,7 @@ function renderAccounts(card,{escape,money,formatDate,button,active=false}){
   const marker=requested?'<span class="financeAccounts__threshold" aria-hidden="true"></span>':'';
   const scale=requested?' style="--purchase-threshold:'+(100*(requested/maximum))+'%"':'';
   const list=c.accountComparisons.map(account=>{
-    const recommended=account.accountId===c.recommendedAccount;
+     const recommended=account.accountId===recommendedAccount;
     const risk=labels[account.adequacy]??labels.unknown;
     const when=account.deficitDate?' с '+formatDate(account.deficitDate):'';
     const meter=Number.isSafeInteger(account.availableBalance)?
@@ -37,7 +39,7 @@ function renderAccounts(card,{escape,money,formatDate,button,active=false}){
       (recommended?'<span class="financeAccounts__badge">Рекомендуемый</span>':'')+'</div><dl>'+
       item('Доступно',account.availableBalance)+(c.requestedAmount>0?item('После покупки',account.afterPurchase):'')+
       item('Минимальный остаток',account.minimumBalance)+
-      (account.maximumSpend!=null?item('Дополнительный лимит',account.maximumSpend):'')+
+       (showingLimit||account.maximumSpend!=null?item(requested?'Дополнительный лимит':'Лимит расходов',account.maximumSpend):'')+
       '</dl><p>'+escape(risk+when)+'</p>'+meter+graph(account.daily,formatDate,format,escape)+'</li>';
   }).join('');
   const amount=requested?'<p>'+financeText(format(requested)+' · '+formatDate(c.requestedDate),escape)+'</p>':'';
@@ -46,11 +48,15 @@ function renderAccounts(card,{escape,money,formatDate,button,active=false}){
   const actions=active?'<div class="actions">'+
     (c.requestedAmount>0?button('prefill','Изменить сумму','','btn','А если ')+button('prefill','Изменить дату','','btn','Лучше '):'')+
     (c.accountComparisons.length?button('prefill','Выбрать счёт','','btn','Со счёта '):'')+
-    (c.recommendedAccount?button('analyze','Почему этот счёт?','trend','btn','Почему именно этот счёт?'):'')+'</div>':'';
+    (requested&&!showingLimit&&c.accountComparisons.length>1?button('analyze','Другой счёт','','btn','А если другим счётом?'):'')+
+    (requested&&!showingLimit?button('analyze','Сравнить с прогнозом без покупки','','btn','Сравни оба варианта'):'')+
+     (recommendedAccount?button('analyze','Почему этот счёт?','trend','btn','Почему именно этот счёт?'):'')+'</div>':'';
   const details=card.rows?.length?'<details><summary>Подробный расчёт</summary><dl>'+card.rows.map(([key,value])=>
     '<div><dt>'+escape(key)+'</dt><dd>'+financeText(value,escape)+'</dd></div>').join('')+'</dl></details>':'';
   return '<section class="financeAccounts result" aria-label="Сравнение счетов"><div class="resultTitle"><b>'+escape(card.title)+'</b></div>'+
-    amount+legend+'<ul class="financeAccounts__list"'+scale+'>'+list+'</ul>'+
+     amount+(showingLimit?'<p>'+financeText('Резерв после расхода: '+format(c.reserve),escape)+'</p>':'')+
+    legend+(c.evidence?.asOf?'<p class="financeAccounts__exp">Бизнес-дата '+escape(formatDate(c.evidence.asOf))+'</p>':'')+
+    '<ul class="financeAccounts__list"'+scale+'>'+list+'</ul>'+
     (card.explanation?'<p class="financeAccounts__exp">'+escape(card.explanation)+'</p>':'')+actions+details+'</section>';
 }
 
@@ -59,6 +65,12 @@ export function renderComparison(card,options){
   const c=card.comparison;
   const format=value=>value==null?'—':money(value/100)+'\u00a0'+c.currency;
   const item=(label,value)=>'<div><dt>'+escape(label)+'</dt><dd>'+escape(format(value))+'</dd></div>';
+  if(card.projection?.variant==='baseline'){
+    const control=options.active&&c.requestedAmount>0?options.button('analyze','Сравнить оба варианта','','btn','Сравни оба варианта'):'';
+    return '<section class="financeAccounts result" aria-label="Прогноз без покупки"><strong>Прогноз без покупки</strong><dl>'+
+      '<div><dt>'+escape(formatDate(c.endDate))+'</dt><dd>'+financeText(format(card.projection.baseline),escape)+'</dd></div></dl>'+
+      (card.explanation?'<p class="financeAccounts__exp">'+escape(card.explanation)+'</p>':'')+control+'</section>';
+  }
   const overall=c.aggregate;
   const combined=overall?'<div class="financeAccounts__item"><strong>Общая ликвидность</strong><dl>'+
     item('Обязательства',overall.scheduledOut)+item('Подтверждённые в реестре поступления',overall.scheduledIn)+
@@ -69,6 +81,9 @@ export function renderComparison(card,options){
     c.workspaceSources.sources.map(source=>'<li>'+escape(source.title+
       (source.origin==='demo'?' · демо':source.origin==='file'?' · файл':source.origin==='api'?' · API':' · реестр')+
       (source.stamp?' · '+formatDate(source.stamp.slice(0,10)):''))+'</li>').join('')+'</ul></details>':'';
-  return renderAccounts(card,options)+(combined||sources?
+  const comparison=card.projection?.variant==='both'?'<section class="financeAccounts result" aria-label="Два варианта прогноза"><dl>'+
+    '<div><dt>Без покупки</dt><dd>'+financeText(format(card.projection.baseline),escape)+'</dd></div>'+
+    '<div><dt>С покупкой</dt><dd>'+financeText(format(card.projection.active),escape)+'</dd></div></dl></section>':'';
+  return comparison+renderAccounts(card,options)+(combined||sources?
     '<section class="financeAccounts result" aria-label="Общий финансовый прогноз">'+combined+sources+'</section>':'');
 }

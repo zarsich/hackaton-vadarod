@@ -4,24 +4,28 @@ import {bindVoice} from './voice.js';
 import {renderComparison} from './finance-comparison.js';
 import {financeText} from './finance-format.js';
 import {createSubmission,displayCell,workspaceCsv} from './workspace-cells.js';
+import {evidenceLines,paymentForm,paymentTranscript} from './payment-ui.js';
 const $=q=>document.querySelector(q);
 const e=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const money=v=>new Intl.NumberFormat('ru-RU',{minimumFractionDigits:2,maximumFractionDigits:2}).format(v);
 const date=v=>v?new Date(v+'T12:00:00').toLocaleDateString('ru-RU',{day:'numeric',month:'short',year:'numeric'}):'—';
 const financeDate=v=>v?new Intl.DateTimeFormat('ru-RU',{day:'numeric',month:'long',timeZone:'UTC'}).format(new Date(v+'T00:00:00Z')):'—';
 const cleanName=s=>s.replace('Индивидуальный предприниматель ','ИП ');
-const button=(action,label,icon='',cls='btn',value='')=>`<button class="${cls}" data-action="${action}" data-value="${e(value)}">${icon?I(icon,18):''}${e(label)}</button>`;
-const iconBtn=(action,label,icon,value='')=>`<button class="iconBtn" aria-label="${e(label)}" title="${e(label)}" data-action="${action}" data-value="${e(value)}">${I(icon)}</button>`;
+const button=(action,label,icon='',cls='btn',value='')=>`<button type="button" class="${cls}" data-action="${action}" data-value="${e(value)}">${icon?I(icon,18):''}${e(label)}</button>`;
+const iconBtn=(action,label,icon,value='')=>`<button type="button" class="iconBtn" aria-label="${e(label)}" title="${e(label)}" data-action="${action}" data-value="${e(value)}">${I(icon)}</button>`;
 const badge=(icon,tone='rose')=>`<span class="badge ${tone}">${I(icon,20)}</span>`;
 const titleNames={home:'Ассистент',chat:'Ассистент',views:'Представления',view:'Представления',integrations:'Интеграции',audit:'Журнал действий',sessions:'Чаты'};
 let ws,session=null,page='home',activeView='',busy=false,client=localStorage.getItem('saldo-client')||'2000000020',filter='',draftInput='',failedSend=null;
 let outgoing=null,workspaceRefresh=null;
 let manualSelection=null,rowSubmission=null,manualPending=false;
-let menuOpen=false,lastFocus=null;
+let menuOpen=false,lastFocus=null,menuReturnFocus=null,menuFocusAfterRoute=false;
 let voice=null;
-const analysisPrompts=['Сводка бизнеса','Дневной прогноз на неделю','Покажи регулярные платежи','Сравни сценарии','Покажи анализ расходов'];
+let fieldVoices=[];
+const analysisPrompts=['Сводка бизнеса','Дневной прогноз на неделю','Покажи регулярные платежи','Сравни сценарии','Покажи анализ расходов','Оцени безопасный лимит до конца месяца'];
 const phoneLayout=matchMedia('(max-width:800px), (pointer:coarse) and (max-width:950px)');
 const drafts=new Map();
+const attachmentDrafts=new Map();
+const paymentRequests=new WeakMap();
 let lastChat='',routeVersion=0;
 const draftKey=()=>client+'/'+(page==='chat'?session?.id:'new');
 const uuid=()=>globalThis.crypto?.randomUUID?.()||Date.now().toString(36)+Math.random().toString(36).slice(2);
@@ -29,14 +33,38 @@ async function api(path,body,signal){
   const res=await fetch('/api/'+path,{method:body===undefined?'GET':'POST',headers:{'X-Client-Id':client,...(body===undefined?{}:{'Content-Type':'application/json'})},body:body===undefined?undefined:JSON.stringify(body),signal});
   const result=await res.json();if(!res.ok)throw Error(result.error||'Не удалось загрузить данные.');return result;
 }
-const reload=async()=>{ws=await api('workspace');};
+const reload=async()=>{workspaceRefresh=null;ws=await api('workspace');};
 function toast(text){const t=$('#toast');t.textContent=text;t.classList.add('show');clearTimeout(toast.timer);toast.timer=setTimeout(()=>t.classList.remove('show'),3500);}
-function modal(title,body){if(!$('#modal').open)lastFocus=document.activeElement;$('#modal').innerHTML=`<div class="modalHead"><h2>${e(title)}</h2>${iconBtn('close','Закрыть','x')}</div>${body}`;if(!$('#modal').open)$('#modal').showModal();}
+function modal(title,body){if(!$('#modal').open)lastFocus=document.activeElement;$('#modal').innerHTML=`<div class="modalHead"><h2 id="modalHeading">${e(title)}</h2>${iconBtn('close','Закрыть','x')}</div>${body}`;if(!$('#modal').open)$('#modal').showModal();}
 function closeModal(){if($('#modal').open)$('#modal').close();}
 $('#modal').addEventListener('close',()=>lastFocus?.isConnected&&lastFocus.focus());
-function switchMenu(open){menuOpen=open;document.body.classList.toggle('nav-open',open);}
+function switchMenu(open,{focus=true}={}){
+  const changed=menuOpen!==open;
+  menuOpen=open;
+  document.body.classList.toggle('nav-open',open);
+  const toggle=$('#topContext [data-action="menu"]');
+  if(toggle){
+    const label=open?'Закрыть меню':'Открыть меню';
+    toggle.setAttribute('aria-expanded',String(open));
+    toggle.setAttribute('aria-label',label);
+    toggle.title=label;
+  }
+  if(!changed)return;
+  if(open){
+    menuReturnFocus=document.activeElement;
+    requestAnimationFrame(()=>document.querySelector('#sidebar [data-action="closeMenu"]')?.focus({preventScroll:true}));
+  }else{
+    const active=document.activeElement;
+    const fromMenu=document.querySelector('#sidebar')?.contains(active)||active===document.querySelector('#shade');
+    const target=menuReturnFocus?.isConnected?menuReturnFocus:toggle;
+    menuReturnFocus=null;
+    if(focus&&fromMenu)target?.focus({preventScroll:true});
+  }
+}
 function nav(next,value=''){
-  closeModal();switchMenu(false);filter='';manualSelection=null;
+  const fromMenu=menuOpen;
+  closeModal();switchMenu(false,{focus:!fromMenu});filter='';manualSelection=null;
+  if(fromMenu)menuFocusAfterRoute=true;
   const route=next==='home'?'':next+(value?'/'+encodeURIComponent(value):'');
   if(location.hash.slice(1)===route)loadRoute();else location.hash=route;
 }
@@ -55,6 +83,10 @@ async function loadRoute(){
     activeView=page==='view'?decodeURIComponent(value||''):'';
     if(page==='view'&&!allViews().some(v=>v.id===activeView)){nav('views');return;}
     draftInput=drafts.get(draftKey())||'';filter='';render();$('#content').scrollTop=0;window.scrollTo(0,0);
+    if(menuFocusAfterRoute){
+      menuFocusAfterRoute=false;
+      requestAnimationFrame(()=>document.querySelector('#topContext [data-action="menu"]')?.focus({preventScroll:true}));
+    }
     if(page==='chat')scrollChat();
   }catch(err){if(version===routeVersion){toast(err.message);nav('home');}}
 }
@@ -90,11 +122,25 @@ function sidebar(){
  <button class="accountButton" data-action="company"><span class="avatar">${e(initials)}</span><span><b>${e(short.startsWith('ИП ')?short.split(' ').slice(0,3).join(' '):short)}</b><small>Демо-компания</small></span>${I('down',15)}</button></div>`;
 }
 function top(){
- $('#topContext').innerHTML=`<div class="crumb">${iconBtn('menu','Открыть меню','menu')}<span class="crumbBase">${I('layers',17)} Рабочее пространство</span><i>/</i><span class="mobileBrand"><img src="/icon.svg" alt=""><strong>saldo<span>.</span></strong></span><b>${titleNames[page]}</b></div><button class="demo" data-action="demo"><i></i>Демо-среда</button>`;
+ $('#topContext').innerHTML=`<div class="crumb"><button type="button" class="iconBtn" data-action="menu" aria-label="Открыть меню" aria-controls="sidebar" aria-expanded="${menuOpen}" title="Открыть меню">${I('menu')}</button><span class="crumbBase">${I('layers',17)} Рабочее пространство</span><i>/</i><span class="mobileBrand"><img src="/icon.svg" alt=""><strong>saldo<span>.</span></strong></span><b>${titleNames[page]}</b></div><button class="demo" data-action="demo"><i></i>Демо-среда</button>`;
 }
 function composer(home=false){
   const failed=!busy&&failedSend?.sessionId===(page==='chat'?session?.id:null);
-  return `<form class="composer ${home?'homeComposer':''}" id="composer"><label class="sr" for="ask">Сообщение ассистенту</label><textarea rows="2" maxlength="2000" id="ask" placeholder="Спросите о финансах или поручите задачу…" ${busy?'readonly':''}>${e(draftInput)}</textarea><div class="composeFoot"><button type="button" class="scope" data-action="context">${I('bank',16)} Бизнес-банк ${I('down',13)}</button><div class="sendGroup"><span id="composeHint">Enter для отправки</span><button id="voiceButton" class="iconBtn" type="button" aria-label="Голосовой ввод" aria-pressed="false" ${busy?'disabled':''}>${I('mic',19)}</button><button class="send" type="submit" aria-label="Отправить сообщение" ${busy?'disabled':''}>${I('send',20)}</button></div></div>${failed?'<p role="status">'+e(failedSend.error)+' <button type="button" class="textBtn" data-action="retryChat">Повторить отправку</button></p>':''}<p class="voiceStatus" id="voiceStatus" role="status" hidden></p><button class="textBtn" id="voice-setup" type="button" hidden>Подготовить локальный русский пакет</button></form>`;
+  const file=attachmentDrafts.get(draftKey())?.file;
+  return `<form class="composer ${home?'homeComposer':''}" id="composer">
+    <label class="sr" for="ask">Сообщение ассистенту</label><textarea rows="2" maxlength="2000" id="ask" placeholder="Спросите о финансах или поручите задачу…" ${busy?'readonly':''}>${e(draftInput)}</textarea>
+    ${file?`<div class="attachmentChip">${I('doc',17)}<span>${e(file.name)}</span>${iconBtn('removeAttachment','Убрать документ','x')}</div>
+      <p class="formNote">${session?.pending?'Документ заменит текущую форму или черновик.':'Текст сообщения останется в черновике.'}</p>`:''}
+    <div class="composeFoot"><button type="button" class="scope" data-action="context">${I('bank',16)} Бизнес-банк ${I('down',13)}</button>
+      <div class="sendGroup"><span id="composeHint">Enter для отправки</span>
+        <label class="sr" for="attachmentFile">Документ PDF, DOCX или TXT</label>
+        <input id="attachmentFile" type="file" class="sr" tabindex="-1" accept=".pdf,.docx,.txt">
+        <button id="attachButton" class="iconBtn" type="button" data-action="attach" aria-label="Прикрепить документ" title="PDF, DOCX или TXT до 5 МБ" ${busy?'disabled':''}>${I('attach',19)}</button>
+        <button id="voiceButton" class="iconBtn" type="button" aria-label="Голосовой ввод" aria-pressed="false" ${busy?'disabled':''}>${I('mic',19)}</button>
+        <button class="send" type="submit" aria-label="${file?'Отправить документ':'Отправить сообщение'}" ${busy?'disabled':''}>${I('send',20)}</button></div>
+    </div>${failed?`<p class="formNote" role="status">${e(failedSend.error)} ${button('retryChat','Повторить отправку','','textBtn')}</p>`:''}
+    <p class="voiceStatus" id="voiceStatus" role="status" hidden></p><button class="textBtn" id="voice-setup" type="button" hidden>Подготовить локальный русский пакет</button>
+  </form>`;
 }
 function home(){
  const {sum,known,count,executed}=totals();
@@ -152,7 +198,13 @@ function riskSummary(risk,row,pending){
 function card(c){
  if(!c)return '';
  if(c.kind==='openView')return ws.deletedViewIds?.includes(c.id)?'':button('view','Открыть представление','grid','btn',c.id);
- const pending=session?.pending?.id===c.id;
+  const pending=session?.pending?.id===c.id&&session.messages.findLast(message=>message.card?.id===c.id)?.card===c;
+  if(c.kind==='paymentForm'){
+    return `<section class="result paymentResult"><div class="resultTitle">${badge('doc')}<b>Реквизиты перевода</b></div>
+      ${c.attachment?`<p class="formNote">Из документа «${e(c.attachment.name)}»</p>`:''}
+      ${pending?renderPaymentForm(c.id,c.fields)+button('cancel','Отменить','','textBtn',c.id):'<small class="muted">Форма закрыта</small>'}
+    </section>`;
+  }
  if(c.kind==='businessReport'||c.kind==='businessQuery'){
    const report=c.kind==='businessReport';
    const current=!report&&!session.pending&&session.messages.findLast(m=>m.role==='assistant')?.card===c;
@@ -181,16 +233,30 @@ function card(c){
  if(c.kind==='balance')return `<div class="result financeResult"><dl>${c.balances.map(a=>financeRow('Счёт •• '+a.accountNumber.slice(-4),money(a.balance)+' BYN')).join('')}</dl></div>`;
   const r=c.row;
   const risk=c.risk?.revision===c.id?c.risk:null;
-   return `<div class="result"><div class="resultTitle">${badge(c.kind==='receipt'?'check':'doc',c.kind==='receipt'?'mint':'rose')}<div><small>${c.kind==='payment'?'Черновик платежа':e(r.status)}</small><b>${e(r.name)}</b></div></div><div class="bigNum">${money(r.amount)} <small>BYN</small></div><dl>${detailRow('Документ','№ '+r.id+' · '+date(r.date))}${detailRow('Назначение',r.purpose)}${detailRow('Счёт получателя',r.to)}${detailRow('БИК / УНП',r.bic+' / '+r.unp)}${detailRow('Счёт списания',r.from)}</dl>${c.kind==='payment'&&(risk||pending)?riskSummary(risk,r,pending):''}${c.kind==='payment'?decision(c,pending):c.kind==='found'?button('repeatFound','Повторить платёж','repeat','btn',r.name+' № '+r.id):''}</div>`;
+   const edit=c.kind==='payment'&&pending?`<details class="paymentEdit"><summary>Изменить реквизиты</summary>${renderPaymentForm(c.id,{
+     source:r.from,recipientName:r.name,recipientUnp:r.unp,recipientAccount:r.to,recipientBic:r.bic,amount:r.amount,purpose:r.purpose,
+   })}</details>`:'';
+   return `<div class="result"><div class="resultTitle">${badge(c.kind==='receipt'?'check':'doc',c.kind==='receipt'?'mint':'rose')}<div><small>${c.kind==='payment'?'Черновик платежа':e(r.status)}</small><b>${e(r.name)}</b></div></div><div class="bigNum">${money(r.amount)} <small>BYN</small></div><dl>${detailRow('Документ','№ '+r.id+' · '+date(r.date))}${detailRow('Назначение',r.purpose)}${detailRow('Счёт получателя',r.to)}${detailRow('БИК / УНП',r.bic+' / '+r.unp)}${detailRow('Счёт списания',r.from)}</dl>${c.kind==='payment'&&(risk||pending)?riskSummary(risk,r,pending):''}${edit}${c.kind==='payment'?decision(c,pending):c.kind==='found'?button('repeatFound','Повторить платёж','repeat','btn',r.name+' № '+r.id):''}</div>`;
+}
+function renderPaymentForm(revision,fields){
+  return paymentForm({revision,fields,accounts:ws.accounts,parties:ws.parties});
 }
 function decision(c,pending){
  if(!pending)return '<small class="muted">Запрос закрыт</small>';
  const label=({removeRow:'Удалить запись',updateRow:'Сохранить правку'})[c.operation]??
-   ({view:'Создать представление',linked:'Сохранить выборку',entry:'Добавить запись',extend:'Добавить поле',source:'Подключить источник',financialRegistry:'?????????? ? ????????',viewChange:'Подтвердить изменение'})[c.kind]??'Подтвердить отправку';
+   ({payment:'Подтвердить · получить код',view:'Создать представление',linked:'Сохранить выборку',entry:'Добавить запись',extend:'Добавить поле',source:'Подключить источник',financialRegistry:'Подключить к прогнозу',viewChange:'Подтвердить изменение'})[c.kind]??'Подтвердить';
  return `<div class="actions">${button('approve',label,'check','primary',c.id)}${button('cancel','Отменить','','btn',c.id)}</div>`;
 }
+function evidence(message){
+  if(!message.reason)return '';
+  const steps=evidenceLines(message.trace);
+  return `<details class="answerEvidence"><summary>${I('layers',15)} Основание ответа</summary><p>${e(message.reason)}</p>
+    ${steps.length?`<p><b>Что проверил Saldo</b></p><ul>${steps.map(step=>`<li>${e(step)}</li>`).join('')}</ul>`:''}</details>`;
+}
 function chat(){
- const list=(session?.messages??[]).map(m=>`<article class="msg ${m.role}">${m.role==='assistant'?'<div class="agentMini"><img src="/icon.svg" alt="">Saldo</div>':''}<p>${e(m.content)}</p>${card(m.card)}${m.reason?`<details><summary>${I('layers',15)} Основание ответа</summary><p>${e(m.reason)}</p>${(m.trace||[]).map(t=>`<code>${e(t.method)} ${e(t.path)} · ${e(t.status)}</code>`).join('')}</details>`:''}</article>`).join('');
+  const list=(session?.messages??[]).map(m=>`<article class="msg ${m.role}">${m.role==='assistant'?'<div class="agentMini"><img src="/icon.svg" alt="">Saldo</div>':''}
+    ${m.attachment?`<div class="messageFile">${I('doc',18)}<span>${e(m.attachment.name)}</span></div>`:`<p>${e(m.content)}</p>`}
+    ${card(m.card)}${evidence(m)}</article>`).join('');
  const transient=outgoing?`<article class="msg user"><p>${e(outgoing)}</p></article><div class="thinking" role="status">Обрабатываю запрос…</div>`:'';
  return `<div class="chatWrap"><div class="sectionHead"><h2>${e(session?.title??'Новый чат')}</h2>${iconBtn('new','Новый чат','plus')}</div><div class="messages" role="log">${list}${transient}</div><div class="chatCompose composerSlot">${composer()}</div></div>`;
 }
@@ -294,7 +360,7 @@ function syncViewport(){
  const editing=document.activeElement?.matches('input,textarea');
  document.body.classList.toggle('keyboard-open',!!editing && window.innerHeight-viewport.height>90);
 }
-phoneLayout.addEventListener('change',()=>{placeComposer();syncViewport();if(page==='chat')scrollChat();});
+phoneLayout.addEventListener('change',()=>{if(phoneLayout.matches)switchMenu(false);placeComposer();syncViewport();if(page==='chat')scrollChat();});
 window.visualViewport?.addEventListener('resize',syncViewport);
 window.visualViewport?.addEventListener('scroll',syncViewport);
 document.addEventListener('focusin',syncViewport);
@@ -321,6 +387,8 @@ function audit(){
 }
 function render(){
  voice?.cancel();voice=null;
+ fieldVoices.forEach(controller=>controller.cancel());
+ fieldVoices=[];
  sidebar();top();phoneTabs();$('#mobileDock').replaceChildren();const content=$('#content');
  const writingChat=page==='chat'||Boolean(outgoing);
  content.className=writingChat?'chatPage':page==='home'?'home':'inner';
@@ -328,12 +396,61 @@ function render(){
  placeComposer();syncViewport();
  const input=$('#ask');
  const voiceController=ws.serverVoice&&globalThis.isSecureContext&&navigator.mediaDevices?.getUserMedia&&globalThis.MediaRecorder?bindServerVoice:bindVoice;
- if(input)voice=voiceController({button:$('#voiceButton'),input,status:$('#voiceStatus'),hint:$('#composeHint'),onInput:()=>saveDraft(input.value)});
+ if(input){
+   $('#voiceButton').addEventListener('click',()=>fieldVoices.forEach(controller=>controller.cancel()));
+   voice=voiceController({button:$('#voiceButton'),input,status:$('#voiceStatus'),hint:$('#composeHint'),onInput:()=>saveDraft(input.value)});
+ }
+ for(const button of document.querySelectorAll('[data-field-mic]')){
+   const field=button.dataset.fieldMic;
+   const input=button.form.elements.namedItem(field);
+   const status=button.closest('.paymentField').querySelector('[data-field-status]');
+   button.addEventListener('click',()=>{
+     if(busy)return;
+     voice?.cancel();
+     fieldVoices.filter(other=>other!==controller).forEach(other=>other.cancel());
+   });
+   const controller=voiceController({
+     button,input,status,setup:null,label:`Продиктовать: ${button.dataset.label}`,onInput:()=>{},
+     formatTranscript:text=>{
+       if(field!=='source')return paymentTranscript(field,text);
+       const number=paymentTranscript('recipientAccount',text);
+       const matches=ws.accounts.filter(({account})=>account===number||/^\d{4}$/.test(number)&&account.endsWith(number));
+       return matches.length===1?matches[0].account:'';
+     },
+   });
+   fieldVoices.push(controller);
+ }
 }
 function scrollChat(){requestAnimationFrame(()=>{
  const area=phoneLayout.matches?$('#content'):document.scrollingElement;
  if(area)area.scrollTop=area.scrollHeight;
-});}
+ });}
+function setChatBusy(value){
+  busy=value;
+  document.body.classList.toggle('sending',value);
+  for(const button of document.querySelectorAll('.send,#voiceButton,#attachButton,[data-field-mic]'))button.disabled=value;
+  if(!value)$('.thinking')?.remove();
+}
+function showChat(next){
+  lastChat=next.id;session=next;page='chat';
+  history.replaceState(null,'','#chat/'+next.id);
+  draftInput=drafts.get(draftKey())||'';
+  render();scrollChat();
+}
+function codeModal({revision,code}){
+  if(String(session.pending?.id)!==String(revision))return;
+  const {row}=session.pending;
+  [...document.querySelectorAll('[data-action="approve"]')].find(el=>el.dataset.value===String(revision))?.focus();
+  modal('Подтвердите перевод кодом',`<form id="paymentCode" data-revision="${e(revision)}">
+    <div class="smsPreview"><strong>Демо-SMS</strong><output aria-label="Демонстрационный код">${e(code)}</output></div>
+    <p class="formNote">Перевод <strong>${e(money(row.amount))} BYN</strong> для ${e(row.name)}.</p>
+    <p class="formNote">Настоящее SMS не отправляется. Код действует пять минут.</p>
+    <label>Шесть цифр<input name="code" inputmode="numeric" pattern="[0-9]{6}" minlength="6" maxlength="6" autocomplete="one-time-code" autofocus required></label>
+    <div class="actions"><button type="submit" class="primary">Отправить перевод</button>
+      ${button('approve','Получить новый код','','btn',revision)}</div>
+    <p class="formIssue" role="alert"></p>
+  </form>`);
+}
 async function send(text,expected){
  if(busy||!text.trim())return;
  const prevId=page==='chat'?session.id:null;
@@ -343,7 +460,8 @@ async function send(text,expected){
    (expected==null||expected===failedSend.expected)?failedSend:null;
  const requestId=prior?.id??uuid(),confirmation=prior?.expected??expected;
  const started=performance.now(),route=routeVersion,company=client;
- busy=true;outgoing=text;draftInput='';voice?.cancel();closeModal();switchMenu(false);
+ let verification;
+ setChatBusy(true);outgoing=text;draftInput='';closeModal();switchMenu(false);
  render();scrollChat();
  performance.measure('saldo.chat.optimistic',{start:started,end:performance.now()});
  const httpStarted=performance.now();
@@ -351,9 +469,10 @@ async function send(text,expected){
    const next=await api('chat',{text,sessionId:prevId,requestId,expected:confirmation,workspaceViewId},AbortSignal.timeout(15000));
    performance.measure('saldo.chat.http',{start:httpStarted,end:performance.now()});
    failedSend=null;drafts.delete(key);
-   if(route===routeVersion){
+   if(route===routeVersion&&client===company){
      lastChat=next.id;session=next;draftInput='';page='chat';history.replaceState(null,'','#chat/'+next.id);
      ws.sessions=[{id:next.id,title:next.title,count:next.messages.length},...ws.sessions.filter(item=>item.id!==next.id)];
+     verification=next.paymentVerification;
    }
    const refresh=api('workspace').then(data=>{if(client===company&&workspaceRefresh===refresh){ws=data;sidebar();}})
      .catch(()=>{}).finally(()=>{if(workspaceRefresh===refresh)workspaceRefresh=null;});
@@ -365,10 +484,61 @@ async function send(text,expected){
  }
  finally{
    const paintStarted=performance.now();
-   busy=false;outgoing=null;render();
+   setChatBusy(false);outgoing=null;render();
    if(page==='chat')scrollChat();
+   if(verification)codeModal(verification);
    performance.measure('saldo.chat.render',{start:paintStarted,end:performance.now()});
  }
+}
+async function sendAttachment(){
+  const key=draftKey();
+  const queued=attachmentDrafts.get(key);
+  if(!queued||busy)return;
+  const {file,id}=queued;
+  const sessionId=page==='chat'?session.id:null;
+  setChatBusy(true);voice?.cancel();fieldVoices.forEach(controller=>controller.cancel());
+  try{
+    const response=await fetch('/api/chat/attachment',{method:'POST',headers:{
+      'X-Client-Id':client,'Content-Type':'application/octet-stream','X-Request-Id':id,
+      'X-File-Name':encodeURIComponent(file.name),...(sessionId&&{'X-Session-Id':sessionId}),
+    },body:file});
+    const next=await response.json();
+    if(!response.ok)throw Error(next.error||'Не удалось прочитать документ.');
+    await reload();
+    attachmentDrafts.delete(key);
+    if(!sessionId&&drafts.has(key)){
+      drafts.set(client+'/'+next.id,drafts.get(key));
+      drafts.delete(key);
+    }
+    showChat(next);
+  }catch(error){toast(error.message);}
+  finally{setChatBusy(false);}
+}
+async function submitPayment(form,data,verify){
+  if(busy)return;
+  const output=form.querySelector('.formIssue');
+  const submit=form.querySelector('[type=submit]');
+  const fields=form.querySelector('fieldset')??form.elements.namedItem('code');
+  const payload={sessionId:session.id,revision:form.dataset.revision,
+    ...(verify?{code:data.get('code')}:{fields:Object.fromEntries(data)})};
+  const signature=JSON.stringify(payload);
+  let request=paymentRequests.get(form);
+  if(request?.signature!==signature){
+    request={signature,id:uuid()};
+    paymentRequests.set(form,request);
+  }
+  submit.disabled=true;
+  fields.disabled=true;
+  output.textContent='';
+  setChatBusy(true);voice?.cancel();fieldVoices.forEach(controller=>controller.cancel());
+  const route=routeVersion,company=client;
+  try{
+    const next=await api(verify?'payment/verify':'payment/form',{...payload,requestId:request.id});
+    await reload();
+    if(route===routeVersion&&client===company){closeModal();showChat(next);}
+    else toast('Ответ получен, но экран изменился. Откройте чат заново.');
+  }catch(error){output.textContent=error.message;}
+  finally{fields.disabled=false;submit.disabled=false;setChatBusy(false);}
 }
 function viewForm(){modal('Новое представление',`<form id="viewForm"><label>Название<input name="title" maxlength="70" required placeholder="Например, закупки"></label><label>Колонки через запятую<textarea name="columns" required placeholder="Поставщик, Сумма, Статус"></textarea></label><label>Вид<select name="layout"><option value="table">Таблица</option><option value="board">Доска</option><option value="agenda">Календарь</option></select></label><label hidden>Колонка группировки<input name="group" maxlength="48" placeholder="Например, Статус или Срок"></label><div class="actions"><button class="primary">Создать представление</button></div></form>`);}
 function rowForm(rowId=''){
@@ -426,9 +596,11 @@ async function action(a,v,el){
  if(a==='more'){modal('Рабочее пространство','<div class="choices">'+button('company',cleanName(ws.client.name),'building','choice')+button('integrations','Интеграции','plug','choice')+button('audit','Журнал действий','clock','choice')+button('demo','Демо-среда','shield','choice')+'</div>');return;}
  if(['home','chat','views','view','integrations','audit','sessions'].includes(a)){nav(a,v);return;}
  if(a==='new'){nav('home');requestAnimationFrame(()=>$('#ask')?.focus());}
- if(a==='menu')switchMenu(true);
+ if(a==='menu')switchMenu(!menuOpen);
  if(a==='closeMenu')switchMenu(false);
- if(a==='close')closeModal();
+  if(a==='close')closeModal();
+  if(a==='attach')$('#attachmentFile')?.click();
+  if(a==='removeAttachment'){attachmentDrafts.delete(draftKey());render();$('#attachButton')?.focus();}
   if(a==='prompt')await send(prompts()[Number(v)].text);
   if(a==='analyze')await send(v);
  if(a==='approve'||a==='cancel')await send(a==='approve'?'Подтверждаю':'Отмена',v);
@@ -439,7 +611,7 @@ async function action(a,v,el){
  if(a==='switch'){lastChat='';client=v;localStorage.setItem('saldo-client',v);await reload();nav('home');}
  if(a==='history')modal('История чатов',`<div class="choices">${ws.sessions.map(s=>button('chat',s.title,'chat','choice',s.id)).join('')}</div>`);
  if(a==='context')modal('Контекст ассистента',`<div class="context"><div>${badge('bank')}<b>${e(cleanName(ws.client.name))}</b></div><p>Ассистент использует синтетические счета, операции и справочник контрагентов выбранной компании.</p>${button('company','Сменить компанию','building','btn')}</div>`);
- if(a==='demo')modal('Демо-среда',`<div class="context"><div>${badge('shield','mint')}<b>Локальный прототип</b></div><p>Синтетические данные банка. Дата сценария — 1 декабря 2026 года. Все платежи симулируются.</p><p>Можно проверить обработку сбоя. Следующий вызов банковского API вернёт ошибку 500.</p>${button('failure',ws.failNext?'Отключить сбой':'Включить сбой на один вызов','options','btn')}</div>`);
+  if(a==='demo')modal('Демо-среда',`<div class="context"><div>${badge('shield','mint')}<b>Локальный прототип</b></div><p>Синтетические данные банка. Дата сценария — 1 декабря 2026 года. Все платежи симулируются.</p><p><a class="exampleDownload" href="/demo-invoice.txt" download>Скачать пример счёта для загрузки в чат</a></p><p>Можно проверить обработку сбоя. Следующий вызов банковского API вернёт ошибку 500.</p>${button('failure',ws.failNext?'Отключить сбой':'Включить сбой на один вызов','options','btn')}</div>`);
  if(a==='failure'){await api('demo/failure',{enabled:!ws.failNext});await reload();closeModal();render();toast(ws.failNext?'Следующий вызов вернёт ошибку 500':'Сбой отключён');}
  if(a==='createView')viewForm();
  if(a==='addRow'||a==='editRow')rowForm(v);
@@ -513,7 +685,12 @@ async function compareRisk(form,data){
 document.addEventListener('submit',async ev=>{
  ev.preventDefault();const f=ev.target,data=new FormData(f);
  try{
-    if(f.id==='composer'){await send($('#ask').value,session?.confirmFromCard===session?.pending?.id?undefined:session?.pending?.id);return;}
+     if(f.id==='composer'){
+       if(attachmentDrafts.has(draftKey()))await sendAttachment();
+       else await send($('#ask').value);
+       return;
+     }
+     if(f.matches('.paymentForm')||f.id==='paymentCode'){await submitPayment(f,data,f.id==='paymentCode');return;}
     if(f.matches('.riskCompareForm')){await compareRisk(f,data);return;}
    if(f.id==='sourceFile'){
      const file=data.get('file');
@@ -554,7 +731,7 @@ document.addEventListener('submit',async ev=>{
 });
 document.addEventListener('keydown',ev=>{
  if(ev.target.id==='ask' && ev.key==='Enter'&&!ev.shiftKey&&!ev.isComposing && matchMedia('(pointer:fine)').matches){ev.preventDefault();$('#composer').requestSubmit();}
- if(ev.key==='Escape')switchMenu(false);
+ if(ev.key==='Escape'&&!$('#modal').open)switchMenu(false);
 });
 function saveDraft(text){
  draftInput=text;drafts.set(draftKey(),text);resizeComposer();
@@ -566,6 +743,27 @@ document.addEventListener('input',ev=>{
  }
 });
 document.addEventListener('change',ev=>{
+  if(ev.target.id==='attachmentFile'){
+    const file=ev.target.files[0];
+    if(!file||busy)return;
+    if(!/\.(pdf|docx|txt)$/i.test(file.name)||!file.size||file.size>5*1024*1024){
+      toast('Выберите непустой PDF, DOCX или TXT размером до 5 МБ.');
+      ev.target.value='';return;
+    }
+    attachmentDrafts.set(draftKey(),{file,id:uuid()});
+    render();$('.send')?.focus();
+  }
+  if(ev.target.matches('.paymentForm [data-party]')){
+    const party=ws.parties.find(item=>item.unp===ev.target.value);
+    if(!party)return;
+    const fields=ev.target.form.elements;
+    for(const [name,value] of Object.entries({
+      recipientName:party.name,recipientUnp:party.unp,recipientAccount:party.account,recipientBic:party.bic,
+    })){
+      fields.namedItem(name).value=value;
+      fields.namedItem(name).dispatchEvent(new Event('input',{bubbles:true}));
+    }
+  }
  if(ev.target.matches('#viewForm [name=layout]')){const group=ev.target.form.elements.group;group.closest('label').hidden=ev.target.value==='table';group.required=ev.target.value!=='table';}
 });
 async function start(){try{await reload();await loadRoute();}catch(err){$('#content').innerHTML='<p>Рабочее пространство недоступно. Проверьте соединение и обновите страницу.</p>';}}

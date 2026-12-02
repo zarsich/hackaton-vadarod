@@ -1,11 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
-import {mkdtempSync} from 'node:fs';
+import {mkdtempSync,readFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {createServer} from 'node:http';
 import {makeServer} from '../server.mjs';
+import {extractInvoiceFields} from '../src/invoice-fields.mjs';
 
 // Do not inherit model settings from a configured Saldo instance.
 delete process.env.SALDO_MODEL;
@@ -24,6 +25,9 @@ async function setup(t,path=':memory:'){
   return {api,chat,server};
 }
 const last=s=>s.messages.at(-1);
+const verify=(api,session,code=session.paymentVerification.code,requestId=randomUUID())=>api('payment/verify',{
+  sessionId:session.id,revision:session.paymentVerification.revision,code,requestId,
+});
 test('Find, explain, repeat the selected historical document, confirm once, reserve funds',async t=>{
   const {chat,api}=await setup(t);
   let s=await chat('Найди платёж Альфе за 11.11.2026');assert.equal(last(s).card.row.id,20095192);
@@ -35,8 +39,19 @@ test('Find, explain, repeat the selected historical document, confirm once, rese
   assert.equal(s.pending.risk.alternatives.length,2);
   const before=await api('workspace');assert.equal(before.accounts[0].balance,24950);
   const id=s.pending.id,key=randomUUID();
-  await Promise.all([chat('Да',s.id,{requestId:key,expected:id}),chat('Да',s.id,{requestId:key,expected:id})]);
-  s=await chat('Да',s.id,{expected:id});assert.equal(s.pending,null);
+  assert.equal((await chat('Да',s.id)).paymentVerification,undefined);
+  const [issued,duplicate]=await Promise.all([chat('Да',s.id,{requestId:key,expected:id}),chat('Да',s.id,{requestId:key,expected:id})]);
+  assert.equal(issued.pending.id,id);
+  assert.deepEqual(duplicate.paymentVerification,issued.paymentVerification);
+  assert.equal((await api('workspace')).accounts[0].balance,24950);
+  assert.equal((await api(`sessions/${s.id}`)).paymentCode,undefined);
+  assert.equal((await api(`sessions/${s.id}`)).paymentVerification,undefined);
+  const wrong=issued.paymentVerification.code==='100000'?'100001':'100000';
+  assert.equal((await verify(api,issued,wrong)).code,400);
+  const signId=randomUUID();
+  const attempts=await Promise.all([verify(api,issued,undefined,signId),verify(api,issued,undefined,signId),verify(api,issued)]);
+  assert.deepEqual(attempts.map(result=>result.code).sort(),[200,200,409]);
+  s=attempts.find(result=>result.code===200);assert.equal(s.pending,null);
   const after=await api('workspace');assert.equal(after.accounts[0].balance,23700);
   assert.equal(after.audit.filter(x=>x.kind==='payment.confirmed').length,1);
   assert.equal(after.documents.filter(x=>x.status==='Принят банком').length,1);
@@ -49,9 +64,11 @@ test('Reject stale confirmation, cancel an active payment and retry failed signi
   s=await chat('Нет',s.id);assert.equal(s.pending,null);
   assert.equal((await api('workspace')).audit.filter(x=>x.path?.endsWith('/sign')).length,0);
   s=await chat('Повтори платёж Гамме',s.id);assert.match(last(s).content,/отличается/);
+  s=await chat('Да',s.id,{expected:s.pending.id});
   await api('demo/failure',{enabled:true});
-  s=await chat('Да',s.id);assert.match(last(s).content,/500/);assert.ok(s.pending);
-  s=await chat('Подтверждаю',s.id);assert.equal(last(s).card.kind,'receipt');
+  assert.equal((await verify(api,s)).code,503);
+  assert.ok((await api(`sessions/${s.id}`)).pending);
+  s=await verify(api,s);assert.equal(last(s).card.kind,'receipt');
 });
 test('Payment risk compares a custom scenario on the active draft without changing what is signed',async t=>{
   const {chat,api}=await setup(t);
@@ -80,18 +97,97 @@ test('Payment risk compares a custom scenario on the active draft without changi
   assert.deepEqual(after.accounts,before.accounts);
   assert.deepEqual(after.documents,before.documents);
   assert.equal(after.audit.filter(entry=>entry.path?.endsWith('/sign')).length,0);
-  const confirmed=await chat('Да',draft.id,{expected:revision});
+  const confirmed=await verify(api,await chat('Да',draft.id,{expected:revision}));
   assert.equal(last(confirmed).card.row.amount,1250);
   assert.equal((await api('payment-risk',request)).code,409);
 });
 test('Clarify incomplete and invalid payments, preserve amount while receiving purpose',async t=>{
   const {chat}=await setup(t);
   let s=await chat('Переведи денег');assert.match(last(s).content,/сумму и получателя/);
+  assert.equal(last(s).card.kind,'paymentForm');
   s=await chat('ООО Альфа',s.id);assert.match(last(s).content,/Какую сумму/);
   s=await chat('-12 BYN',s.id);assert.match(last(s).content,/положительную/);
   s=await chat('123,45 BYN',s.id);assert.match(last(s).content,/назначение/);
   s=await chat('За услуги по договору 2026',s.id);assert.equal(s.pending.row.amount,123.45);assert.equal(s.pending.row.purpose,'За услуги по договору 2026');
-  s=await chat('Переведи 5000000 BYN Альфе',s.id);assert.match(last(s).content,/недостаточно/);assert.equal(s.pending,null);
+  s=await chat('Переведи 5000000 BYN Альфе',s.id);assert.match(last(s).content,/недостаточно/);assert.equal(s.pending.kind,'paymentForm');
+});
+test('An attached invoice pre-fills a form, and editing its draft revokes the old code',async t=>{
+  const {chat,api,server}=await setup(t);
+  const requestId=randomUUID();
+  const document=readFileSync(new URL('../public/demo-invoice.txt',import.meta.url));
+  const response=await fetch(`http://127.0.0.1:${server.address().port}/api/chat/attachment`,{
+    method:'POST',headers:{'Content-Type':'application/octet-stream',
+      'X-File-Name':encodeURIComponent('Счёт DEMO-104.txt'),'X-Request-Id':requestId},body:document,
+  });
+  assert.equal(response.status,200);
+  const form=await response.json();
+  assert.equal(form.messages[0].attachment.name,'Счёт DEMO-104.txt');
+  assert.equal(form.pending.kind,'paymentForm');
+  const fields=form.pending.fields;
+  assert.equal(fields.recipientName,'ООО ДемоФлекс');
+  assert.equal(fields.recipientUnp,'999888777');
+  assert.equal(fields.recipientBic,'TESTBY2X');
+  assert.equal(fields.amount,'1540.00');
+  assert.equal((await api('workspace')).documents.some(row=>row.status==='Черновик'),false);
+
+  const toForm=(revision,newFields)=>api('payment/form',{sessionId:form.id,revision,fields:newFields,requestId:randomUUID()});
+  const insufficient=await toForm(form.pending.id,{...fields,recipientAccount:''});
+  assert.equal(insufficient.code,400);
+  let draft=await toForm(form.pending.id,fields);
+  assert.equal(draft.code,200);
+  assert.equal(draft.pending.row.to,'BY90TEST00000000000000000000');
+  assert.equal(draft.pending.row.amount,1540);
+  assert.equal((await toForm(form.pending.id,fields)).code,409);
+
+  const old=await chat('Подтверждаю',draft.id,{expected:draft.pending.id});
+  assert.equal((await api('workspace')).accounts[0].balance,24950);
+  draft=await toForm(draft.pending.id,{...fields,amount:'1 340,50'});
+  assert.equal(draft.pending.row.amount,1340.5);
+  assert.equal((await verify(api,old)).code,409);
+  const challenge=await chat('Подтверждаю',draft.id,{expected:draft.pending.id});
+  assert.equal(last(await verify(api,challenge)).card.kind,'receipt');
+  assert.equal((await api('workspace')).accounts[0].balance,23609.5);
+});
+
+test('Invoice extraction keeps payer and recipient separate and does not guess an ambiguous or foreign total',()=>{
+  const text=`Договор № DEMO-12
+Плательщик: ООО ДемоПокупатель
+УНП: 999111222
+Исполнитель: ООО ДемоПоставщик
+УНП: 999888777
+Заказчик обязуется перечислить платёж после приёмки.
+БИК: TESTBY2X
+НДС: 20 BYN`;
+  const fields={recipientName:'ООО ДемоПоставщик',recipientUnp:'999888777',
+    recipientBic:'TESTBY2X',purpose:'Оплата по договору № DEMO-12'};
+  assert.deepEqual(extractInvoiceFields(text+'\nСумма к оплате: 1 540,00 BYN'),{...fields,amount:'1540.00'});
+  for(const total of ['Итого: 500 EUR','К оплате: -1540 BYN','К оплате: 1540 BYN\nК оплате: 1560 BYN']){
+    assert.deepEqual(extractInvoiceFields(text+'\n'+total),fields);
+  }
+  assert.deepEqual(extractInvoiceFields('УНП плательщика: 999111222\nУНП: 999111222'),{});
+});
+
+test('Expanded demo history supports paginated lookup, per-account limits, and incomplete balances',async t=>{
+  const {api}=await setup(t);
+  const client='2099000001';
+  const rich=await api('workspace',undefined,client);
+  assert.ok(rich.documents.filter(row=>row.status==='Исполнен').length>100);
+  assert.ok(new Set(rich.documents.map(row=>row.id)).size===rich.documents.length);
+  const request=(text,sessionId)=>api('chat',{text,sessionId,requestId:randomUUID()},client);
+  const result=await request('Оцени безопасный лимит до конца месяца с резервом 1000 BYN');
+  assert.equal(last(result).card.title,'Безопасный лимит расходов');
+  assert.equal(result.financialScenario.reserveMinor,100000);
+  assert.equal(result.financialScenario.endDate,'2026-12-31');
+  assert.ok(last(result).trace.some(step=>step.path.includes('offset=100')));
+  assert.ok(last(result).card.comparison.accountComparisons.some(row=>row.maximumSpend>0));
+  const updated=await request('резерв 2000 BYN',result.id);
+  const prior=last(result).card.comparison.accountComparisons;
+  const next=last(updated).card.comparison.accountComparisons;
+  assert.equal(updated.financialScenario.reserveMinor,200000);
+  assert.ok(next.every(row=>row.maximumSpend<=prior.find(old=>old.accountId===row.accountId).maximumSpend));
+  const empty=await api('chat',{text:'Оцени безопасный лимит',requestId:randomUUID()},'2099000005');
+  assert.match(last(empty).content,/не рассчитан/);
+  assert.equal(empty.pending,null);
 });
 test('Explain numeric forecast, missing data, empty search and injected outage',async t=>{
   const {chat,api}=await setup(t);
@@ -218,8 +314,8 @@ test('DeepSeek handles all chat turns without authorizing payments or seeing ban
     chat('Да, подтверждаю',draft.id,{expected:id,requestId:key}),
     chat('Да, подтверждаю',draft.id,{expected:id,requestId:key}),
   ]);
-  assert.equal(last(approved).card.kind,'receipt');
-  assert.equal(last(duplicate).card.kind,'receipt');
+   assert.deepEqual(approved.paymentVerification,duplicate.paymentVerification);
+   assert.equal(last(await verify(api,approved)).card.kind,'receipt');
   assert.equal(requests.filter(({body})=>JSON.parse(body.messages[1].content).message==='Да, подтверждаю').length,1);
   assert.equal((await api('workspace')).audit.filter(entry=>entry.path?.endsWith('/sign')).length,1);
 
@@ -375,7 +471,7 @@ test('Workspace questions leave bank payment confirmation bound to its own displ
   s=await chat('Сводка бизнеса',s.id);assert.equal(s.pending.id,payment);
   s=await chat('Да',s.id);assert.equal(s.pending.id,payment);
   assert.equal((await api('workspace')).audit.filter(x=>x.path?.endsWith('/sign')).length,0);
-  s=await chat('Да',s.id,{expected:payment});assert.equal(last(s).card.kind,'receipt');
+  s=await verify(api,await chat('Да',s.id,{expected:payment}));assert.equal(last(s).card.kind,'receipt');
 });
 
 test('Extending an existing schema keeps its rows, rejects stale proposals and updates linked views',async t=>{
@@ -459,7 +555,7 @@ test('Month-end liquidity supports a hypothetical expense, gap, spend limit and 
   s=await chat('Сколько максимум я могу потратить?',s.id);
   assert.equal(last(s).card.title,'Безопасный лимит расходов');
   s=await chat('Почему?',s.id);
-  assert.match(last(s).content,/дополнительный лимит/);
+  assert.match(last(s).content,/дополнительный лимит/i);
   assert.deepEqual(last(s).trace,[]);
 });
 
@@ -487,7 +583,7 @@ test('Payment edits invalidate the displayed revision and an analytical yes cann
 });
 
 test('Model receives only allowlisted text and cannot turn a purchase question into a payment',async t=>{
-  const {chat,api}=await setup(t);
+  const {chat,api,server}=await setup(t);
   const requests=[];
   const modelStub=createServer(async (req,res)=>{
     const chunks=[];
@@ -518,4 +614,17 @@ test('Model receives only allowlisted text and cannot turn a purchase question i
   assert.doesNotMatch(remoteInput.message,/ИвановТест|contract|XZ912|12000/u);
   assert.match(remoteInput.message,/UNKNOWN/u);
   assert.equal((await api('workspace')).audit.some(entry=>entry.method==='POST'&&entry.kind==='bank.request'),false);
+
+  const marker='PRIVATE_INVOICE_TEST_MARKER';
+  const response=await fetch(`http://127.0.0.1:${server.address().port}/api/chat/attachment`,{
+    method:'POST',headers:{'Content-Type':'application/octet-stream',
+      'X-File-Name':`${marker}.txt`,'X-Request-Id':randomUUID()},body:`Назначение платежа: ${marker}`,
+  });
+  assert.equal(response.status,200);
+  const attached=await response.json();
+  assert.equal(attached.pending.fields.purpose,marker);
+  assert.equal(requests.length,1);
+  await chat('Почему?',attached.id);
+  assert.equal(requests.length,2);
+  assert.doesNotMatch(JSON.stringify(requests[1]),new RegExp(marker));
 });

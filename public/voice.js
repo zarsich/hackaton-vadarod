@@ -12,19 +12,19 @@ const errorMessages = {
   network: 'Локальное распознавание не выполнено. Облачный режим не используется; попробуйте ещё раз или продолжите текстом.',
 };
 
-export function bindVoice({ button, input, status, hint, onInput }) {
+export function bindVoice({ button, input, status, hint, onInput, formatTranscript, label: idleLabel = 'Голосовой ввод',
+  setup = document.getElementById('voice-setup') }) {
   const Recognition = globalThis.SpeechRecognition ?? globalThis.webkitSpeechRecognition;
-  const setup = document.getElementById('voice-setup');
   let active = null;
   let preparing = null;
   let setupState = '';
 
   function show(message = '') {
     const listening = active?.phase === 'listening';
-    const label = active ? listening ? 'Остановить запись' : 'Отменить голосовой ввод' : 'Голосовой ввод';
+    const label = active ? listening ? 'Остановить запись' : 'Отменить голосовой ввод' : idleLabel;
     status.textContent = message;
     status.hidden = !message;
-    hint.hidden = Boolean(message);
+    if (hint) hint.hidden = Boolean(message);
     button.innerHTML = icon(active ? 'stop' : 'mic', 19);
     button.setAttribute('aria-label', label);
     button.setAttribute('aria-pressed', String(Boolean(active)));
@@ -190,7 +190,9 @@ export function bindVoice({ button, input, status, hint, onInput }) {
       if (!transcript) return;
       session.transcript = transcript;
       const separator = session.prefix && !/\s$/.test(session.prefix) ? ' ' : '';
-      const value = `${session.prefix}${separator}${transcript}`;
+      const value = formatTranscript ? formatTranscript(transcript) : `${session.prefix}${separator}${transcript}`;
+      session.unmatched=Boolean(formatTranscript&&!value);
+      if(session.unmatched)return;
       input.value = input.maxLength >= 0 ? value.slice(0, input.maxLength) : value;
       onInput();
     };
@@ -202,9 +204,9 @@ export function bindVoice({ button, input, status, hint, onInput }) {
     };
     recognition.onend = () => {
       if (active !== session) return;
-      finish(session, session.transcript ?
-        'Текст добавлен. Проверьте и отредактируйте его перед отправкой.' :
-        'Речь не распознана. Попробуйте ещё раз или введите запрос текстом.');
+      if(!session.transcript)finish(session,'Речь не распознана. Попробуйте ещё раз или введите запрос текстом.');
+      else if(session.unmatched)finish(session,'Не удалось заполнить поле. Попробуйте ещё раз или введите значение вручную.');
+      else finish(session,formatTranscript?'Поле заполнено. Проверьте значение.':'Текст добавлен. Проверьте и отредактируйте его перед отправкой.');
     };
 
     session.phase = 'starting';
