@@ -11,3 +11,7 @@ test
 *.docx
 *.pdf
 *.rar
+
+# Local build and test outputs
+saldo/
+support/

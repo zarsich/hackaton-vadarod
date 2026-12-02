@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { makeServer } from '../server.mjs';
+import { makeServer } from '../support/http-fixture.mjs';
 import { asOf } from '../bank.mjs';
 import { parseDateRange } from '../src/chat-dates.mjs';
 import { validatePlan } from '../src/plan.mjs';

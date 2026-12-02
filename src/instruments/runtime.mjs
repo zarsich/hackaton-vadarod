@@ -8,18 +8,6 @@ import {availableSlot,clockDay,credentials,moveBooking,readResource} from './pro
 const ttl=10*60*1000;
 const fingerprint=r=>createHash('sha256').update(JSON.stringify(r)).digest('hex');
 const validTime=s=>typeof s==='string'&&/^\d{4}-\d\d-\d\dT\d\d:\d\d$/.test(s)&&new Date(s+'Z').toJSON()?.slice(0,16)===s;
-export function browserOwner(req,res){
-  const found=/(?:^|;\s*)saldo_instruments=([a-f0-9-]{36})(?:;|$)/.exec(req.headers.cookie||'');
-  if(found)return found[1];
-  const id=randomUUID();
-  res.setHeader('Set-Cookie','saldo_instruments='+id+'; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000'+(req.socket.encrypted?'; Secure':''));
-  return id;
-}
-export function localAccess(req){
-  return ['127.0.0.1','::1','::ffff:127.0.0.1'].includes(req.socket.remoteAddress)&&
-    /^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i.test(req.headers.host||'');
-}
-
 export function instrumentRuntime(db){
   db.exec('CREATE TABLE IF NOT EXISTS instruments(owner TEXT,kind TEXT,id TEXT,body TEXT NOT NULL,PRIMARY KEY(owner,kind,id))');
   const get=db.prepare('SELECT body FROM instruments WHERE owner=? AND kind=? AND id=?');

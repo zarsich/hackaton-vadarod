@@ -5,7 +5,7 @@ import {mkdtempSync,readFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {createServer} from 'node:http';
-import {makeServer} from '../server.mjs';
+import {makeServer} from '../support/http-fixture.mjs';
 import {extractInvoiceFields} from '../src/invoice-fields.mjs';
 
 // Do not inherit model settings from a configured Saldo instance.

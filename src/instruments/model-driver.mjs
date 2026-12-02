@@ -1,3 +1,4 @@
+import {ollamaURL} from './ollama.mjs';
 import {modelStatus} from '../chat-model.mjs';
 
 // The cloud designer can see public UI concepts and opaque schema handles only.
@@ -34,7 +35,7 @@ export function privateDesignInput(contract,task){
 }
 export async function designCompletion({model,local,messages,schema,maxTokens}){
   if(local){
-    const res=await fetch('http://127.0.0.1:11434/api/chat',{method:'POST',redirect:'error',signal:AbortSignal.timeout(45000),
+    const res=await fetch(ollamaURL('/api/chat'),{method:'POST',redirect:'error',signal:AbortSignal.timeout(45000),
       headers:{'Content-Type':'application/json'},body:JSON.stringify({model,stream:false,format:schema,keep_alive:'15m',options:{temperature:0,num_predict:maxTokens},messages})});
     if(!res.ok)throw Error('Local model unavailable');
     return JSON.parse((await res.json()).message.content);

@@ -1,3 +1,4 @@
+import {ollamaURL} from './ollama.mjs';
 import {requireThat} from '../../bank.mjs';
 import {modelStatus} from '../chat-model.mjs';
 import {designCompletion,privateDesignInput} from './model-driver.mjs';
@@ -97,7 +98,7 @@ export async function activeModel(){
   if(Date.now()-detectedAt<30000)return detectedModel;
   detectedAt=Date.now();
   try{
-    const r=await fetch('http://127.0.0.1:11434/api/tags',{redirect:'error',signal:AbortSignal.timeout(600)});
+    const r=await fetch(ollamaURL('/api/tags'),{redirect:'error',signal:AbortSignal.timeout(600)});
     const models=r.ok?(await r.json()).models??[]:[];
     detectedModel=models.find(m=>/^(qwen2\.5|qwen3|llama3\.2):/i.test(m.name))?.name??null;
   }catch{detectedModel=null;}

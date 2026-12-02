@@ -5,7 +5,7 @@ import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {DatabaseSync} from 'node:sqlite';
 import {randomUUID} from 'node:crypto';
-import {makeServer} from '../server.mjs';
+import {makeServer} from '../support/http-fixture.mjs';
 import {openAPIContract,providers} from '../src/instruments/contracts.mjs';
 import {validatePlan,localPlan} from '../src/instruments/planner.mjs';
 import {clockDay} from '../src/instruments/providers.mjs';
