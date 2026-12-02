@@ -18,7 +18,7 @@ const titleNames={home:'Ассистент',chat:'Ассистент',views:'П�
 let ws,session=null,page='home',activeView='',busy=false,client=localStorage.getItem('saldo-client')||'2000000020',filter='',draftInput='',failedSend=null;
 let outgoing=null,workspaceRefresh=null;
 let manualSelection=null,rowSubmission=null,manualPending=false;
-let menuOpen=false,lastFocus=null,menuReturnFocus=null;
+let menuOpen=false,lastFocus=null,menuReturnFocus=null,menuFocusAfterRoute=false;
 let voice=null;
 let fieldVoices=[];
 const analysisPrompts=['Сводка бизнеса','Дневной прогноз на неделю','Покажи регулярные платежи','Сравни сценарии','Покажи анализ расходов','Оцени безопасный лимит до конца месяца'];
@@ -38,7 +38,7 @@ function toast(text){const t=$('#toast');t.textContent=text;t.classList.add('sho
 function modal(title,body){if(!$('#modal').open)lastFocus=document.activeElement;$('#modal').innerHTML=`<div class="modalHead"><h2 id="modalHeading">${e(title)}</h2>${iconBtn('close','Закрыть','x')}</div>${body}`;if(!$('#modal').open)$('#modal').showModal();}
 function closeModal(){if($('#modal').open)$('#modal').close();}
 $('#modal').addEventListener('close',()=>lastFocus?.isConnected&&lastFocus.focus());
-function switchMenu(open){
+function switchMenu(open,{focus=true}={}){
   const changed=menuOpen!==open;
   menuOpen=open;
   document.body.classList.toggle('nav-open',open);
@@ -58,11 +58,13 @@ function switchMenu(open){
     const fromMenu=document.querySelector('#sidebar')?.contains(active)||active===document.querySelector('#shade');
     const target=menuReturnFocus?.isConnected?menuReturnFocus:toggle;
     menuReturnFocus=null;
-    if(fromMenu)target?.focus({preventScroll:true});
+    if(focus&&fromMenu)target?.focus({preventScroll:true});
   }
 }
 function nav(next,value=''){
-  closeModal();switchMenu(false);filter='';manualSelection=null;
+  const fromMenu=menuOpen;
+  closeModal();switchMenu(false,{focus:!fromMenu});filter='';manualSelection=null;
+  if(fromMenu)menuFocusAfterRoute=true;
   const route=next==='home'?'':next+(value?'/'+encodeURIComponent(value):'');
   if(location.hash.slice(1)===route)loadRoute();else location.hash=route;
 }
@@ -81,6 +83,10 @@ async function loadRoute(){
     activeView=page==='view'?decodeURIComponent(value||''):'';
     if(page==='view'&&!allViews().some(v=>v.id===activeView)){nav('views');return;}
     draftInput=drafts.get(draftKey())||'';filter='';render();$('#content').scrollTop=0;window.scrollTo(0,0);
+    if(menuFocusAfterRoute){
+      menuFocusAfterRoute=false;
+      requestAnimationFrame(()=>document.querySelector('#topContext [data-action="menu"]')?.focus({preventScroll:true}));
+    }
     if(page==='chat')scrollChat();
   }catch(err){if(version===routeVersion){toast(err.message);nav('home');}}
 }
@@ -354,7 +360,7 @@ function syncViewport(){
  const editing=document.activeElement?.matches('input,textarea');
  document.body.classList.toggle('keyboard-open',!!editing && window.innerHeight-viewport.height>90);
 }
-phoneLayout.addEventListener('change',()=>{placeComposer();syncViewport();if(page==='chat')scrollChat();});
+phoneLayout.addEventListener('change',()=>{if(phoneLayout.matches)switchMenu(false);placeComposer();syncViewport();if(page==='chat')scrollChat();});
 window.visualViewport?.addEventListener('resize',syncViewport);
 window.visualViewport?.addEventListener('scroll',syncViewport);
 document.addEventListener('focusin',syncViewport);
@@ -590,7 +596,7 @@ async function action(a,v,el){
  if(a==='more'){modal('Рабочее пространство','<div class="choices">'+button('company',cleanName(ws.client.name),'building','choice')+button('integrations','Интеграции','plug','choice')+button('audit','Журнал действий','clock','choice')+button('demo','Демо-среда','shield','choice')+'</div>');return;}
  if(['home','chat','views','view','integrations','audit','sessions'].includes(a)){nav(a,v);return;}
  if(a==='new'){nav('home');requestAnimationFrame(()=>$('#ask')?.focus());}
- if(a==='menu')switchMenu(true);
+ if(a==='menu')switchMenu(!menuOpen);
  if(a==='closeMenu')switchMenu(false);
   if(a==='close')closeModal();
   if(a==='attach')$('#attachmentFile')?.click();
@@ -725,7 +731,7 @@ document.addEventListener('submit',async ev=>{
 });
 document.addEventListener('keydown',ev=>{
  if(ev.target.id==='ask' && ev.key==='Enter'&&!ev.shiftKey&&!ev.isComposing && matchMedia('(pointer:fine)').matches){ev.preventDefault();$('#composer').requestSubmit();}
- if(ev.key==='Escape')switchMenu(false);
+ if(ev.key==='Escape'&&!$('#modal').open)switchMenu(false);
 });
 function saveDraft(text){
  draftInput=text;drafts.set(draftKey(),text);resizeComposer();
