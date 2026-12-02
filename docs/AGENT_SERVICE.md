@@ -55,6 +55,7 @@
 | Продолжить диалог | `POST /v1/chat` с `sessionId`, `text`, `requestId` |
 | Прочитать свой диалог | `GET /v1/sessions/{id}` |
 | Отправить вложение | `POST /v1/chat/attachment`, octet-stream, заголовки X-File-Name (URL-encoded), X-Request-Id и опциональный X-Session-Id |
+| Выбрать лист или сохранить импорт | `POST /v1/chat/dataset` с `sessionId`, `draftId`, `requestId`, `action` (`selectSheet` с `sheetId` или `confirm`) |
 | Проверить реквизиты формы | `POST /v1/payment/form` с sessionId, revision, fields, requestId |
 | Подтвердить показанный черновик | `POST /v1/chat` с sessionId, text «Да», expected (ID черновика), requestId. Получите paymentVerification, затем `POST /v1/payment/verify` с sessionId, revision, code, requestId |
 | Прочитать банковский mock | `GET /v1/bank/clients/{id}`, `.../documents`, `/v1/bank/accounts/{account}/balance` |
@@ -62,3 +63,5 @@
 | Проверка сервиса | `GET /healthz`; с сервисной авторизацией — `GET /v1/ready` |
 
 При повторной доставке операции используйте исходный requestId. Одобрение и проверка демо-кода выполняются на агенте для конкретной ревизии. Для реального банка потребуется его способ авторизации и подписания.
+
+CSV/XLSX через `/v1/chat/attachment` открывает предпросмотр набора данных (`datasetPreview`) в сессии, а не форму платежа. Намерение пользователя передаётся обычным сообщением в `/v1/chat`. Клиент показывает предпросмотр, предлагает выбрать лист при необходимости и может отправить `confirm` только с актуальным `id` карточки в качестве `draftId`, если `ready: true`. `datasetImported.id` — ID сохранённого представления в `/v1/workspace`. Черновик видит его автор, сохранённое представление доступно компании. Данные не покидают сервис агента через модельный API.

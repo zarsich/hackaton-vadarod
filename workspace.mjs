@@ -4,13 +4,18 @@ import {configuredSource} from './src/business-connectors.mjs';
 import {catalog,templates,demoSource,materialize,validateCells,layoutFor,ensureNewTitle} from './src/business-sources.mjs';
 import {applyViewOperation,prepareViewOperation,queryWorkspace} from './src/workspace-view-operations.mjs';
 export const newState=()=>({sessions:[],views:[],documents:[],audit:[],nextDoc:21000000,failNext:false});
+export function publicWorkspaceView(view){
+  if(view?.source!=='dataset')return view;
+  const {owner,datasetOwner,importedBy,...publicView}=view;
+  return publicView;
+}
 export function snapshot(client,state,clients=fixtures,sourceScope=client.profile.id){
   const profile=client.profile;
   const documents=[...client.documents,...state.documents].filter(d=>d.attributes.length).map(unpack).sort((a,b)=>b.date.localeCompare(a.date)||b.id-a.id);
   return {client:profile,companies:Object.values(clients).map(x=>({id:x.profile.id,name:x.profile.name})),
     accounts:profile.accounts.map(account=>({account,balance:accountBalance(client,state,account)})),
     documents,parties:client.counterparties,sessions:state.sessions.map(({id,title,messages})=>({id,title,count:messages.length})),
-    views:state.views.map(v=>materialize(state,v)),deletedViewIds:state.deletedViewIds??[],
+    views:state.views.map(v=>publicWorkspaceView(materialize(state,v))),deletedViewIds:state.deletedViewIds??[],
     sources:catalog.map(s=>({...s,configured:configuredSource(s.id,sourceScope)})),templates,audit:state.audit.slice(-180).reverse(),failNext:state.failNext};
 }
 const safeText=(s,max=150)=>typeof s==='string' && s.trim().length>0 && s.length<=max;

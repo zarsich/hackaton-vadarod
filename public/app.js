@@ -6,6 +6,7 @@ import {renderComparison} from './finance-comparison.js';
 import {financeText} from './finance-format.js';
 import {createSubmission,displayCell,workspaceCsv} from './workspace-cells.js';
 import {evidenceLines,paymentForm,paymentTranscript} from './payment-ui.js';
+import {attachmentError,calendarDay,datasetImportedCard,datasetPreviewCard,isDatasetFile} from './dataset-import.js';
 const $=q=>document.querySelector(q);
 const e=v=>String(v??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const money=v=>new Intl.NumberFormat('ru-RU',{minimumFractionDigits:2,maximumFractionDigits:2}).format(v);
@@ -27,6 +28,7 @@ const phoneLayout=matchMedia('(max-width:800px), (pointer:coarse) and (max-width
 const drafts=new Map();
 const viewThreads=new Map();
 const attachmentDrafts=new Map();
+const datasetRequests=new Map();
 const paymentRequests=new WeakMap();
 let lastChat='',routeVersion=0;
 const draftKey=()=>client+'/'+(page==='chat'?session?.id:'new');
@@ -116,7 +118,7 @@ function allViews(){
   return [{id:'accounts',title:'Счета и остатки',icon:'wallet',tone:'rose',sub:'Доступные средства по счетам'},
     {id:'documents',title:'Операции',icon:'activity',tone:'mint',sub:'История платёжных документов'},
     {id:'parties',title:'Контрагенты',icon:'users',tone:'peach',sub:'Справочник получателей'},
-    ...ws.views.map(v=>({...v,icon:ws.templates.find(t=>t.key===v.template)?.icon??(v.source==='custom'?'grid':v.source==='linked'?'layers':'plug'),tone:'blue',sub:v.columns.join(' · ')})),
+    ...ws.views.map(v=>({...v,icon:ws.templates.find(t=>t.key===v.template)?.icon??(['custom','dataset'].includes(v.source)?'grid':v.source==='linked'?'layers':'plug'),tone:'blue',sub:v.columns.join(' · ')})),
     ...(ws.screens??[]).map(v=>({id:v.id,title:v.title,generated:true,icon:'layers',tone:'mint',sub:v.providerName+(v.mode==='demo'?' · демо':' · API')}))];
 }
 function sidebar(){
@@ -136,18 +138,20 @@ function top(){
 }
 function composer(home=false){
   const failed=!busy&&failedSend?.sessionId===(page==='chat'?session?.id:null);
-  const file=attachmentDrafts.get(draftKey())?.file;
+  const attachment=attachmentDrafts.get(draftKey());
+  const file=attachment?.file,dataset=isDatasetFile(file);
   return `<form class="composer ${home?'homeComposer':''}" id="composer">
     <label class="sr" for="ask">Сообщение ассистенту</label><textarea rows="2" maxlength="2000" id="ask" placeholder="Спросите о финансах или поручите задачу…" ${busy?'readonly':''}>${e(draftInput)}</textarea>
-    ${file?`<div class="attachmentChip">${I('doc',17)}<span>${e(file.name)}</span>${iconBtn('removeAttachment','Убрать документ','x')}</div>
-      <p class="formNote">${session?.pending?'Документ заменит текущую форму или черновик.':'Текст сообщения останется в черновике.'}</p>`:''}
+    ${file?`<div class="attachmentChip">${I('doc',17)}<span>${e(file.name)}</span>${iconBtn('removeAttachment','Убрать файл','x')}</div>
+      <p class="formNote">${dataset?'Инструкция будет отправлена после загрузки таблицы.':session?.pending?'Документ заменит текущую форму или черновик.':'Текст сообщения останется в черновике.'}</p>
+      <p class="formIssue" id="attachmentStatus" role="${attachment.error?'alert':'status'}" aria-live="polite">${e(attachment.error||'')}</p>`:''}
     <div class="composeFoot"><button type="button" class="scope" data-action="context">${I('bank',16)} Бизнес-банк ${I('down',13)}</button>
       <div class="sendGroup"><span id="composeHint">Enter для отправки</span>
-        <label class="sr" for="attachmentFile">Документ PDF, DOCX или TXT</label>
-        <input id="attachmentFile" type="file" class="sr" tabindex="-1" accept=".pdf,.docx,.txt">
-        <button id="attachButton" class="iconBtn" type="button" data-action="attach" aria-label="Прикрепить документ" title="PDF, DOCX или TXT до 5 МБ" ${busy?'disabled':''}>${I('attach',19)}</button>
+        <label class="sr" for="attachmentFile">Документ PDF, DOCX, TXT или таблица CSV, XLSX</label>
+        <input id="attachmentFile" type="file" class="sr" tabindex="-1" accept=".pdf,.docx,.txt,.csv,.xlsx">
+        <button id="attachButton" class="iconBtn" type="button" data-action="attach" aria-label="Прикрепить документ или таблицу" title="PDF, DOCX, TXT, CSV или XLSX до 5 МБ" ${busy?'disabled':''}>${I('attach',19)}</button>
         <button id="voiceButton" class="iconBtn" type="button" aria-label="Голосовой ввод" aria-pressed="false" ${busy?'disabled':''}>${I('mic',19)}</button>
-        <button class="send" type="submit" aria-label="${file?'Отправить документ':'Отправить сообщение'}" ${busy?'disabled':''}>${I('send',20)}</button></div>
+        <button class="send" type="submit" aria-label="${file?dataset?'Загрузить таблицу':'Отправить документ':'Отправить сообщение'}" ${busy?'disabled':''}>${I('send',20)}</button></div>
     </div>${failed?`<p class="formNote" role="status">${e(failedSend.error)} ${button('retryChat','Повторить отправку','','textBtn')}</p>`:''}
     <p class="voiceStatus" id="voiceStatus" role="status" hidden></p><button class="textBtn" id="voice-setup" type="button" hidden>Подготовить локальный русский пакет</button>
   </form>`;
@@ -205,8 +209,17 @@ function riskSummary(risk,row,pending){
   <p>Оценка на 30 дней. Будущие поступления и обязательства не подтверждены. Варианты не меняют черновик.</p>
   </section>`;
 }
+function latestDatasetPreview(){
+  const messages=session?.messages??[];
+  const previewIndex=messages.findLastIndex(m=>m.role==='assistant'&&m.card?.kind==='datasetPreview');
+  if(previewIndex<0)return null;
+  const terminalIndex=messages.findLastIndex(m=>m.role==='assistant'&&['datasetImported','datasetCancelled'].includes(m.card?.kind));
+  return terminalIndex>previewIndex?null:messages[previewIndex].card;
+}
 function card(c){
  if(!c)return '';
+ if(c.kind==='datasetPreview')return datasetPreviewCard(c,{escape:e,button,badge,table,active:latestDatasetPreview()===c,busy});
+ if(c.kind==='datasetImported')return ws.deletedViewIds?.includes(c.id)?'<small class="muted">Представление недоступно</small>':datasetImportedCard(c,{escape:e,button,badge});
  if(c.kind==='installedInstrument'&&!ws.screens?.some(v=>v.id===c.id))return '<small class="muted">Представление недоступно</small>';
  if(c.kind==='installedInstrument')return `<div class="result"><div class="resultTitle">${badge('layers','mint')}<b>${e(c.title)}</b></div><p>${e(c.planner)} · ${c.mode==='demo'?'Демо API':'Подключённый API'} · версия ${e(c.revision)}</p>${button('view','Открыть представление','grid','primary',c.id)}<details><summary>Как создано представление</summary>${c.steps.map(s=>'<p>'+e(s)+'</p>').join('')}</details></div>`;
  if(c.kind==='awaitViewBrief')return '';
@@ -278,12 +291,13 @@ function chat(){
  return `<div class="chatWrap"><div class="sectionHead"><h2>${e(session?.title??'Новый чат')}</h2>${iconBtn('new','Новый чат','plus')}</div><div class="messages" role="log">${list}${transient}</div><div class="chatCompose composerSlot">${composer()}</div></div>`;
 }
 function pageTitle(name,desc,action=''){return `<div class="pageTitle"><div><h1>${e(name)}</h1><p>${e(desc)}</p></div>${action}</div>`;}
+const manageableView=view=>['linked','custom','dataset'].includes(view.source);
 function viewList(){
  const entries=allViews(),built=entries.slice(0,3),custom=entries.slice(3).filter(v=>!v.hiddenFromViews);
  const tiles=(vs,saved=false)=>`<div class="viewCards">${vs.map(v=>{
    const open=`<button class="viewCardOpen" data-action="${e(v.action??'view')}" data-value="${e(v.id)}">${badge(v.icon,v.tone)}<span class="viewCardCopy"><strong>${e(v.title)}</strong><small>${e(v.sourceTitle?'Выборка · '+v.sourceTitle:v.sub)}</small></span></button>`;
    if(!saved)return '<div class="viewCard">'+open+'</div>';
-   const local=['linked','custom'].includes(v.source);
+   const local=manageableView(v);
    const action=v.generated?'toolDeleteView':local?'removeView':'hideSourceView';
    const label=(v.generated||local?'Удалить':'Убрать из списка')+' «'+v.title+'»';
    return '<div class="viewCard">'+open+iconBtn(action,label,'trash',v.id)+'</div>';
@@ -305,22 +319,22 @@ function table(headers,rows,empty='Записей пока нет'){
 }
 function detailView(){
  const v=allViews().find(x=>x.id===activeView);
- const manageable=['custom','linked'].includes(v.source);
- const management=manageable?button('renameView','Переименовать','edit','btn',v.id)+button('removeView','Удалить','trash','btn',v.id):'';
+ const management=manageableView(v)?button('renameView','Переименовать','edit','btn',v.id)+button('removeView','Удалить','trash','btn',v.id):'';
  return button('views','Все представления','grid','textBtn backLink')+pageTitle(v.title,v.sub,v.rows&&!v.readOnly?button('addRow','Добавить запись','plus','primary'):'')+
    (v.rows?`<div class="viewTools">${button('analyze','Спросить о данных','sparkle','btn','Покажи таблицу «'+v.title+'»')}${button('chooseFilter','Выборка','options','btn',v.id)}${v.source==='linked'?button('editFilters','Изменить фильтры','edit','btn',v.id):''}${v.source==='custom'?button('extendView','Добавить поле','plus','btn',v.id):''}${management}${button('exportView','Скачать CSV','doc','btn',v.id)}${manualSelection?.id===v.id?button('saveManual','Сохранить выборку','plus','btn',v.id)+button('clearManual','Сбросить выборку','','btn'):''}${v.updatedAt?'<small>'+e((({demo:'Демо',file:'Файл',api:'API'})[v.origin]||'Реестр')+' · '+new Date(v.updatedAt).toLocaleString('ru-RU'))+'</small>':''}</div>`:'')+
    `<label class="searchBox">${I('search',17)}<input type="search" id="filter" value="${e(filter)}" aria-label="Поиск по таблице" placeholder="Поиск по таблице"></label><div id="records">${viewRecords(v)}</div>`;
 }
 function groupedRecords(v){
  const index=v.columns.indexOf(v.layout.column), groups=new Map();
+ const agenda=v.layout.type==='agenda';
  for(const r of v.rows){
    if(!r.cells.some(x=>String(x??'').toLowerCase().includes(filter.trim().toLowerCase())))continue;
-   const key=displayCell(r.cells[index]);
+   const original=displayCell(r.cells[index]);
+   const key=(agenda&&calendarDay(original))||original;
    if(!groups.has(key))groups.set(key,[]);
    groups.get(key).push(r);
  }
  if(!groups.size)return '<p class="emptyTable">'+(filter?'По вашему запросу ничего не найдено':'Записей пока нет')+'</p>';
- const agenda=v.layout.type==='agenda';
  return `<div class="recordGroups ${agenda?'agenda':'board'}">${[...groups.keys()].sort((a,b)=>a.localeCompare(b,'ru')).map(k=>
    `<section class="recordGroup"><header><h2>${e(agenda&&/^\d{4}-\d{2}-\d{2}$/.test(k)?date(k):k)}</h2><span>${groups.get(k).length}</span></header>
    ${groups.get(k).map(r=>`<article><b>${e(displayCell(r.cells[0]))}</b><dl>${v.columns.map((c,i)=>i===0||i===index?'':detailRow(c,displayCell(r.cells[i]))).join('')}</dl>
@@ -454,6 +468,7 @@ function scrollChat(){requestAnimationFrame(()=>{
 function setChatBusy(value){
   busy=value;
   document.body.classList.toggle('sending',value);
+  const input=$('#ask');if(input)input.readOnly=value;
   for(const button of document.querySelectorAll('.send,#voiceButton,#attachButton,[data-field-mic]'))button.disabled=value;
   if(!value)$('.thinking')?.remove();
 }
@@ -522,25 +537,102 @@ async function sendAttachment(){
   const key=draftKey();
   const queued=attachmentDrafts.get(key);
   if(!queued||busy)return;
-  const {file,id}=queued;
+  const {file,id}=queued,dataset=isDatasetFile(file);
   const sessionId=page==='chat'?session.id:null;
+  const instruction=$('#ask')?.value??draftInput;
+  const company=client,route=routeVersion;
+  let followUp='';
+  saveDraft(instruction);queued.error='';
+  const status=$('#attachmentStatus');if(status){status.textContent=dataset?'Загружаем таблицу…':'Читаем документ…';status.setAttribute('role','status');}
   setChatBusy(true);voice?.cancel();fieldVoices.forEach(controller=>controller.cancel());
   try{
     const response=await fetch('/api/chat/attachment',{method:'POST',headers:{
-      'X-Client-Id':client,'Content-Type':'application/octet-stream','X-Request-Id':id,
+      'X-Client-Id':company,'Content-Type':'application/octet-stream','X-Request-Id':id,
       'X-File-Name':encodeURIComponent(file.name),...(sessionId&&{'X-Session-Id':sessionId}),
-    },body:file});
+    },body:file,signal:AbortSignal.timeout(150000)});
     const next=await response.json();
-    if(!response.ok)throw Error(next.error||'Не удалось прочитать документ.');
-    await reload();
-    attachmentDrafts.delete(key);
-    if(!sessionId&&drafts.has(key)){
-      drafts.set(client+'/'+next.id,drafts.get(key));
-      drafts.delete(key);
+    if(!response.ok)throw Error(next.error||`Не удалось прочитать ${dataset?'таблицу':'документ'}.`);
+    if(!dataset){
+      await reload();
+      attachmentDrafts.delete(key);
+      if(!sessionId&&drafts.has(key)){
+        drafts.set(client+'/'+next.id,drafts.get(key));
+        drafts.delete(key);
+      }
+      showChat(next);
+      return;
     }
-    showChat(next);
-  }catch(error){toast(error.message);}
-  finally{setChatBusy(false);}
+    if(client!==company)return;
+    attachmentDrafts.delete(key);
+    drafts.set(company+'/'+next.id,instruction);
+    if(!sessionId)drafts.delete(key);
+    ws.sessions=[{id:next.id,title:next.title,count:next.messages.length},...ws.sessions.filter(item=>item.id!==next.id)];
+    if(route!==routeVersion){toast('Таблица загружена. Инструкция сохранена в черновике чата.');return;}
+    failedSend=null;
+    setChatBusy(false);showChat(next);
+    if(instruction.trim())followUp=instruction;
+  }catch(error){
+    queued.error=error.message||'Не удалось загрузить файл.';
+    if(client===company&&route===routeVersion){
+      const output=$('#attachmentStatus');
+      if(output){output.textContent=queued.error;output.setAttribute('role','alert');}
+      else toast(queued.error);
+    }
+  }finally{setChatBusy(false);}
+  if(followUp)await send(followUp);
+}
+function refreshDatasetWorkspace(company){
+  const refresh=api('workspace').then(data=>{
+    if(client===company&&workspaceRefresh===refresh){ws={...data,screens:ws.screens};sidebar();}
+  }).catch(()=>{}).finally(()=>{if(workspaceRefresh===refresh)workspaceRefresh=null;});
+  workspaceRefresh=refresh;
+  return refresh;
+}
+async function datasetAction(operation,draftId,root,sheetId){
+  if(busy)return;
+  const status=root?.querySelector('[data-dataset-status]');
+  const fail=error=>{
+    const message=error.message||'Не удалось обработать таблицу.';
+    if(status&&root.isConnected){status.textContent=message;status.setAttribute('role','alert');}
+    else toast(message);
+  };
+  const preview=latestDatasetPreview();
+  if(page!=='chat'||!session?.id||!preview||String(preview.id)!==String(draftId)){
+    fail(Error('Этот предпросмотр больше не активен. Обновите чат.'));return;
+  }
+  if(operation==='confirm'&&preview.ready!==true){fail(Error('Сначала завершите настройку и выберите данные для импорта.'));return;}
+  const selectedSheet=operation==='selectSheet'?String(sheetId??''):preview.sheetId??'';
+  if(operation==='selectSheet'&&!preview.sheets.some(sheet=>sheet.id===selectedSheet)){
+    fail(Error('Выберите лист из списка.'));return;
+  }
+  const sessionId=session.id,company=client,route=routeVersion;
+  const requestKey=JSON.stringify([company,sessionId,draftId,operation,selectedSheet]);
+  const requestId=datasetRequests.get(requestKey)??uuid();
+  datasetRequests.set(requestKey,requestId);
+  if(datasetRequests.size>128)datasetRequests.delete(datasetRequests.keys().next().value);
+  if(status){status.textContent=operation==='confirm'?'Создаём представление…':'Загружаем выбранный лист…';status.setAttribute('role','status');}
+  root.setAttribute('aria-busy','true');
+  for(const control of root.querySelectorAll('button,select'))control.disabled=true;
+  setChatBusy(true);voice?.cancel();fieldVoices.forEach(controller=>controller.cancel());
+  try{
+    const next=await api('chat/dataset',{sessionId,draftId,requestId,action:operation,
+      ...(operation==='selectSheet'?{sheetId:selectedSheet}:{})},AbortSignal.timeout(150000));
+    datasetRequests.delete(requestKey);
+    if(operation==='confirm'&&client===company)refreshDatasetWorkspace(company);
+    if(route===routeVersion&&client===company&&session?.id===sessionId){
+      ws.sessions=[{id:next.id,title:next.title,count:next.messages.length},...ws.sessions.filter(item=>item.id!==next.id)];
+      setChatBusy(false);showChat(next);
+    }
+  }catch(error){if(client===company&&route===routeVersion)fail(error);}
+  finally{
+    if(root.isConnected){
+      root.removeAttribute('aria-busy');
+      for(const control of root.querySelectorAll('button,select'))control.disabled=false;
+      const confirm=root.querySelector('[data-action="datasetConfirm"]');
+      if(confirm)confirm.disabled=root.dataset.ready!=='true';
+    }
+    setChatBusy(false);
+  }
 }
 async function submitPayment(form,data,verify){
   if(busy)return;
@@ -619,6 +711,18 @@ async function refreshManual(){
 async function action(a,v,el){
  if(busy)return;
  if(a.startsWith('tool')){await toolsUI.act(a,v,el);return;}
+ if(a==='datasetConfirm'){await datasetAction('confirm',v,el.closest('.datasetResult'));return;}
+ if(a==='openDataset'){
+   const company=client,route=routeVersion;
+   if(workspaceRefresh)await workspaceRefresh;
+   if(client!==company||route!==routeVersion)return;
+   if(!ws.views.some(view=>view.id===v))await refreshDatasetWorkspace(company);
+   if(client===company&&route===routeVersion){
+     if(ws.views.some(view=>view.id===v))nav('view',v);
+     else toast('Представление недоступно. Обновите рабочее пространство.');
+   }
+   return;
+ }
  if(a==='retryChat'&&failedSend){await send(failedSend.text,failedSend.expected);return;}
  if(a==='prefill'&&$('#ask')){saveDraft(v);$('#ask').value=v;$('#ask').focus();resizeComposer();return;}
  if(a==='assistantTab'){nav(lastChat?'chat':'home',lastChat);return;}
@@ -722,6 +826,9 @@ document.addEventListener('submit',async ev=>{
  ev.preventDefault();const f=ev.target,data=new FormData(f);
  try{
     if(['instrumentPlan','instrumentKey','instrumentMove','instrumentInstruction'].includes(f.id)){await toolsUI.submit(f,data);return;}
+    if(f.matches('.datasetSheetForm')){
+      await datasetAction('selectSheet',f.dataset.draftId,f.closest('.datasetResult'),data.get('sheetId'));return;
+    }
      if(f.id==='composer'){
        if(attachmentDrafts.has(draftKey()))await sendAttachment();
        else await send($('#ask').value);
@@ -783,11 +890,12 @@ document.addEventListener('change',ev=>{
   if(ev.target.id==='attachmentFile'){
     const file=ev.target.files[0];
     if(!file||busy)return;
-    if(!/\.(pdf|docx|txt)$/i.test(file.name)||!file.size||file.size>5*1024*1024){
-      toast('Выберите непустой PDF, DOCX или TXT размером до 5 МБ.');
+    const error=attachmentError(file);
+    if(error){
+      toast(error);
       ev.target.value='';return;
     }
-    attachmentDrafts.set(draftKey(),{file,id:uuid()});
+    attachmentDrafts.set(draftKey(),{file,id:uuid(),error:''});
     render();$('.send')?.focus();
   }
   if(ev.target.matches('.paymentForm [data-party]')){

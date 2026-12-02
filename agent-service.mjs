@@ -16,13 +16,35 @@ import {fetchSource} from './src/business-connectors.mjs';
 import {syncSource} from './src/business-sources.mjs';
 import {serviceToken,hostDirectory,identifyHost} from './src/service/access.mjs';
 import {readAttachment} from './src/attachments.mjs';
+import {datasetExtension,storeDataset,datasetChat,datasetAction,isDatasetTurn,datasetState,uploadReply} from './src/datasets/service.mjs';
 import {applyPaymentForm,closePending,showPaymentForm,verifyPaymentCode} from './src/payments.mjs';
-import {newState,snapshot,changeView} from './workspace.mjs';
+import {newState,snapshot,changeView,publicWorkspaceView} from './workspace.mjs';
 
 const base=dirname(fileURLToPath(import.meta.url));
 const isLocalModelTest=()=>process.env.SALDO_PROVIDER==='openai-compatible' && process.env.SALDO_LOCAL_MODEL_TEST==='1';
 const validRequestId=id=>typeof id==='string'&&id.length>0&&id.length<=80;
-function publicSession({paymentCode,actor,...session},verification){
+const maxUploadBytes=5*1024*1024;
+function decodeFileName(header){
+  if(typeof header!=='string')return undefined;
+  let name;
+  try{name=decodeURIComponent(header).normalize('NFC');}
+  catch{requireThat(false,'Недопустимое имя файла.');}
+  // Mirror the document-upload rule: bounded length, no path separators or control chars.
+  requireThat(name.length>0&&name.length<=140&&!/[\u0000-\u001f\u007f/\\]/u.test(name),'Недопустимое имя файла.');
+  return name;
+}
+async function readUploadedBytes(req){
+  requireThat(Number(req.headers['content-length']||0)<=maxUploadBytes,'Файл должен быть не больше 5 МБ.',413);
+  const chunks=[];let size=0;
+  for await(const chunk of req){
+    size+=chunk.length;
+    requireThat(size<=maxUploadBytes,'Файл должен быть не больше 5 МБ.',413);
+    chunks.push(chunk);
+  }
+  requireThat(size>0,'Файл пуст.',422);
+  return Buffer.concat(chunks);
+}
+function publicSession({paymentCode,actor,datasetOwner,datasets,...session},verification){
   return verification?{...session,paymentVerification:verification}:session;
 }
 function appendAction(session,ctx,content,reply,meta={}){
@@ -70,11 +92,13 @@ export function makeAgentServer({dbPath=process.env.SALDO_DB||resolve(base,'.run
       const owner=identity.host.id==='saldo'?identity.user+':'+id:JSON.stringify([identity.host.id,id,identity.user]);
       const sourceScope=identity.host.id==='saldo'?id:identity.host.id+'_'+id;
       const allowedClients=identity.host.companies?Object.fromEntries(Object.entries(clients).filter(([key])=>identity.host.companies.includes(key))):clients;
-      const visible=session=>identity.host.id==='saldo'||session.actor===identity.user;
+      const visible=session=>(identity.host.id==='saldo'||session.actor===identity.user)&&
+        (session.datasetOwner==null||session.datasetOwner===owner);
       const findSession=(state,sessionId,requestId)=>state.sessions.find(s=>visible(s)&&(sessionId?s.id===sessionId:requestId&&s.firstRequest===requestId));
       if(req.method==='GET'){
         const state=read(namespace);
          if(url.pathname==='/v1/workspace'){
+           // Dataset sessions are listed only for their owner, whatever the host shares.
            const sessions=state.sessions.filter(visible),ids=new Set(sessions.map(s=>s.id));
            const audit=state.audit.filter(entry=>!entry.session||ids.has(entry.session));
            return send(200,snapshot(client,{...state,sessions,audit},allowedClients,sourceScope));
@@ -84,7 +108,8 @@ export function makeAgentServer({dbPath=process.env.SALDO_DB||resolve(base,'.run
             return send(200,{...modelStatus(localModelTest),last:last?{status:last.status,time:last.time,intent:last.intent,outcome:last.outcome}:null});
          }
          if(url.pathname.startsWith('/v1/sessions/')){
-           const session=findSession(state,url.pathname.split('/').pop());requireThat(session,'Чат не найден.',404);return send(200,publicSession(session));
+           const session=findSession(state,url.pathname.split('/').pop());requireThat(session,'Чат не найден.',404);
+           return send(200,publicSession(session));
         }
         if(url.pathname.startsWith('/v1/bank/')){
           db.exec('BEGIN IMMEDIATE');
@@ -108,8 +133,11 @@ export function makeAgentServer({dbPath=process.env.SALDO_DB||resolve(base,'.run
          const existing=findSession(read(namespace),sessionId,requestId);
          requireThat(!sessionId||existing,'Чат не найден.',404);
          if(existing?.messages.some(m=>m.requestId===requestId))return send(200,publicSession(existing));
-         body={requestId,sessionId,...await readAttachment(req)};
-       }else{
+           const fileName=decodeFileName(req.headers['x-file-name']);
+           if(fileName!==undefined&&datasetExtension(fileName)){
+             body={requestId,sessionId,dataset:true,name:fileName,bytes:await readUploadedBytes(req)};
+           }else body={requestId,sessionId,...await readAttachment(req)};
+         }else{
          requireThat(req.method==='POST' && req.headers['content-type']?.startsWith('application/json'),'Требуется JSON-запрос.',415);
          const chunks=[];let size=0;
          for await(const chunk of req){size+=chunk.length;requireThat(size<65000,'Слишком большой запрос.',413);chunks.push(chunk);}
@@ -138,13 +166,23 @@ export function makeAgentServer({dbPath=process.env.SALDO_DB||resolve(base,'.run
       }
       if(url.pathname==='/v1/chat'&&typeof body.text==='string')requireThat(!looksSecret(body.text),'Похоже на ключ доступа. Введите его через форму подключения инструмента.');
       const chat=url.pathname==='/v1/chat';
+      const datasetRequest=url.pathname==='/v1/chat/dataset';
        if(chat)requireThat(typeof body.text==='string'&&body.text.trim()&&body.text.length<=2000&&validRequestId(body.requestId),'Введите сообщение длиной до 2000 символов.');
+      if(datasetRequest)requireThat(typeof body.sessionId==='string'&&validRequestId(body.requestId)&&typeof body.draftId==='string'&&body.draftId.length<=160&&
+        ['selectSheet','confirm'].includes(body.action),'Проверьте параметры импорта.');
       let model=null;
       if(chat){
         const workspace=read(namespace);
         const existing=findSession(workspace,body.sessionId,body.requestId);
         requireThat(!body.sessionId||existing,'Чат не найден.',404);
-        if(!existing?.messages.some(m=>m.requestId===body.requestId)){
+        // Dataset-relevant turns are answered locally: neither the remote model nor the
+        // instrument router can see uploaded data, and neither is invoked for these turns.
+        // Datasets are scoped by the same owner used for every write, session or not.
+        const datasetTurn=isDatasetTurn(workspace,{owner,sessionId:existing?.id??null,
+          text:body.text,draftId:body.dataset?.draftId,workspaceViewId:body.workspaceViewId,
+          datasetSession:existing?.datasetOwner!=null,contextViewId:existing?.workspaceViewId});
+        if(datasetTurn&&existing)requireThat(existing.actor===identity.user,'Чат не найден.',404);
+        if(!existing?.messages.some(m=>m.requestId===body.requestId)&&!datasetTurn){
           const key=JSON.stringify([owner,body.sessionId??null,body.requestId]);
           let request=modelRequests.get(key);
           if(!request){
@@ -157,12 +195,31 @@ export function makeAgentServer({dbPath=process.env.SALDO_DB||resolve(base,'.run
           try{model=await request;timing[model?'model':'local']=performance.now()-waiting;}
           finally{modelRequests.delete(key);}
         }
+        if(datasetTurn)timing.dataset=0;
       }
        let result,status=200;
        db.exec('BEGIN IMMEDIATE');
        try {
           const state=read(namespace);
-         if(upload){
+          datasetState(state);
+         if(upload&&body.dataset){
+           let session=findSession(state,body.sessionId,body.requestId);
+           // Do not turn another user's otherwise shared demo chat into a private import.
+           requireThat(!session||session.actor===identity.user,'Чат не найден.',404);
+           requireThat(!body.sessionId||session,'Чат не найден.',404);
+           if(!session){
+             session={id:randomUUID(),actor:identity.user,title:body.name.slice(0,55),firstRequest:body.requestId,messages:[],pending:null};
+             state.sessions.unshift(session);
+           }
+           // The marker survives draft cleanup so privacy checks keep working after confirm.
+           session.datasetOwner=owner;
+           if(!session.messages.some(m=>m.requestId===body.requestId)){
+             const {draft}=storeDataset(state,{owner,sessionId:session.id,name:body.name,bytes:body.bytes,requestId:body.requestId});
+             const ctx={client,state,sid:session.id,trace:[]};
+             appendAction(session,ctx,'Прикреплён файл',uploadReply(state,draft),{requestId:body.requestId,attachment:{name:draft.name,size:body.bytes.length}});
+           }
+           result=publicSession(session);
+         }else if(upload){
            let session=findSession(state,body.sessionId,body.requestId);
            requireThat(!body.sessionId||session,'Чат не найден.',404);
            if(!session){
@@ -213,7 +270,24 @@ export function makeAgentServer({dbPath=process.env.SALDO_DB||resolve(base,'.run
             const previousSlots=session.slots;
             let reply;
             const processing=performance.now();
-             try{reply=runAgent(ctx,session,body.text,expected,model);}
+            // Drafts and internal inference stay owner-scoped. An explicitly supplied
+            // workspaceViewId may also resolve a company-shared saved dataset view, but that
+            // lookup never exposes a private draft preview or reopens its chat.
+            const datasetTurn=isDatasetTurn(state,{owner,sessionId:session.id,text:body.text,
+              draftId:body.dataset?.draftId,workspaceViewId:body.workspaceViewId,
+              datasetSession:session.datasetOwner!=null,contextViewId:session.workspaceViewId});
+            // Any dataset-classified turn marks the session so its privacy survives the draft.
+            if(datasetTurn){
+              requireThat(session.actor===identity.user,'Чат не найден.',404);
+              session.datasetOwner=owner;
+            }
+            const datasetArgs={owner,sessionId:session.id,text:body.text,requestId:body.requestId,
+              draftId:body.dataset?.draftId,workspaceViewId:body.workspaceViewId,contextViewId:session.workspaceViewId,
+              expected:body.expected};
+            try{
+              reply=datasetTurn?{role:'assistant',...datasetChat(state,datasetArgs).reply}
+                :runAgent(ctx,session,body.text,expected,model);
+            }
             catch(e){
               if(e.status===500)session.slots=previousSlots;
               const reason=(e.status===500?'Банковский API вернул ошибку 500. ': '')+(e.status?e.message:'Сервис временно недоступен.');
@@ -228,7 +302,21 @@ export function makeAgentServer({dbPath=process.env.SALDO_DB||resolve(base,'.run
             const {revision,code,expiresAt}=session.paymentCode;
             verification={revision,code,expiresAt};
           }
-          result=publicSession(session,verification);
+           result=publicSession(session,verification);
+        }else if(datasetRequest){
+          datasetState(state);
+          const session=findSession(state,body.sessionId);
+          // Drafts are bound to the session's owner, so a foreign browser cannot act on them.
+          requireThat(session?.datasetOwner===owner,'Чат не найден.',404);
+          const ctx={client,state,sid:session.id,trace:[]};
+          const replay=session.messages.some(message=>message.action==='dataset'&&message.requestId===body.requestId);
+          if(!replay){
+            // Check the preview only for a new action. A retry of sheet selection must
+            // succeed even though the original selection rotated its token.
+            const outcome=datasetAction(state,{owner,sessionId:session.id,draftId:body.draftId,requestId:body.requestId,action:body.action,sheetId:body.sheetId});
+            appendAction(session,ctx,'Импорт данных',outcome.reply,{action:'dataset',requestId:body.requestId});
+          }
+          result=publicSession(session);
         }else if(url.pathname==='/v1/payment/form'||url.pathname==='/v1/payment/verify'){
           requireThat(validRequestId(body.requestId),'Некорректный идентификатор операции.');
           const session=findSession(state,body.sessionId);
@@ -252,9 +340,10 @@ export function makeAgentServer({dbPath=process.env.SALDO_DB||resolve(base,'.run
           result??=publicSession(session);
          }else if(url.pathname==='/v1/sources/preview'||url.pathname==='/v1/sources/confirm'){
            result=syncSource(state,body,url.pathname.endsWith('/confirm'));
-         }else if(url.pathname==='/v1/views')result=changeView(state,body);
+         }else if(url.pathname==='/v1/views')result=publicWorkspaceView(changeView(state,body));
          else if(url.pathname==='/v1/payment-risk'){
-           requireThat(findSession(state,body.sessionId),'Чат не найден.',404);
+           const risk=findSession(state,body.sessionId);
+           requireThat(risk,'Чат не найден.',404);
            try{result=compareDraftRisk(client,state,body);}
            catch(error){
              if(error.status!==500)throw error;
@@ -264,6 +353,7 @@ export function makeAgentServer({dbPath=process.env.SALDO_DB||resolve(base,'.run
         else if(url.pathname==='/v1/demo/failure'){state.failNext=body.enabled===true;result={enabled:state.failNext};event(state,null,'demo.failure.configured',result);}
         else requireThat(false,'Метод не найден.',404);
          const persisting=performance.now();
+         if(state.datasets)datasetState(state);
          write(namespace,state);db.exec('COMMIT');
          if(chat)timing.persist=performance.now()-persisting;
       }catch(e){db.exec('ROLLBACK');throw e;}

@@ -6,6 +6,7 @@ import {validateViewQuery} from './workspace-view-validation.mjs';
 
 const find=(state,id)=>state.views.find(v=>v.id===id);
 const dependents=(state,id)=>state.views.filter(v=>v.query?.sourceId===id);
+const manageable=view=>['custom','linked','dataset'].includes(view.source);
 const titleValue=(state,title,except)=>{
   requireThat(typeof title==='string'&&title.trim()&&title.trim().length<=70,'Введите название от 1 до 70 символов.');
   const clean=title.trim();
@@ -32,10 +33,10 @@ export function prepareViewOperation(state,input){
   const proposal={kind:'viewChange',id:randomUUID(),viewId:id,operation,title:view.title,revision:view.revision??0,
     rowCount:materialize(state,view).rows.length,dependents:depend.map(v=>v.title)};
   if(operation==='rename'){
-    requireThat(['custom','linked'].includes(view.source),'Источник интеграции доступен только для чтения.',409);
+    requireThat(manageable(view),'Источник интеграции доступен только для чтения.',409);
     proposal.nextTitle=titleValue(state,title,id);
   }else if(operation==='delete'){
-    requireThat(['custom','linked'].includes(view.source),'Источники интеграций удаляются отдельно.',409);
+    requireThat(manageable(view),'Источники интеграций удаляются отдельно.',409);
     if(depend.length)proposal.blocked=true;
   }else if(operation==='filters'||operation==='save'){
     requireThat(source&&(operation==='save'||view.source==='linked'),'Изменять фильтры можно у сохранённой выборки.',409);
