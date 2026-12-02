@@ -18,7 +18,7 @@ const titleNames={home:'Ассистент',chat:'Ассистент',views:'П�
 let ws,session=null,page='home',activeView='',busy=false,client=localStorage.getItem('saldo-client')||'2000000020',filter='',draftInput='',failedSend=null;
 let outgoing=null,workspaceRefresh=null;
 let manualSelection=null,rowSubmission=null,manualPending=false;
-let menuOpen=false,lastFocus=null;
+let menuOpen=false,lastFocus=null,menuReturnFocus=null;
 let voice=null;
 let fieldVoices=[];
 const analysisPrompts=['Сводка бизнеса','Дневной прогноз на неделю','Покажи регулярные платежи','Сравни сценарии','Покажи анализ расходов','Оцени безопасный лимит до конца месяца'];
@@ -38,7 +38,29 @@ function toast(text){const t=$('#toast');t.textContent=text;t.classList.add('sho
 function modal(title,body){if(!$('#modal').open)lastFocus=document.activeElement;$('#modal').innerHTML=`<div class="modalHead"><h2 id="modalHeading">${e(title)}</h2>${iconBtn('close','Закрыть','x')}</div>${body}`;if(!$('#modal').open)$('#modal').showModal();}
 function closeModal(){if($('#modal').open)$('#modal').close();}
 $('#modal').addEventListener('close',()=>lastFocus?.isConnected&&lastFocus.focus());
-function switchMenu(open){menuOpen=open;document.body.classList.toggle('nav-open',open);}
+function switchMenu(open){
+  const changed=menuOpen!==open;
+  menuOpen=open;
+  document.body.classList.toggle('nav-open',open);
+  const toggle=$('#topContext [data-action="menu"]');
+  if(toggle){
+    const label=open?'Закрыть меню':'Открыть меню';
+    toggle.setAttribute('aria-expanded',String(open));
+    toggle.setAttribute('aria-label',label);
+    toggle.title=label;
+  }
+  if(!changed)return;
+  if(open){
+    menuReturnFocus=document.activeElement;
+    requestAnimationFrame(()=>document.querySelector('#sidebar [data-action="closeMenu"]')?.focus({preventScroll:true}));
+  }else{
+    const active=document.activeElement;
+    const fromMenu=document.querySelector('#sidebar')?.contains(active)||active===document.querySelector('#shade');
+    const target=menuReturnFocus?.isConnected?menuReturnFocus:toggle;
+    menuReturnFocus=null;
+    if(fromMenu)target?.focus({preventScroll:true});
+  }
+}
 function nav(next,value=''){
   closeModal();switchMenu(false);filter='';manualSelection=null;
   const route=next==='home'?'':next+(value?'/'+encodeURIComponent(value):'');
@@ -94,7 +116,7 @@ function sidebar(){
  <button class="accountButton" data-action="company"><span class="avatar">${e(initials)}</span><span><b>${e(short.startsWith('ИП ')?short.split(' ').slice(0,3).join(' '):short)}</b><small>Демо-компания</small></span>${I('down',15)}</button></div>`;
 }
 function top(){
- $('#topContext').innerHTML=`<div class="crumb">${iconBtn('menu','Открыть меню','menu')}<span class="crumbBase">${I('layers',17)} Рабочее пространство</span><i>/</i><span class="mobileBrand"><img src="/icon.svg" alt=""><strong>saldo<span>.</span></strong></span><b>${titleNames[page]}</b></div><button class="demo" data-action="demo"><i></i>Демо-среда</button>`;
+ $('#topContext').innerHTML=`<div class="crumb"><button type="button" class="iconBtn" data-action="menu" aria-label="Открыть меню" aria-controls="sidebar" aria-expanded="${menuOpen}" title="Открыть меню">${I('menu')}</button><span class="crumbBase">${I('layers',17)} Рабочее пространство</span><i>/</i><span class="mobileBrand"><img src="/icon.svg" alt=""><strong>saldo<span>.</span></strong></span><b>${titleNames[page]}</b></div><button class="demo" data-action="demo"><i></i>Демо-среда</button>`;
 }
 function composer(home=false){
   const failed=!busy&&failedSend?.sessionId===(page==='chat'?session?.id:null);
