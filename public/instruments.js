@@ -5,6 +5,7 @@ const examples={
   custom:{name:'Свой API',icon:'code',purpose:'По описанию OpenAPI',brief:''}
 };
 export function instrumentUI({api,e,button,badge,modal,closeModal,nav,send}){
+  let removal=null;
   let index={views:[],connections:[]},current=null,proposal=null,formState=null,chosen=null;
   const call=(op,b={})=>api('instruments/'+op,b);
   const title=(name,sub,action='')=>`<div class="pageTitle"><div><h1>${e(name)}</h1><p>${e(sub)}</p></div>${action}</div>`;
@@ -93,10 +94,21 @@ export function instrumentUI({api,e,button,badge,modal,closeModal,nav,send}){
   function screen(){
     if(current.error)return title('Представление недоступно',current.error,button('integrations','К подключениям','plug','btn'));
     const prompt=`<form id="instrumentInstruction" class="viewInstruction"><label for="viewInstruction">Поручить изменение агенту</label><div><input id="viewInstruction" name="brief" required maxlength="1000" placeholder="Например, сгруппируй по статусу вместо мастера"><button class="primary">Изменить представление</button></div><p class="formIssue" role="status"></p></form>`;
-    return title(current.title,current.brief,button('toolEdit','Изменить запрос','edit','btn'))+
+    return title(current.title,current.brief,'<div class="actions">'+button('toolEdit','Изменить запрос','edit','btn')+button('toolDeleteView','Удалить','trash','btn',current.id)+'</div>')+
       '<div class="toolBar">'+button('views','Все представления','grid','textBtn')+button('view','Обновить','repeat','btn',current.id)+'</div><p class="toolMeta">'+e(current.planner)+' · версия '+e(current.revision??1)+'</p>'+prompt+output(current,true);
   }
   async function act(a,v,el){
+    if(a==='toolDeleteView'){
+      const view=index.views.find(item=>item.id===v);
+      if(!view)return;
+      removal={id:view.id,revision:view.revision};
+      modal('Удалить «'+view.title+'»?',`<p>Удалится только сохранённое представление. Подключение и данные сервиса сохранятся.</p><div class="actions">${button('close','Отмена','','btn')}${button('toolConfirmDelete','Удалить представление','trash','primary',v)}</div><p class="formIssue" role="alert"></p>`);
+    }
+    if(a==='toolConfirmDelete'&&removal?.id===v){
+      el.disabled=true;
+      try{await call('delete-view',removal);removal=null;nav('views');}
+      catch(err){document.querySelector('#modal .formIssue').textContent=err.message;el.disabled=false;}
+    }
     if(a==='toolSetup'){
       if(el.dataset.agent==='true'){setup(v,el.dataset.brief||'','','',true);return;}
       index=await call('list');

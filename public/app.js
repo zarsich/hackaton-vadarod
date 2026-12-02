@@ -116,8 +116,8 @@ function allViews(){
   return [{id:'accounts',title:'Счета и остатки',icon:'wallet',tone:'rose',sub:'Доступные средства по счетам'},
     {id:'documents',title:'Операции',icon:'activity',tone:'mint',sub:'История платёжных документов'},
     {id:'parties',title:'Контрагенты',icon:'users',tone:'peach',sub:'Справочник получателей'},
-    ...ws.views.map(v=>({...v,icon:v.source==='custom'?'grid':'plug',tone:'blue',sub:v.columns.join(' · ')})),
-    ...(ws.screens??[]).map(v=>({id:v.id,title:v.title,icon:'layers',tone:'mint',sub:v.providerName+(v.mode==='demo'?' · демо':' · API')}))];
+    ...ws.views.map(v=>({...v,icon:ws.templates.find(t=>t.key===v.template)?.icon??(v.source==='custom'?'grid':v.source==='linked'?'layers':'plug'),tone:'blue',sub:v.columns.join(' · ')})),
+    ...(ws.screens??[]).map(v=>({id:v.id,title:v.title,generated:true,icon:'layers',tone:'mint',sub:v.providerName+(v.mode==='demo'?' · демо':' · API')}))];
 }
 function sidebar(){
  const links=[['home','sparkle','Ассистент'],['views','grid','Представления'],['integrations','plug','Интеграции']];
@@ -207,6 +207,7 @@ function riskSummary(risk,row,pending){
 }
 function card(c){
  if(!c)return '';
+ if(c.kind==='installedInstrument'&&!ws.screens?.some(v=>v.id===c.id))return '<small class="muted">Представление недоступно</small>';
  if(c.kind==='installedInstrument')return `<div class="result"><div class="resultTitle">${badge('layers','mint')}<b>${e(c.title)}</b></div><p>${e(c.planner)} · ${c.mode==='demo'?'Демо API':'Подключённый API'} · версия ${e(c.revision)}</p>${button('view','Открыть представление','grid','primary',c.id)}<details><summary>Как создано представление</summary>${c.steps.map(s=>'<p>'+e(s)+'</p>').join('')}</details></div>`;
  if(c.kind==='awaitViewBrief')return '';
  if(c.kind==='chooseInstrument')return '<div class="choices">'+c.choices.map(x=>button('analyze',x.label,'plug','choice',x.label)).join('')+'</div>';
@@ -278,13 +279,20 @@ function chat(){
 }
 function pageTitle(name,desc,action=''){return `<div class="pageTitle"><div><h1>${e(name)}</h1><p>${e(desc)}</p></div>${action}</div>`;}
 function viewList(){
- const built=allViews().slice(0,3),custom=allViews().slice(3);
- const tiles=vs=>`<div class="cards">${vs.map(v=>`<button class="listCard" data-action="view" data-value="${e(v.id)}">${badge(v.icon,v.tone)}<strong>${e(v.title)}</strong><small>${e(v.sourceTitle?'Выборка · '+v.sourceTitle:v.sub)}</small></button>`).join('')}</div>`;
- const starters=ws.templates.map(t=>`<button class="listCard" data-action="analyze" data-value="${e('Создай представление «'+t.title+'»')}">${badge(t.icon,'peach')}<strong>${e(t.title)}</strong><small>${e(t.description)}</small></button>`).join('');
+ const entries=allViews(),built=entries.slice(0,3),custom=entries.slice(3).filter(v=>!v.hiddenFromViews);
+ const tiles=(vs,saved=false)=>`<div class="viewCards">${vs.map(v=>{
+   const open=`<button class="viewCardOpen" data-action="${e(v.action??'view')}" data-value="${e(v.id)}">${badge(v.icon,v.tone)}<span class="viewCardCopy"><strong>${e(v.title)}</strong><small>${e(v.sourceTitle?'Выборка · '+v.sourceTitle:v.sub)}</small></span></button>`;
+   if(!saved)return '<div class="viewCard">'+open+'</div>';
+   const local=['linked','custom'].includes(v.source);
+   const action=v.generated?'toolDeleteView':local?'removeView':'hideSourceView';
+   const label=(v.generated||local?'Удалить':'Убрать из списка')+' «'+v.title+'»';
+   return '<div class="viewCard">'+open+iconBtn(action,label,'trash',v.id)+'</div>';
+ }).join('')}</div>`;
+ const starters=ws.templates.map(t=>({action:'analyze',id:'Создай представление «'+t.title+'»',title:t.title,sub:t.description,icon:t.icon,tone:'peach'}));
  return pageTitle('Представления','Ваши реестры, графики и сохранённые выборки.',button('createView','Своя таблица','plus','btn'))+
-   (custom.length?'<div class="sectionHead"><h2>Мои представления</h2></div>'+tiles(custom):'')+
-   `<div class="briefBanner"><div>${badge('layers','rose')}<h2>Платёжная неделя</h2><p>Остатки банка, ближайшие счета и показатели продаж.</p></div>${button('analyze','Получить сводку','sparkle','primary','Сводка бизнеса')}</div>`+
-   '<div class="sectionHead spaced"><h2>Создать с ассистентом</h2></div><div class="cards">'+starters+'</div>'+
+   (custom.length?'<div class="sectionHead"><h2>Мои представления</h2></div>'+tiles(custom,true):'')+
+   `<div class="briefBanner"><div class="briefLead">${badge('layers','rose')}<div><h2>Платёжная неделя</h2><p>Остатки банка, ближайшие счета и показатели продаж.</p></div></div>${button('analyze','Получить сводку','sparkle','primary','Сводка бизнеса')}</div>`+
+   '<div class="sectionHead spaced"><h2>Создать с ассистентом</h2></div>'+tiles(starters)+
    '<div class="sectionHead spaced"><h2>Банк</h2></div>'+tiles(built)+
    '<div class="sectionHead spaced"><h2>Данные компании</h2></div>'+button('integrations','Подключения сервисов','plug','btn');
 }
@@ -388,6 +396,7 @@ function integrations(){
      return `<article class="integration"><div class="integrationTop"><span class="service ${src.id}">${e(({bitrix:'b24',onec:'1С',bi:'BI'})[src.id])}</span><span class="tag">${src.type}</span></div><h2>${src.label}</h2><p>${src.description}</p>
        ${v?'<p>'+e((({file:'Файл',api:'API'})[v.origin]||'Демо')+' · Записей: '+v.rows.length)+'</p>':''}
        <div class="actions">${v?button('view','Открыть данные','grid','btn',v.id):button('sourceDemo','Подключить демо','plug','btn',src.id)}
+       ${v?.hiddenFromViews?button('restoreSourceView','Вернуть в представления','plus','btn',v.id):''}
        ${src.configured?button('sourceAPI','Обновить из API','link','primary',src.id):''}
        ${button('sourceFile',v?'Обновить из файла':'Загрузить файл','doc','btn',src.id)}</div></article>`;
    }).join('')+'</div>';
@@ -650,6 +659,13 @@ async function action(a,v,el){
    const view=ws.views.find(x=>x.id===v);
    const mode=a==='renameView'?'rename':'save';
    modal(a==='renameView'?'Переименовать «'+view.title+'»':'Сохранить выборку',`<form id="workspaceTitle" data-view="${e(v)}" data-operation="${mode}"><label>Название<input name="title" maxlength="70" required value="${mode==='rename'?e(view.title):''}"></label><button class="primary">Предпросмотр</button></form>`);
+ }
+ if(a==='hideSourceView'){
+   const view=ws.views.find(x=>x.id===v);
+   modal('Убрать «'+view.title+'» из представлений?',`<p>Данные по-прежнему будут доступны через «Интеграции».</p><div class="actions">${button('close','Отмена','','btn')}${button('confirmHideSource','Убрать из списка','trash','primary',v)}</div>`);
+ }
+ if(a==='confirmHideSource'||a==='restoreSourceView'){
+   await api('views',{action:'sourceVisibility',id:v,visible:a==='restoreSourceView'});await reload();nav('views');
  }
  if(a==='removeView')await previewWorkspace({operation:'delete',id:v});
  if(a==='confirmViewChange'&&!manualPending){

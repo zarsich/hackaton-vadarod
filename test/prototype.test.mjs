@@ -845,3 +845,14 @@ test('A missing-input follow-up never invokes the remote planner, including in a
   assert.equal((await api('workspace')).audit.length,before);
   assert.equal(external,0);
 });
+
+test('A source presentation can be removed from the list and restored without dropping its records',async t=>{
+  const {api}=await setup(t);
+  const v=await api('views',{action:'import',source:'onec'});
+  const visibility=visible=>api('views',{action:'sourceVisibility',id:v.id,visible});
+  assert.equal((await visibility(false)).visible,false);
+  const saved=(await api('workspace')).views.find(x=>x.id===v.id);
+  assert.equal(saved.hiddenFromViews,true);assert.deepEqual(saved.rows,v.rows);
+  assert.equal((await visibility(true)).visible,true);
+  assert.equal((await api('workspace')).views.find(x=>x.id===v.id).hiddenFromViews,false);
+});

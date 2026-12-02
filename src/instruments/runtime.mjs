@@ -97,6 +97,7 @@ export function instrumentRuntime(db){
   function publish(owner,proposalId,local){
       const p=timely(owner,'plan',proposalId);
       const c=connection(owner,p.connectionId,local);
+      requireThat(!get.get(owner,'deleted-view',p.viewId),'Представление удалено.',409);
       const prior=get.get(owner,'view',p.viewId);
       const current=prior?JSON.parse(prior.body):null;
       if(current?.proposalId===p.id)return summary(current);
@@ -197,6 +198,21 @@ export function instrumentRuntime(db){
       connection(owner,a.connectionId,local);
       const proposal=putTimed(owner,'plan',{id:randomUUID(),connectionId:a.connectionId,viewId:randomUUID(),baseRevision:0,plan:a.plan});
       return {proposalId:proposal.id,result:a.result};
+    }
+    if(path==='delete-view'){
+      requireThat(typeof b.id==='string'&&Number.isSafeInteger(b.revision)&&b.revision>0,'Нужна версия удаляемого представления.');
+      db.exec('BEGIN IMMEDIATE');
+      try{
+        const deleted=get.get(owner,'deleted-view',b.id);
+        if(!deleted){
+          const view=read(owner,'view',b.id);
+          requireThat(view.revision===b.revision,'Представление изменилось. Обновите список перед удалением.',409);
+          db.prepare("DELETE FROM instruments WHERE owner=? AND kind='view' AND id=?").run(owner,b.id);
+          write(owner,'deleted-view',{id:view.id,revision:view.revision});
+        }
+        db.exec('COMMIT');
+      }catch(err){db.exec('ROLLBACK');throw err;}
+      return {id:b.id,deleted:true};
     }
     if(path==='save'){
       return publish(owner,b.proposalId,local);
