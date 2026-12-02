@@ -4,6 +4,16 @@ import { formatDisplayDate } from './finance-response.mjs';
 
 const sourceWords=/источник|откуда|на чем основан|как.{0,18}посчита|какие.{0,18}(?:данные|операции).{0,14}(?:использ|учел|учт|взял|недоступ)/u;
 export const isEvidenceQuestion=text=>sourceWords.test(text)&&!/подключен|добавить|подключить/u.test(text);
+// Follow-ups about a result must also work for failed and incomplete requests.
+export function explanationRequest(text){
+  const query=text.replace(/^(?:(?:а|так|и)\s+)+/u,'').replace(/[?.!]+$/u,'').trim();
+  const dataWords=/^(?:каких|какие|какой)\s+(?:(?:именно|конкретно)\s+)?(?:данных|данные|сведений|информации)(?!\p{L})/u;
+  if(dataWords.test(query)&&/не хватает|недостает|недостаточно|нужн|отсутству|недоступ|нет(?:$|\s)/u.test(query))return 'gaps';
+  if(/^(?:чего(?: именно)? (?:тебе |вам )?не хватает|почему (?:не хватает|недостаточно) данных)(?:$| для )/u.test(query))return 'gaps';
+  if(/^(?:а\s+)?(?:почему(?: (?:ты |вы )?так (?:решил[аи]?|считаешь|получилось))?|объясни(?: причину)?)[?.! ]*$/u.test(text))return 'reason';
+  return null;
+}
+export const pastSpending=text=>/^(?:(?:а|покажи|скажи|посчитай|подсчитай)[, ]+)*(?:сколько|какую сумму)\s+(?:(?:денег|рублей|всего|я|мы|у меня|у нас|уже|было)\s+)*(?:потратил(?:а|и)?|израсходовал(?:а|и)?|заплатил(?:а|и)?|потрачено|ушло)(?!\p{L})/u.test(text);
 const financialWords=/финанс|деньг|денег|ликвидност/u;
 
 export function financeStamp(client,state){

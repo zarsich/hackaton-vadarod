@@ -39,6 +39,13 @@ export function changeView(state,body){
     const result=applyViewOperation(state,proposal);
     proposals[id]={completed:true,resultId:result.id,deleted:Boolean(result.deleted)};return result;
   }
+  if(action==='sourceVisibility'){
+    const view=state.views.find(v=>v.id===id);
+    requireThat(view&&catalog.some(s=>s.id===view.source),'Источник не найден.',404);
+    requireThat(typeof body.visible==='boolean','Укажите видимость.');
+    view.hiddenFromViews=!body.visible;
+    return {id,visible:body.visible};
+  }
   if(action==='import')return demoSource(state,body.source);
   if(action==='create'){
     validateView(body.title,body.columns);ensureNewTitle(state,body.title);

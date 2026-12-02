@@ -1,8 +1,9 @@
+import {MIN_HISTORY} from './analytics/forecast.mjs';
 import { asOf, amounts, money } from '../bank.mjs';
 import { compareAccounts } from './account-comparison.mjs';
 import { normalizeMockBankSnapshot } from './analytics/mock-bank-adapter.mjs';
 import { normalizeFinancialData } from './analytics/normalize.mjs';
-import { FinancialError, add, shiftDay } from './analytics/shared.mjs';
+import { FinancialError, add, shiftDay, daysBetween } from './analytics/shared.mjs';
 import {forecastCashflow,detectCashGaps} from './analytics/index.mjs';
 import {appendWorkspaceObligations,potentialCrmReceipts} from './business-financial-sources.mjs';
 import { financialNarrative,formatDisplayDate } from './finance-response.mjs';
@@ -78,6 +79,27 @@ export function analyzeFinancialTurn(get, root, scenario, state) {
   }
   const workspace=state&&scenario.query!=='maximum'?appendWorkspaceObligations(data,state,profile):null;
   if(workspace)data=workspace.data;
+  if(scenario.intent==='dailyExpense'){
+    if(failedAccounts.length||!balances.some(b=>b.currency.alphaCode===scenario.currency))
+      throw new FinancialError('MISSING_BALANCE','Недостаточно данных об остатках в выбранной валюте для ежедневного прогноза.');
+    const accountId=scenario.accountStrategy==='specific'?accountIds[0]:undefined;
+    const days=daysBetween(scenario.date,scenario.endDate)+1;
+    const operations=Array.from({length:days},(_,i)=>({
+      id:'daily-spend:'+i,date:shiftDay(scenario.date,i),accountId:accountId??null,currency:scenario.currency,
+      amount:scenario.amountMinor,direction:'out',
+    }));
+    const available={...data,accounts:data.accounts.map(a=>({...a,balance:a.availableBalance??a.balance}))};
+    const forecast=forecastCashflow(available,{accountId,currency:scenario.currency,endDate:scenario.endDate,
+      includeUnassigned:!accountId,knownOnly:true,operations});
+    const gap=detectCashGaps(forecast);
+    const total=add(...operations.map(op=>op.amount));
+    return {currency:scenario.currency,days,total,opening:forecast.initialBalance,final:forecast.finalBalance,
+      firstGap:gap.firstNegativeDate,minimum:forecast.minimumBalance,income:forecast.expectedIncome,
+      obligations:add(forecast.expectedExpenses,-total),sources:workspace?.sources.map(s=>s.title)??[],
+      incomplete:!historyRead||Boolean(workspace?.excluded.length||workspace?.warnings.length),
+      unallocated:Boolean(accountId&&data.obligations.some(row=>row.accountId==null&&row.currency===scenario.currency&&row.date<=scenario.endDate)),
+      daily:forecast.daily.map(({date,balance})=>({date,balance:balance/100}))};
+  }
   const result = compareAccounts({
     data, accountIds, currency: scenario.currency, amountMinor: scenario.amountMinor ?? 0,
     date: scenario.date, endDate: scenario.endDate, strategy: scenario.accountStrategy, query: scenario.query,
@@ -134,6 +156,7 @@ export function analyzeFinancialTurn(get, root, scenario, state) {
   return result;
 }
 export function explainFinancialQuestion(scenario,text){
+  if(scenario.intent==='dailyExpense')return scenario.answer?.why??scenario.question;
   if(!scenario.result)return scenario.answer?.why??scenario.answer?.reason;
   const result=scenario.result,format=value=>moneyText(value,result.currency);
   if(isEvidenceQuestion(text)){
@@ -217,6 +240,22 @@ export function alternateAccount(result,selected){
 
 export function describeFinancialTurn(scenario, result) {
   const format = value => moneyText(value, result.currency);
+  if(scenario.intent==='dailyExpense'){
+    const from=formatDisplayDate(scenario.date),end=formatDisplayDate(scenario.endDate);
+    const gap=result.firstGap?'Средств не хватит. Первый день с отрицательным остатком — '+formatDisplayDate(result.firstGap)+'.':'Денег хватает на каждый день периода по учтённым данным.';
+    const content='При расходе '+format(scenario.amountMinor)+' в день с '+from+' по '+end+' включительно '+
+      'остаток на конец периода составит '+format(result.final)+'. '+gap;
+    const reason='Доступно '+format(result.opening)+', ежедневные расходы '+result.days+' × '+format(scenario.amountMinor)+' = '+format(result.total)+
+      ', обязательные списания '+format(result.obligations)+', плановые поступления '+format(result.income)+'. '+
+      (result.sources.length?'Источники обязательств: '+result.sources.join(', ')+'. ':'Реестр обязательств не подключён. ')+
+      'Учтены известные платежи. Других поступлений и списаний в сценарии нет.'+
+      (result.unallocated?' Есть платежи без привязки к выбранному счёту; они не вошли в расчёт.':'')+
+      (result.incomplete?' Часть исходных данных требует уточнения.':'');
+    const rows=[['Доступно сейчас',format(result.opening)],['Ежедневные расходы',result.days+' × '+format(scenario.amountMinor)+' = '+format(result.total)],
+      ['Обязательные списания',format(result.obligations)],['Плановые поступления',format(result.income)],
+      ['На конец периода',format(result.final)],['Минимальный остаток',format(result.minimum)]];
+    return {content,reason,why:content+' '+reason,card:{kind:'analysis',title:'Прогноз ежедневных расходов',currency:result.currency,rows,daily:result.daily,explanation:reason}};
+  }
   if (scenario.query === 'maximum') return describeLimit(result,format);
   const title = scenario.query === 'gap' ? 'Прогноз кассового разрыва'
     : scenario.intent === 'purchase' ? 'Сценарий расхода' : 'Запас ликвидности';
@@ -263,13 +302,31 @@ export function describeFinancialTurn(scenario, result) {
     explanation:[explanation,workspaceExplanation].filter(Boolean).join(' '), comparison: result } };
 }
 
+export function describeLimitGaps(result){
+  const messages=[];
+  if(result.unavailableAccounts?.length)messages.push('Банк не вернул остатки по счетам '+result.unavailableAccounts.map(suffix).join(', ')+'. Повторите запрос остатков.');
+  const incomplete=[];
+  for(const row of result.accountComparisons){
+    if(row.maximumSpend!=null)continue;
+    const prefix='Счёт '+suffix(row.accountId)+': ';
+    if(row.availableBalance==null){messages.push(prefix+'нужен подтверждённый доступный остаток.');continue;}
+    if(row.warnings?.some(w=>w.code==='AMOUNT_OVERFLOW')){messages.push(prefix+'сумма превышает диапазон расчёта.');continue;}
+    if(row.limit?.status==='insufficient-data'&&row.missingData?.includes('recentCompleteExpenseHistory')){
+      incomplete.push(suffix(row.accountId)+' — '+moneyText(row.availableBalance,result.currency));
+    }else messages.push(prefix+'нет достаточных данных для расчёта минимума на дату расхода.');
+  }
+  if(incomplete.length)messages.push('Доступные остатки известны: '+incomplete.join(', ')+
+    '. Для лимита нужна подтверждённая история расходов минимум за '+MIN_HISTORY+' дней подряд до даты анализа либо полный график предстоящих обязательств. Полнота этих данных не подтверждена.');
+  if(!result.accountComparisons.length&&!messages.length)messages.push('В расчёте нет счетов с подтверждённым остатком в '+result.currency+'. Проверьте выбранную валюту и счёт.');
+  return messages.join(' ');
+}
 function describeLimit(result,format) {
   const {accountComparisons,unavailableAccounts,requestedAmount,requestedDate,endDate,reserve=0}=result;
   const title='Безопасный лимит расходов';
   const limits=accountComparisons.map(row=>{
     const label='Счёт '+suffix(row.accountId);
     if(row.limit?.status==='already-deficit')return [label,`${format(0)} · в прогнозе уже есть дефицит`];
-    if(row.maximumSpend==null)return [label,'Нет оценки: не хватает подтверждённого остатка или истории расходов'];
+    if(row.maximumSpend==null)return [label,'Лимит не рассчитан'];
     const parts=[format(row.maximumSpend)];
     if(row.limit?.availableCap!=null)parts.push(`доступно на дату расхода ${format(row.limit.availableCap)}`);
     if(row.limit?.date)parts.push(`минимальный остаток ${format(row.limit.minimum)} на ${formatDisplayDate(row.limit.date)}`);
@@ -283,7 +340,7 @@ function describeLimit(result,format) {
   ];
   const comparison=requestedAmount>0?'Дополнительный лимит':'Лимит расходов';
   const content=best ? `${comparison} со счёта ${suffix(best.accountId)}: ${format(best.maximumSpend)}.`
-    : `${comparison} пока не рассчитан: не хватает данных по ${limits.length?'счетам':'выбранной валюте'}.`;
+    : `${comparison} пока не рассчитан. ${describeLimitGaps(result)}`;
   const explanation='Смотрю, сколько доступно на дату расхода и сколько останется в самый напряжённый день прогноза. Из этого остатка вычитаю резерв. Счета считаю отдельно. Будущие поступления и обязательства могут изменить оценку.';
   const why=content+' '+rows.map(([label,value])=>`${label}: ${value}.`).join(' ')+' '+explanation;
   return {

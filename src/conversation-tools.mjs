@@ -43,6 +43,7 @@ export const readTools=new Map([
     if(range.error)return {text:range.error,partial:true};
     const {result}=runAnalysis({get,profile:profile(),name:'analyze_expenses',text:'',expenseRange:range});
     return {data:{period:result.current,currency:result.currency,delta:result.delta},text:describeAnalysisContent('analyze_expenses',result),partial:!result.current.complete,
+      gap:'Банк не подтвердил полноту истории расходов за '+result.current.startDate+' — '+result.current.endDate+'.',
       evidence:'Банк: исполненные расходные операции за '+result.current.startDate+' — '+result.current.endDate+'.'};
   },expenseSchema)],
   ['obligations',descriptor('Будущие обязательства с проверкой на дубли',['bank','financial_registries'],({projection})=>{
@@ -53,6 +54,9 @@ export const readTools=new Map([
     return {data:{amount:total,currency:r.currency,count:known.length,endDate:r.endDate},text:known.length?'До конца периода учтено обязательств на '+moneyText(total,r.currency)+'.':
       'Подтверждённых обязательств в доступных источниках за этот период не найдено.',
       evidence:sources.length?'Обязательства: '+sources.join(', ')+'.':undefined,
+      gap:[!r.inputCoverage.futureObligationsComplete&&'Нет подтверждения, что реестр обязательств содержит все предстоящие платежи до '+r.endDate+'.',
+        r.workspaceSources?.excluded&&'Исключено неполных строк: '+r.workspaceSources.excluded+'.',
+        r.workspaceSources?.warnings?.length&&'Есть расхождения при сверке обязательств.'].filter(Boolean).join(' '),
       partial:!r.inputCoverage.futureObligationsComplete||Boolean(r.workspaceSources?.excluded||r.workspaceSources?.warnings.length)};
   })],
   ['cashflow_risk',descriptor('Дневной прогноз и риск дефицита',['bank','financial_registries'],({projection})=>{

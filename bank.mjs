@@ -9,12 +9,24 @@ export const asOf = '2026-12-01';
 export const money = n => new Intl.NumberFormat('ru-RU', {minimumFractionDigits:2,maximumFractionDigits:2}).format(n);
 export {requireThat} from './src/errors.mjs';
 export const amounts = value => Math.round(Number(value) * 100);
+export const repeatableStatus = status => status === 'Исполнен' || status === 'Принят банком';
 export function unpack(doc) {
   const values = Object.fromEntries(doc.attributes.map(a => [a.enumName, a.value]));
   const field = key => values['COMMON_COLUMNS_' + key];
   return {id:doc.id, name:field('CONTRAGENT'), unp:field('CONTRAGENT_IDENTIFICATION_NUMBER'), to:field('CONTRAGENT_ACCOUNT'),
     from:field('CUSTOMER_ACCOUNT'), bic:field('CONTRAGENT_BANK_BIC'), amount:Number(field('AMOUNT')),
     date:field('DOC_DATE')?.split('.').reverse().join('-'), purpose:values.PAYMENT_PURPOSE, status:doc.status.name};
+}
+export function failedBankStep(trace){
+  const failed=trace.findLast(s=>s.path?.startsWith('/api/v1/')&&s.status>=400);
+  if(!failed)return '';
+  const path=failed.path.split('?')[0];
+  const step=path.endsWith('/balance')?'получение остатка по счёту ••'+path.split('/').at(-2).slice(-4):
+    path.endsWith('/sign')?'подписание черновика':
+    path.endsWith('/counterparties')?'получение справочника контрагентов':
+    path.endsWith('/documents')?(failed.method==='GET'?'поиск банковских документов':'создание черновика'):
+    failed.method==='PATCH'?'сохранение реквизитов':'получение профиля компании';
+  return 'Шаг «'+step+'» не завершён: банковский API вернул '+failed.status+'.';
 }
 export function event(state, sid, kind, details) {
   state.audit.push({id:randomUUID(),time:new Date().toISOString(),session:sid,kind,...details});
@@ -52,6 +64,7 @@ export function bank(ctx, method, path, body={}) {
         const row=unpack(d);
         return (!q.has('id')||String(d.id)===q.get('id')) &&
           (!q.has('account')||row.from===q.get('account')) &&
+          (!q.has('repeatable')||repeatableStatus(d.status.name)) &&
           (!q.has('statusId')||String(d.status.id)===q.get('statusId')) &&
           (!q.has('docType')||d.docType===q.get('docType')) && (!q.has('isFavorite')||String(d.isFavorite)===q.get('isFavorite')) &&
           (!q.has('dateFrom')||row.date>=q.get('dateFrom')) && (!q.has('dateTo')||row.date<=q.get('dateTo')) &&

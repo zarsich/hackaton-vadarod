@@ -1,4 +1,5 @@
-import { day, daysBetween, monthEnd } from './analytics/shared.mjs';
+import {isDailyExpense} from './scenario-language.mjs';
+import { day, daysBetween, monthEnd, shiftDay } from './analytics/shared.mjs';
 import {isEvidenceQuestion} from './conversation.mjs';
 
 const strategies = new Set(['specific', 'any', 'all', 'recommend', 'highest']);
@@ -7,7 +8,7 @@ const search = /^(?:найди|поищи|ищи|покажи|поиск)(?!\p{L
 const cancel = /^(?:нет(?:,?\s+отмени)?|неа|no|отмени(?:ть| сценарий)?|отмена|забудь|проехали|не надо)[.!?]*$/u;
 const explain = /^(?:а\s+)?(?:почему|объясни|поясни|обоснуй)(?!\p{L})/u;
 const gap = /кассов\p{L}*\s+разрыв|дефицит\p{L}*|нехватк\p{L}*/u;
-const maximum = /безопасн\p{L}*\s+лимит|лимит\s+(?:расход|по счет|на расход)|(?:оцен|рассчит|посчит)\p{L}*.{0,14}\sлимит|сколько.{0,30}(?:потрат|трат)|сколько\s+максимум/u;
+const maximum = /безопасн\p{L}*\s+лимит|лимит\s+(?:расход|по счет|на расход)|(?:оцен|рассчит|посчит)\p{L}*.{0,14}\sлимит|сколько.{0,30}(?:потратить|тратить)(?!\p{L})|сколько\s+максимум/u;
 const liquidity = /хватит.{0,45}(?:конца\s+месяца|до\s+зарплат)|ликвидност.{0,20}до/u;
 const purchase = /(?:могу|можно|смогу|сможем|хочу|планирую|хватит|потяну|позвол\p{L}*).{0,35}(?:куп|покуп|приобрет|потра[тч]|оплат)|(?:если|смоделируй|сценарий).{0,35}(?:потра[тч]|расход|закуп|куп|покуп|оплат)|^(?:(?:я|мы)\s+)?(?:куплю|купим|потрачу|потратим)(?!\p{L})/u;
 const whatIf = /^(?:а[, ]*если|что будет[, ]*если|лучше|тогда)(?!\p{L})/u;
@@ -62,12 +63,13 @@ function completeTurn(scenario, asOf) {
     amountMinor: 'Уточните положительную сумму покупки, например «20 тысяч».',
     currency: 'Уточните валюту расчёта.',
     date: 'Уточните дату операции. Она должна быть не раньше даты анализа.',
-    endDate: 'Уточните конец прогноза. Он должен включать дату покупки и попадать в следующие 366 дней.',
+    endDate: `Уточните конец прогноза. Допустима дата с ${scenario.date ?? asOf} по ${shiftDay(asOf,366)} включительно.`,
     account: 'Уточните счёт или скажите, что счёт неважен.',
     reserveMinor: 'Укажите резерв не меньше нуля в валюте счёта, например «резерв 500 BYN».',
   };
   const missing = [];
-  if (scenario.intent === 'purchase' && scenario.amountMinor == null) missing.push('amountMinor');
+  if (scenario.intent === 'dailyExpense') questions.amountMinor='Сколько вы планируете тратить в день? Укажите положительную сумму.';
+  if (['dailyExpense','purchase'].includes(scenario.intent) && scenario.amountMinor == null) missing.push('amountMinor');
   if (!scenario.currency) missing.push('currency');
   if (scenario.query === 'maximum' && scenario.reserveMinor === null) missing.push('reserveMinor');
   if (!scenario.date || scenario.date < asOf || daysBetween(asOf, scenario.date) > 366) missing.push('date');
@@ -92,6 +94,17 @@ export function resolveFinancialTurn({ text, previous, patch, localIntent, model
   const distinct = ['payment', 'transfer', 'repeat', 'view'].includes(localIntent) || payment.test(normalized) ||
     localIntent === 'pay' && !isPurchase || explicitSearch ||
     localIntent === 'balance' && !query && !isPurchase && !isLiquidity && !(previous && follows);
+  if(isDailyExpense(normalized)){
+    const start=previous?.intent==='dailyExpense'?previous:{goal:text.trim(),intent:'dailyExpense',accountStrategy:'all'};
+    return completeTurn(runScenario(start,clean,'daily',asOf),asOf);
+  }
+  if(previous?.intent==='dailyExpense'){
+    if(cancel.test(normalized))return {action:'cancel'};
+    if(explain.test(normalized)||isEvidenceQuestion(normalized))return {action:'explain',scenario:previous};
+    if(!distinct&&!isPurchase&&!isLiquidity&&!query&&patchPresent)return completeTurn(runScenario(previous,clean,'daily',asOf),asOf);
+    if(!isPurchase&&!isLiquidity&&!query)return {action:'clear'};
+    previous=null;
+  }
   if (distinct) return previous ? { action: 'clear' } : null;
 
   if (previous) {
@@ -120,7 +133,7 @@ export function resolveFinancialTurn({ text, previous, patch, localIntent, model
   const modelPurchase = modelIntent === 'simulate_expense' && clean.amountMinor != null &&
     /(?:если|расход|покуп)/u.test(normalized);
   if (!isPurchase && !isLiquidity && !query && !modelPurchase && !baseline.test(normalized)) return null;
-  const goal = { goal: text.trim(), intent: isPurchase || modelPurchase ? 'purchase' : 'liquidity' };
+  const goal = { goal: text.trim(), intent: (isPurchase || modelPurchase) && query !== 'maximum' ? 'purchase' : 'liquidity' };
   const turn=completeTurn(runScenario(goal, clean, query, asOf), asOf);
   if(turn.action==='run'&&(futureBalance.test(normalized)||baseline.test(normalized)))
     return {action:'projection',scenario:turn.scenario,variant:'baseline'};

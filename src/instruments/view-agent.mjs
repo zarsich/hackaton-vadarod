@@ -43,7 +43,7 @@ export function discoverViewTask(text,{connections,views,previous,focused}){
   if(candidates.length===1)return {op:'create',connectionId:candidates[0].id};
   if(candidates.length>1)return {question:'Для какого источника нужен экран?',choices:candidates};
   if(connections.length===1)return {op:'create',connectionId:connections[0].id};
-  return {question:'Из какого сервиса взять данные для экрана?',choices:connections};
+  return {question:'Из какого сервиса взять данные для представления?',choices:connections};
 }
 
 export function amendBrief(old,text){
@@ -73,7 +73,7 @@ export async function interpretViewTask(text,discovery){
   const model=await activeModel();
   if(!model)return precise;
   const choices=discovery.connections;
-  if(!choices.length)return precise??{question:'Из какого сервиса взять данные для экрана?',choices:[]};
+  if(!choices.length)return precise??{question:'Из какого сервиса взять данные для представления?',choices:[]};
   const schema={type:'object',properties:{tool:{type:'string',enum:['create_view','revise_view','ask_source','answer_normally']},
     source:{type:'string',enum:choices.map((_,i)=>String(i))}},required:['tool','source']};
   try{

@@ -5,6 +5,7 @@ const examples={
   custom:{name:'Свой API',icon:'code',purpose:'По описанию OpenAPI',brief:''}
 };
 export function instrumentUI({api,e,button,badge,modal,closeModal,nav,send}){
+  let removal=null;
   let index={views:[],connections:[]},current=null,proposal=null,formState=null,chosen=null;
   const call=(op,b={})=>api('instruments/'+op,b);
   const title=(name,sub,action='')=>`<div class="pageTitle"><div><h1>${e(name)}</h1><p>${e(sub)}</p></div>${action}</div>`;
@@ -14,18 +15,15 @@ export function instrumentUI({api,e,button,badge,modal,closeModal,nav,send}){
   async function load(page,id){
     const data=await call('list');
     let view=null;
-    if(page==='instrument'){
+    if(page==='view'&&data.views.some(v=>v.id===id)){
       try{view=await call('read',{id});}catch(err){view={id,error:err.message};}
     }
     return ()=>{index=data;current=view;};
   }
-  function catalog(){
-    const saved=index.views.map(v=>button('instrument',v.title+' · '+v.providerName,'layers','toolSaved',v.id)).join('');
+  function connectionsPanel(){
     const cards=Object.entries(examples).map(([id,x])=>`<button class="toolTile" data-action="toolSetup" data-value="${id}">${badge(x.icon,id==='yclients'?'mint':'rose')}<strong>${x.name}</strong><small>${x.purpose}</small></button>`).join('');
-    const connections=index.connections.map(c=>`<div class="toolConnection"><div><b>${e(c.name)}</b><small>${e(modeName(c.mode)+(c.account?' · '+c.account:''))}${!c.connected?' · нужны ключи':''}</small></div><div class="actions">${c.connected?button('toolUse','Новый экран','plus','btn',c.id):button('toolKey','Ввести ключи','link','btn',c.id)}${c.mode==='live'&&c.connected?button('toolForget','Забыть ключи','','btn',c.id):''}</div></div>`).join('');
-    return title('Инструменты','Подключите сервис и опишите, что хотите видеть или менять.')+
-      (saved?'<h2>Мои экраны</h2><div class="toolShelf">'+saved+'</div>':'')+
-      '<h2>Собрать экран из API</h2><div class="toolGrid">'+cards+'</div>'+
+    const connections=index.connections.map(c=>`<div class="toolConnection"><div><b>${e(c.name)}</b><small>${e(modeName(c.mode)+(c.account?' · '+c.account:''))}${!c.connected?' · нужны ключи':''}</small></div><div class="actions">${c.connected?button('toolUse','Создать представление','plus','btn',c.id):button('toolKey','Ввести ключи','link','btn',c.id)}${c.mode==='live'&&c.connected?button('toolForget','Забыть ключи','','btn',c.id):''}</div></div>`).join('');
+    return '<h2>Источники API</h2><div class="toolGrid">'+cards+'</div>'+
       (connections?'<h2>Подключения</h2>'+connections:'');
   }
   function authFields(provider,c){
@@ -41,9 +39,9 @@ export function instrumentUI({api,e,button,badge,modal,closeModal,nav,send}){
     formState={provider,connectionId,viewId,brief,agent};
     const configured=!!(connectionId||viewId);
     const needsKey=agent&&localKeys&&provider!=='custom'&&provider!=='bank';
-    modal(viewId?'Изменить экран':'Экран из '+(conn?.name??x.name),`<form id="instrumentPlan">
+    modal(viewId?'Изменить представление':'Представление из '+(conn?.name??x.name),`<form id="instrumentPlan">
       ${!configured&&provider==='custom'?'<label>Описание OpenAPI 3 (JSON)<input type="file" name="spec" accept="application/json,.json" required></label><a href="/examples/stock-api.json" download>Скачать пример API склада</a>':''}
-      <label>Что должен делать экран?<textarea name="brief" rows="3" maxlength="1200" required placeholder="Например, показать записи по мастерам и разрешить перенос">${e(brief||x.brief)}</textarea></label>
+      <label>Что должно показывать представление?<textarea name="brief" rows="3" maxlength="1200" required placeholder="Например, показать записи по мастерам и разрешить перенос">${e(brief||x.brief)}</textarea></label>
       ${!configured&&provider!=='bank'?`<label>Источник<select name="mode"><option value="demo">Демо · синтетические данные</option><option value="live" ${needsKey?'selected':''} ${localKeys?'':'disabled'}>${localKeys?'Подключить тестовый API':'Ключи вводятся на localhost'}</option></select></label>
       <fieldset class="toolSecrets" ${needsKey?'':'hidden disabled'}><legend>Доступ к API</legend>${authFields(provider)}${provider==='custom'?'<label class="toolCheck"><input type="checkbox" name="approveOrigin" required> Разрешаю чтение с указанного адреса и передачу ему введённого токена</label>':''}${provider==='yclients'?'<label class="toolCheck"><input type="checkbox" name="moves"> Разрешить перенос записей в этом тестовом филиале через API</label>':''}</fieldset>`:''}
       <button class="primary">${agent?'Подключить и поручить агенту':'Собрать предпросмотр'}</button><p class="formIssue" role="status"></p></form>`);
@@ -94,12 +92,23 @@ export function instrumentUI({api,e,button,badge,modal,closeModal,nav,send}){
   const output=(result,installed)=>`<p class="toolMeta">${e(result.provider)} · ${modeName(result.mode)} · дата ${e(result.day)} · обновлено ${e(new Date(result.at).toLocaleTimeString('ru-RU'))}</p>
     ${result.notes.map(s=>'<p class="analysisNote">'+e(s)+'</p>').join('')}${result.panels.map(p=>panelHTML(p,installed)).join('')}`;
   function screen(){
-    if(current.error)return title('Экран недоступен',current.error,button('instruments','К подключениям','plug','btn'));
-    const prompt=`<form id="instrumentInstruction" class="viewInstruction"><label for="viewInstruction">Поручить изменение агенту</label><div><input id="viewInstruction" name="brief" required maxlength="1000" placeholder="Например, сгруппируй по статусу вместо мастера"><button class="primary">Изменить экран</button></div><p class="formIssue" role="status"></p></form>`;
-    return title(current.title,current.brief,button('toolEdit','Изменить запрос','edit','btn'))+
-      '<div class="toolBar">'+button('instruments','Все инструменты','layers','textBtn')+button('instrument','Обновить','repeat','btn',current.id)+'</div><p class="toolMeta">'+e(current.planner)+' · версия '+e(current.revision??1)+'</p>'+prompt+output(current,true);
+    if(current.error)return title('Представление недоступно',current.error,button('integrations','К подключениям','plug','btn'));
+    const prompt=`<form id="instrumentInstruction" class="viewInstruction"><label for="viewInstruction">Поручить изменение агенту</label><div><input id="viewInstruction" name="brief" required maxlength="1000" placeholder="Например, сгруппируй по статусу вместо мастера"><button class="primary">Изменить представление</button></div><p class="formIssue" role="status"></p></form>`;
+    return title(current.title,current.brief,'<div class="actions">'+button('toolEdit','Изменить запрос','edit','btn')+button('toolDeleteView','Удалить','trash','btn',current.id)+'</div>')+
+      '<div class="toolBar">'+button('views','Все представления','grid','textBtn')+button('view','Обновить','repeat','btn',current.id)+'</div><p class="toolMeta">'+e(current.planner)+' · версия '+e(current.revision??1)+'</p>'+prompt+output(current,true);
   }
   async function act(a,v,el){
+    if(a==='toolDeleteView'){
+      const view=index.views.find(item=>item.id===v);
+      if(!view)return;
+      removal={id:view.id,revision:view.revision};
+      modal('Удалить «'+view.title+'»?',`<p>Удалится только сохранённое представление. Подключение и данные сервиса сохранятся.</p><div class="actions">${button('close','Отмена','','btn')}${button('toolConfirmDelete','Удалить представление','trash','primary',v)}</div><p class="formIssue" role="alert"></p>`);
+    }
+    if(a==='toolConfirmDelete'&&removal?.id===v){
+      el.disabled=true;
+      try{await call('delete-view',removal);removal=null;nav('views');}
+      catch(err){document.querySelector('#modal .formIssue').textContent=err.message;el.disabled=false;}
+    }
     if(a==='toolSetup'){
       if(el.dataset.agent==='true'){setup(v,el.dataset.brief||'','','',true);return;}
       index=await call('list');
@@ -116,7 +125,7 @@ export function instrumentUI({api,e,button,badge,modal,closeModal,nav,send}){
       if(a==='toolUse')setup(c.provider,'',v);
       else modal('Доступ · '+c.name,`<form id="instrumentKey" data-id="${e(v)}">${authFields(c.provider,c)}<button class="primary">Подключить</button><p class="formIssue" role="alert"></p></form>`);
     }
-    if(a==='toolForget'){await call('forget-key',{connectionId:v});nav('instruments');}
+    if(a==='toolForget'){await call('forget-key',{connectionId:v});nav('integrations');}
     if(a==='toolEdit'){
       const c=index.connections.find(c=>c.id===current.connectionId);
       setup(c.provider,current.brief,c.id,current.id);
@@ -124,15 +133,15 @@ export function instrumentUI({api,e,button,badge,modal,closeModal,nav,send}){
     if(a==='toolRevise'){setup(formState.provider,formState.brief,formState.connectionId,formState.viewId);}
     if(a==='toolKeepAnswer'){
       const preview=await call('preview-answer',{id:v});proposal=preview.proposalId;
-      modal('Сохранить экран · '+preview.result.title,`<div class="toolPreview">${output(preview.result,false)}</div><p>При открытии экран заново прочитает API.</p>${button('toolSave','Сохранить экран','check','primary')}`);
+      modal('Сохранить представление · '+preview.result.title,`<div class="toolPreview">${output(preview.result,false)}</div><p>При открытии данные загрузятся из API.</p>${button('toolSave','Сохранить представление','check','primary')}`);
     }
-    if(a==='toolSave'){const view=await call('save',{proposalId:proposal});nav('instrument',view.id);}
+    if(a==='toolSave'){const view=await call('save',{proposalId:proposal});nav('view',view.id);}
     if(a==='toolMove'){
       const p=current.panels[Number(el.dataset.panel)],row=p.rows.find(r=>r.id===v);
       chosen={viewId:current.id,panelIndex:p.panelIndex,resource:p.resource,rowId:row.id,stamp:row.stamp};
       modal('Перенос записи',`<form id="instrumentMove"><label>Новые дата и время<input type="datetime-local" name="to" required></label><button class="primary">Проверить время</button><p class="formIssue" role="alert"></p></form>`);
     }
-    if(a==='toolConfirmMove'){await call('action-confirm',{proposalId:v});nav('instrument',current.id);}
+    if(a==='toolConfirmMove'){await call('action-confirm',{proposalId:v});nav('view',current.id);}
   }
   async function submit(f,data){
     const status=f.querySelector('.formIssue'),submit=f.querySelector('button.primary');
@@ -140,7 +149,7 @@ export function instrumentUI({api,e,button,badge,modal,closeModal,nav,send}){
     try{
       if(f.id==='instrumentInstruction'){await send(data.get('brief'),undefined,current.id);return;}
       const auth=()=>({account:data.get('account'),partner:data.get('partner'),key:data.get('key')||''});
-      if(f.id==='instrumentKey'){await call('reconnect',{connectionId:f.dataset.id,credentials:auth()});nav('instruments');}
+      if(f.id==='instrumentKey'){await call('reconnect',{connectionId:f.dataset.id,credentials:auth()});nav('integrations');}
       if(f.id==='instrumentPlan'){
         const file=data.get('spec');let spec;
         if(file){
@@ -149,9 +158,9 @@ export function instrumentUI({api,e,button,badge,modal,closeModal,nav,send}){
         }
         formState.brief=data.get('brief');
         const result=await call(formState.agent?'connect-and-create':'preview',{...formState,spec,mode:data.get('mode')||'demo',approvedOrigin:data.has('approveOrigin')?f.dataset.origin:undefined,credentials:auth(),allowMoves:data.has('moves')});
-        if(formState.agent){nav('instrument',result.id);return;}
+        if(formState.agent){nav('view',result.id);return;}
         proposal=result.proposalId;formState.connectionId=result.connectionId;
-        modal('Предпросмотр · '+result.result.title,`<div class="toolPreview">${output(result.result,false)}</div><div class="actions">${button('toolSave','Сохранить экран','check','primary')}${button('toolRevise','Уточнить запрос','edit','btn')}</div>`);
+        modal('Предпросмотр · '+result.result.title,`<div class="toolPreview">${output(result.result,false)}</div><div class="actions">${button('toolSave','Сохранить представление','check','primary')}${button('toolRevise','Уточнить запрос','edit','btn')}</div>`);
       }
       if(f.id==='instrumentMove'){
         const move=await call('action-preview',{...chosen,to:data.get('to')});
@@ -178,10 +187,10 @@ export function instrumentUI({api,e,button,badge,modal,closeModal,nav,send}){
     for(const element of container.querySelectorAll('[data-answer]')){
       call('answer',{id:element.dataset.answer}).then(result=>{
         if(!element.isConnected)return;
-        element.innerHTML=output(result,false)+button('toolKeepAnswer','Сохранить как экран','plus','btn',element.dataset.answer);
+        element.innerHTML=output(result,false)+button('toolKeepAnswer','Сохранить как представление','plus','btn',element.dataset.answer);
         if(element.dataset.explain==='true')for(const detail of element.querySelectorAll('details'))detail.open=true;
       }).catch(()=>{element.textContent='Снимок недоступен в этом браузере или истёк. Повторите запрос для свежих данных.';});
     }
   }
-  return {load,catalog,screen,act,submit,hydrate,savedViews:()=>index.views};
+  return {load,connectionsPanel,screen,act,submit,hydrate,isCurrentView:id=>current?.id===id,savedViews:()=>index.views};
 }

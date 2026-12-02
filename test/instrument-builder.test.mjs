@@ -298,3 +298,37 @@ test('A requested composite screen can show a breakdown and the underlying ledge
   const v=await b.api('read',{id:s.messages.at(-1).card.id});
   assert.deepEqual(v.panels.map(p=>p.layout),['bars','table']);assert.equal(v.panels[0].resource,v.panels[1].resource);
 });
+
+test('PR18: YCLIENTS chart creation is routed before banking and appears in navigation',async t=>{
+  const b=(await setup(t)).browser();
+  const response=await b.send('chat',{text:'Создай график записей YCLIENTS на сегодня по мастерам. Назови «Моя смена».',requestId:randomUUID()});
+  const reply=response.messages.at(-1);
+  assert.equal(reply.card?.kind,'installedInstrument',reply.content);
+  const screens=await b.api('list');
+  assert.ok(screens.views.some(v=>v.id===reply.card.id&&v.title==='Моя смена'));
+  const screen=await b.api('read',{id:reply.card.id});
+  const chart=screen.panels.find(p=>p.resource==='bookings'&&p.layout==='bars');
+  assert.equal(chart?.period,'today');
+  assert.equal(chart?.group,'staff');
+  assert.equal(chart?.count,3);
+  assert.doesNotMatch(reply.content,/BYN|обязательств/iu);
+});
+
+test('Removing one saved API view preserves its connection and sibling views, and cannot be replayed into existence',async t=>{
+  const {browser}=await setup(t),b=browser(),other=browser();
+  const first=await install(b,{provider:'yclients',mode:'demo',brief:'Записи сегодня по мастерам'});
+  const sibling=await install(b,{connectionId:first.connectionId,brief:'Все записи'});
+  const stale=await b.api('delete-view',{id:first.view,revision:0});
+  assert.equal(stale.code,400);
+  const updated=await install(b,{viewId:first.view,brief:'Записи на завтра'});
+  assert.equal(updated.view,first.view);
+  assert.equal((await b.api('delete-view',{id:first.view,revision:1})).code,409);
+  assert.equal((await other.api('delete-view',{id:first.view,revision:2})).code,404);
+  assert.equal((await b.api('delete-view',{id:first.view,revision:2},'2000000030')).code,404);
+  const confirm=()=>b.api('delete-view',{id:first.view,revision:2});
+  assert.equal((await confirm()).deleted,true);assert.equal((await confirm()).deleted,true);
+  assert.equal((await b.api('save',{proposalId:first.proposalId})).code,409);
+  const list=await b.api('list');assert.deepEqual(list.views.map(v=>v.id),[sibling.view]);
+  assert.equal(list.connections[0].id,first.connectionId);assert.equal((await b.api('read',{id:first.view})).code,404);
+  assert.equal((await b.api('read',{id:sibling.view})).panels[0].count,4);
+});

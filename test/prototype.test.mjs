@@ -624,7 +624,235 @@ test('Model receives only allowlisted text and cannot turn a purchase question i
   const attached=await response.json();
   assert.equal(attached.pending.fields.purpose,marker);
   assert.equal(requests.length,1);
-  await chat('Почему?',attached.id);
-  assert.equal(requests.length,2);
-  assert.doesNotMatch(JSON.stringify(requests[1]),new RegExp(marker));
+  const explanation=await chat('Почему?',attached.id);
+  assert.deepEqual(last(explanation).trace,[]);
+  assert.equal(requests.length,1);
+  assert.doesNotMatch(JSON.stringify(requests),new RegExp(marker));
+});
+
+test('Show transfers is a read: empty day, date correction, recipient refinement and a fresh list',async t=>{
+  const {chat,api}=await setup(t);
+  const first=await chat('покажи переводы за сегодня');
+  assert.match(last(first).content,/2026-12-01.*не найдено/u);
+  assert.equal(first.pending,null);
+  assert.ok(last(first).trace.some(x=>x.method==='GET'&&x.path.includes('dateFrom=2026-12-01')));
+  let s=await chat('а за вчера?',first.id);
+  assert.match(last(s).content,/2026-11-30.*не найдено/u);
+  s=await chat('а за ноябрь?',s.id);
+  assert.equal(last(s).card.title,'История операций');assert.equal(last(s).card.rows.length,6);
+  s=await chat('а по Альфе?',s.id);
+  assert.equal(last(s).card.rows.length,2);
+  assert.match(last(s).content,/2026-11-01.*2026-11-30/u);
+  assert.ok(last(s).card.rows.every(([label])=>label.includes('ООО Альфа')));
+  s=await chat('Покажи все платежи за ноябрь',s.id);
+  assert.equal(last(s).card.rows.length,6);
+  const w=await api('workspace');
+  assert.equal(w.documents.length,6);
+  assert.ok(w.audit.filter(x=>x.kind==='bank.request').every(x=>x.method==='GET'));
+});
+
+test('Read commands switch away from payment intake; a genuine transfer still opens intake',async t=>{
+  const {chat}=await setup(t);
+  let s=await chat('Переведи 50 BYN Альфе');
+  assert.equal(last(s).card.kind,'paymentForm');
+  s=await chat('Покажи список переводов за ноябрь',s.id);
+  assert.equal(last(s).card.title,'История операций');assert.equal(last(s).card.rows.length,6);
+  s=await chat('Найди последний перевод Альфе',s.id);
+  assert.equal(last(s).card.kind,'found');assert.equal(last(s).card.row.id,20095193);
+  s=await chat('Сделай перевод',s.id);
+  assert.equal(last(s).card.kind,'paymentForm');
+});
+
+test('History refinements are scoped to the chat and an erroneous model pay intent cannot open a transfer form',async t=>{
+  const {chat,api,server}=await setup(t);
+  const nativeFetch=globalThis.fetch;
+  const config={SALDO_PROVIDER:'deepseek',SALDO_ALLOW_REMOTE_MODEL:'1',DEEPSEEK_API_KEY:'fake-for-test'};
+  for(const [key,value] of Object.entries(config)){
+    const old=process.env[key];process.env[key]=value;
+    t.after(()=>{if(old===undefined)delete process.env[key];else process.env[key]=old;});
+  }
+  t.mock.method(globalThis,'fetch',(url,options)=>{
+    if(url.startsWith('http://127.0.0.1:'+server.address().port+'/'))return nativeFetch(url,options);
+    return Response.json({choices:[{message:{content:'{"intent":"pay"}'}}]});
+  });
+  let s=await chat('Можешь показать переводы за ноябрь по счёту 0010?');
+  assert.equal(last(s).card.rows.length,3);assert.equal(s.pending,null);
+  s=await chat('только Альфе',s.id);assert.equal(last(s).card.rows.length,1);
+  assert.match(last(s).card.rows[0][0],/2026-11-11.*Альфа/u);
+  s=await chat('а по счёту 0020?',s.id);assert.equal(last(s).card.rows.length,1);
+  assert.match(last(s).card.rows[0][0],/2026-11-12.*Альфа/u);
+  assert.equal(last(await chat('История переводов за ноябрь')).card.rows.length,6);
+  assert.equal((await api('workspace')).documents.length,6);
+});
+
+test('Daily spending through month end uses every calendar day plus known unpaid bills',async t=>{
+  const {chat,api}=await setup(t);
+  const text='если я буду ежедневно тратить по 2000 рублей и платить обязательные платежи, хватит ли у меня денег до конца месяца';
+  const base=await chat(text);
+  let reply=last(base);
+  assert.equal(reply.card.title,'Прогноз ежедневных расходов');
+  assert.equal(reply.card.daily.length,31);
+  assert.deepEqual(reply.card.daily[0],{date:'2026-12-01',balance:42780});
+  assert.equal(reply.card.daily.at(-1).balance,-17220);
+  assert.equal(reply.card.daily.find(p=>p.balance<0).date,'2026-12-23');
+  assert.match(reply.content,/23 декабря/);
+  assert.match(reply.reason,/Реестр обязательств не подключён/);
+  assert.equal(base.pending,null);
+  await api('views',{action:'import',source:'onec'});
+  let s=await chat(text);
+  reply=last(s);
+  assert.equal(reply.card.daily.at(-1).balance,-21870);
+  assert.match(reply.reason,/4\D650,00/);
+  assert.match(reply.reason,/1С/);
+  const why=await chat('Почему?',s.id);assert.match(last(why).content,/31 ×/);
+  s=await chat('А если по 1000 рублей?',why.id);
+  assert.equal(last(s).card.daily.at(-1).balance,9130);
+  assert.equal((await api('workspace')).documents.length,6);
+});
+
+test('Daily expense validates missing amounts and handles a shorter period and selected account',async t=>{
+  const {chat}=await setup(t);
+  let s=await chat('Хочу тратить каждый день до конца месяца');
+  assert.match(last(s).content,/сколько.*в день/iu);
+  s=await chat('2000 рублей',s.id);assert.equal(last(s).card.daily.length,31);
+  s=await chat('С завтрашнего дня ежедневно тратить по 100 рублей на 3 дня по счёту 0010');
+  // Explicit three-day duration is inclusive; the selected account funds every debit.
+  assert.deepEqual(last(s).card.daily[0],{date:'2026-12-01',balance:24950});
+  assert.deepEqual(last(s).card.daily.at(-1),{date:'2026-12-04',balance:24650});
+});
+
+test('A standalone reply supplies the requested forecast end without moving the planned purchase',async t=>{
+  const {chat}=await setup(t);
+  let s=await chat('Могу ли купить оборудование за 2000 рублей 15 декабря?');
+  assert.equal(s.financialScenario.date,'2026-12-15');
+  s=await chat('А если до 10 декабря?',s.id);
+  assert.equal(s.financialScenario.missing[0],'endDate');
+  for(const invalid of ['17.11.2026','31.02.2027','14.03.2029']){
+    s=await chat(invalid,s.id);
+    assert.equal(s.financialScenario.missing[0],'endDate',invalid);
+    assert.equal(s.financialScenario.date,'2026-12-15',invalid);
+  }
+  s=await chat('14.03.2027',s.id);
+  assert.equal(s.financialScenario.endDate,'2027-03-14');
+  assert.equal(s.financialScenario.date,'2026-12-15');
+  assert.equal(s.financialScenario.amountMinor,200000);
+  assert.ok(last(s).card);
+});
+
+test('Repeat from an accepted payment card copies its exact document into a new unsigned draft',async t=>{
+  const {chat,api}=await setup(t);
+  let s=await chat('Переведи 1 BYN Альфе назначение: тест');
+  const id=s.pending.id;
+  s=await chat('Да',s.id,{expected:id});s=await verify(api,s);
+  const original=last(s).card.row;
+  assert.equal(original.status,'Принят банком');
+  const before=await api('workspace');
+  s=await chat('Найди платёж № '+id);assert.deepEqual(last(s).card.row,original);
+  s=await chat('Повтори последний платёж ООО Альфа № '+id,s.id);
+  assert.equal(s.pending?.kind,'payment',last(s).content);
+  assert.notEqual(s.pending.id,id);
+  for(const key of ['name','from','to','bic','unp','purpose','amount'])assert.equal(s.pending.row[key],original[key],key);
+  assert.equal(s.pending.row.status,'Черновик');assert.equal(s.paymentVerification,undefined);
+  const w=await api('workspace');assert.deepEqual(w.accounts,before.accounts);
+  assert.equal(w.audit.filter(x=>x.path?.endsWith('/sign')).length,1);
+});
+
+test('Daily forecast remembers which date it asked for, and accepts a Russian calendar reply',async t=>{
+  const {chat}=await setup(t);
+  let s=await chat('Ежедневно тратить по 2000 рублей до 17.11.2026');
+  assert.equal(s.financialScenario.missing[0],'endDate');
+  s=await chat('17 декабря 2026',s.id);
+  assert.equal(s.financialScenario.intent,'dailyExpense');
+  assert.equal(s.financialScenario.date,'2026-12-01');
+  assert.equal(s.financialScenario.endDate,'2026-12-17');
+  assert.equal(last(s).card.daily.length,17);
+});
+
+test('Latest repeat skips cancelled and draft records; explicit IDs never fall back to another payment',async t=>{
+  const {chat,api}=await setup(t);
+  let s=await chat('Переведи 1 BYN Альфе назначение: тест');
+  const accepted=s.pending.id;
+  s=await verify(api,await chat('Да',s.id,{expected:accepted}));
+  s=await chat('Повтори платёж № '+accepted,s.id);
+  assert.equal(s.pending.row.amount,1);
+  const cancelled=s.pending.id;
+  s=await chat('Нет',s.id);
+  const found=await chat('Найди платёж № '+cancelled);
+  assert.equal(last(found).card.canRepeat,false);
+  const refused=await chat('Повтори платёж № '+cancelled,found.id);
+  assert.equal(refused.pending,null);assert.match(last(refused).content,/Отменён/);
+  const latest=await chat('Повтори последний платёж Альфе');
+  assert.equal(latest.pending.row.amount,1);assert.match(last(latest).reason,new RegExp('№ '+accepted));
+  const unknown=await chat('Повтори платёж № 99999999');assert.equal(unknown.pending,null);
+  assert.equal((await api('workspace')).audit.filter(x=>x.path?.endsWith('/sign')).length,1);
+});
+
+test('Past spending reads executed documents; missing-data questions explain the same total locally',async t=>{
+  const {chat,api}=await setup(t);
+  let s=await chat('сколько я потратил');
+  assert.equal(last(s).card.title,'Фактические расходы');
+  assert.match(last(s).content,/18\D391,30 BYN/);
+  assert.match(last(s).content,/доступн.*истори/iu);
+  assert.ok(last(s).trace.every(step=>!step.path.endsWith('/balance')));
+  const before=(await api('workspace')).audit.length;
+  for(const prompt of ['каких данных не хватает','почему ты так решил?']){
+    s=await chat(prompt,s.id);assert.deepEqual(last(s).trace,[]);
+    assert.match(last(s).content,/исполненн/iu);
+  }
+  assert.equal((await api('workspace')).audit.length,before);
+  s=await chat('а за вчера?',s.id);assert.match(last(s).content,/2026-11-30/);
+});
+
+test('Explain the actual missing limit inputs even when balances were available',async t=>{
+  const {chat,api}=await setup(t);
+  let s=await chat('Сколько я могу потратить?');
+  assert.equal(last(s).card.title,'Безопасный лимит расходов');
+  const before=(await api('workspace')).audit.length;
+  s=await chat('каких данных не хватает',s.id);
+  assert.match(last(s).content,/истори.*14|14.*истори/iu);assert.match(last(s).content,/обязательств/iu);
+  assert.match(last(s).content,/остатк.*известн|остатк.*получен/iu);
+  assert.deepEqual(last(s).trace,[]);assert.equal((await api('workspace')).audit.length,before);
+});
+
+test('The latest empty lookup, incomplete request and bank outage get different explanations without a reread',async t=>{
+  const {chat,api}=await setup(t);
+  let s=await chat('Баланс');
+  for(const [text,pattern] of [['Найди платёж Бета за декабрь',/0 совпадений/iu],['Переведи денег',/сумм.*получател/iu]]){
+    s=await chat(text,s.id);const before=(await api('workspace')).audit.length;
+    s=await chat('Каких именно данных не хватает?',s.id);assert.match(last(s).content,pattern);assert.deepEqual(last(s).trace,[]);
+    assert.equal((await api('workspace')).audit.length,before);
+  }
+  await api('demo/failure',{enabled:true});
+  s=await chat('Баланс');
+  s=await chat('Почему?',s.id);assert.match(last(s).content,/500/);assert.deepEqual(last(s).trace,[]);
+});
+
+test('A missing-input follow-up never invokes the remote planner, including in an older saved limit conversation',async t=>{
+  const {chat,api}=await setup(t);
+  const old=await chat('Оцени безопасный лимит до конца месяца');
+  const before=(await api('workspace')).audit.length;
+  const call=globalThis.fetch;
+  let external=0;
+  for(const [key,value] of Object.entries({SALDO_ALLOW_REMOTE_MODEL:'1',SALDO_PROVIDER:'deepseek',DEEPSEEK_API_KEY:'synthetic-test'})){
+    const prior=process.env[key];process.env[key]=value;t.after(()=>{if(prior===undefined)delete process.env[key];else process.env[key]=prior;});
+  }
+  t.mock.method(globalThis,'fetch',(url,options)=>{
+    if(String(url).startsWith('http://127.0.0.1:'))return call(url,options);
+    external++;throw Error('Unexpected external request');
+  });
+  const result=await chat('Каких данных не хватает для расчёта?',old.id);
+  assert.match(last(result).content,/14 дней/);assert.deepEqual(last(result).trace,[]);
+  assert.equal((await api('workspace')).audit.length,before);
+  assert.equal(external,0);
+});
+
+test('A source presentation can be removed from the list and restored without dropping its records',async t=>{
+  const {api}=await setup(t);
+  const v=await api('views',{action:'import',source:'onec'});
+  const visibility=visible=>api('views',{action:'sourceVisibility',id:v.id,visible});
+  assert.equal((await visibility(false)).visible,false);
+  const saved=(await api('workspace')).views.find(x=>x.id===v.id);
+  assert.equal(saved.hiddenFromViews,true);assert.deepEqual(saved.rows,v.rows);
+  assert.equal((await visibility(true)).visible,true);
+  assert.equal((await api('workspace')).views.find(x=>x.id===v.id).hiddenFromViews,false);
 });
