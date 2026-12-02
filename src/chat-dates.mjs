@@ -24,14 +24,18 @@ function range(from, to) {
   return { ...(from && { dateFrom: from }), ...(to && { dateTo: to }) };
 }
 
+const calendarToken =
+  `(?<iso>\\d{4}-\\d{2}-\\d{2})|(?<dotted>\\d{1,2}[./]\\d{1,2}[./]\\d{4})|` +
+  `(?<relative>позавчера|вчера|сегодня|послезавтра|завтра)|` +
+  `(?:(?<number>\\d{1,2})\\s+)?(?<month>${monthWord})(?:\\s+(?<year>\\d{4})(?!\\d))?`;
+const standaloneDate = new RegExp(`^(?:${calendarToken})[.!?]?$`, 'u');
+
+export function parseDateReply(text, asOf) {
+  return standaloneDate.test(text) ? parseDateRange(text, asOf) : null;
+}
+
 function endpoints(text, anchor) {
-  const pattern = new RegExp(
-    `(?<![\\p{L}\\d])(?:` +
-    `(?<iso>\\d{4}-\\d{2}-\\d{2})|(?<dotted>\\d{1,2}[./]\\d{1,2}[./]\\d{4})|` +
-    `(?<relative>позавчера|вчера|сегодня|послезавтра|завтра)|` +
-    `(?:(?<number>\\d{1,2})\\s+)?(?<month>${monthWord})(?:\\s+(?<year>\\d{4})(?!\\d))?` +
-    `)(?![\\p{L}\\d])`, 'gu'
-  );
+  const pattern = new RegExp(`(?<![\\p{L}\\d])(?:${calendarToken})(?![\\p{L}\\d])`, 'gu');
   const full = [...text.matchAll(pattern)].map(match => {
     const { iso, dotted, relative, number, month, year } = match.groups;
     let start, end;

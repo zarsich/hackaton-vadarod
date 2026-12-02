@@ -719,3 +719,69 @@ test('Daily expense validates missing amounts and handles a shorter period and s
   assert.deepEqual(last(s).card.daily[0],{date:'2026-12-01',balance:24950});
   assert.deepEqual(last(s).card.daily.at(-1),{date:'2026-12-04',balance:24650});
 });
+
+test('A standalone reply supplies the requested forecast end without moving the planned purchase',async t=>{
+  const {chat}=await setup(t);
+  let s=await chat('Могу ли купить оборудование за 2000 рублей 15 декабря?');
+  assert.equal(s.financialScenario.date,'2026-12-15');
+  s=await chat('А если до 10 декабря?',s.id);
+  assert.equal(s.financialScenario.missing[0],'endDate');
+  for(const invalid of ['17.11.2026','31.02.2027','14.03.2029']){
+    s=await chat(invalid,s.id);
+    assert.equal(s.financialScenario.missing[0],'endDate',invalid);
+    assert.equal(s.financialScenario.date,'2026-12-15',invalid);
+  }
+  s=await chat('14.03.2027',s.id);
+  assert.equal(s.financialScenario.endDate,'2027-03-14');
+  assert.equal(s.financialScenario.date,'2026-12-15');
+  assert.equal(s.financialScenario.amountMinor,200000);
+  assert.ok(last(s).card);
+});
+
+test('Repeat from an accepted payment card copies its exact document into a new unsigned draft',async t=>{
+  const {chat,api}=await setup(t);
+  let s=await chat('Переведи 1 BYN Альфе назначение: тест');
+  const id=s.pending.id;
+  s=await chat('Да',s.id,{expected:id});s=await verify(api,s);
+  const original=last(s).card.row;
+  assert.equal(original.status,'Принят банком');
+  const before=await api('workspace');
+  s=await chat('Найди платёж № '+id);assert.deepEqual(last(s).card.row,original);
+  s=await chat('Повтори последний платёж ООО Альфа № '+id,s.id);
+  assert.equal(s.pending?.kind,'payment',last(s).content);
+  assert.notEqual(s.pending.id,id);
+  for(const key of ['name','from','to','bic','unp','purpose','amount'])assert.equal(s.pending.row[key],original[key],key);
+  assert.equal(s.pending.row.status,'Черновик');assert.equal(s.paymentVerification,undefined);
+  const w=await api('workspace');assert.deepEqual(w.accounts,before.accounts);
+  assert.equal(w.audit.filter(x=>x.path?.endsWith('/sign')).length,1);
+});
+
+test('Daily forecast remembers which date it asked for, and accepts a Russian calendar reply',async t=>{
+  const {chat}=await setup(t);
+  let s=await chat('Ежедневно тратить по 2000 рублей до 17.11.2026');
+  assert.equal(s.financialScenario.missing[0],'endDate');
+  s=await chat('17 декабря 2026',s.id);
+  assert.equal(s.financialScenario.intent,'dailyExpense');
+  assert.equal(s.financialScenario.date,'2026-12-01');
+  assert.equal(s.financialScenario.endDate,'2026-12-17');
+  assert.equal(last(s).card.daily.length,17);
+});
+
+test('Latest repeat skips cancelled and draft records; explicit IDs never fall back to another payment',async t=>{
+  const {chat,api}=await setup(t);
+  let s=await chat('Переведи 1 BYN Альфе назначение: тест');
+  const accepted=s.pending.id;
+  s=await verify(api,await chat('Да',s.id,{expected:accepted}));
+  s=await chat('Повтори платёж № '+accepted,s.id);
+  assert.equal(s.pending.row.amount,1);
+  const cancelled=s.pending.id;
+  s=await chat('Нет',s.id);
+  const found=await chat('Найди платёж № '+cancelled);
+  assert.equal(last(found).card.canRepeat,false);
+  const refused=await chat('Повтори платёж № '+cancelled,found.id);
+  assert.equal(refused.pending,null);assert.match(last(refused).content,/Отменён/);
+  const latest=await chat('Повтори последний платёж Альфе');
+  assert.equal(latest.pending.row.amount,1);assert.match(last(latest).reason,new RegExp('№ '+accepted));
+  const unknown=await chat('Повтори платёж № 99999999');assert.equal(unknown.pending,null);
+  assert.equal((await api('workspace')).audit.filter(x=>x.path?.endsWith('/sign')).length,1);
+});

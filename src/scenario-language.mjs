@@ -1,5 +1,5 @@
 import { day, monthEnd, shiftDay } from './analytics/shared.mjs';
-import { parseDateRange } from './chat-dates.mjs';
+import { parseDateRange, parseDateReply } from './chat-dates.mjs';
 
 const currencyWords = {
   BYN: /(?<!\p{L})(?:byn|бун(?:ов|ы|а)?|белорусск\p{L}*\s+руб\p{L}*)(?!\p{L})/u,
@@ -68,6 +68,10 @@ export function isDailyExpense(text){
 }
 
 function readDates(text, asOf, previous) {
+  if (previous?.missing?.[0] === 'endDate') {
+    const reply = parseDateReply(text, asOf);
+    if (reply) return { endDate: reply.dateTo ?? null };
+  }
   const moved = /перен(?:ес|ос|ести)\p{L}*.{0,32}\s(?:еще\s+)?на\s+(?:одну\s+)?неделю(?!\p{L})/u.test(text);
   if (moved) return { date: previous?.date ? shiftDay(previous.date, 7) : null };
   const horizon = /(?:до|к)\s+конца\s+месяца(?!\p{L})/u;

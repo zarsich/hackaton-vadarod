@@ -1,5 +1,5 @@
 import {isDailyExpense} from './scenario-language.mjs';
-import { day, daysBetween, monthEnd } from './analytics/shared.mjs';
+import { day, daysBetween, monthEnd, shiftDay } from './analytics/shared.mjs';
 import {isEvidenceQuestion} from './conversation.mjs';
 
 const strategies = new Set(['specific', 'any', 'all', 'recommend', 'highest']);
@@ -63,7 +63,7 @@ function completeTurn(scenario, asOf) {
     amountMinor: 'Уточните положительную сумму покупки, например «20 тысяч».',
     currency: 'Уточните валюту расчёта.',
     date: 'Уточните дату операции. Она должна быть не раньше даты анализа.',
-    endDate: 'Уточните конец прогноза. Он должен включать дату покупки и попадать в следующие 366 дней.',
+    endDate: `Уточните конец прогноза. Допустима дата с ${scenario.date ?? asOf} по ${shiftDay(asOf,366)} включительно.`,
     account: 'Уточните счёт или скажите, что счёт неважен.',
     reserveMinor: 'Укажите резерв не меньше нуля в валюте счёта, например «резерв 500 BYN».',
   };

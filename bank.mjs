@@ -10,6 +10,7 @@ export const requireThat = (condition, message, status = 400) => {
   if (!condition) throw Object.assign(new Error(message), { status });
 };
 export const amounts = value => Math.round(Number(value) * 100);
+export const repeatableStatus = status => status === 'Исполнен' || status === 'Принят банком';
 export function unpack(doc) {
   const values = Object.fromEntries(doc.attributes.map(a => [a.enumName, a.value]));
   const field = key => values['COMMON_COLUMNS_' + key];
@@ -53,6 +54,7 @@ export function bank(ctx, method, path, body={}) {
         const row=unpack(d);
         return (!q.has('id')||String(d.id)===q.get('id')) &&
           (!q.has('account')||row.from===q.get('account')) &&
+          (!q.has('repeatable')||repeatableStatus(d.status.name)) &&
           (!q.has('statusId')||String(d.status.id)===q.get('statusId')) &&
           (!q.has('docType')||d.docType===q.get('docType')) && (!q.has('isFavorite')||String(d.isFavorite)===q.get('isFavorite')) &&
           (!q.has('dateFrom')||row.date>=q.get('dateFrom')) && (!q.has('dateTo')||row.date<=q.get('dateTo')) &&

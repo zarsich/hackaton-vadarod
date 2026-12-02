@@ -1,7 +1,7 @@
 import {businessCommand,runBusiness,confirmBusiness} from './src/business-agent.mjs';
 import {templateFor,templates,ensureNewTitle} from './src/business-sources.mjs';
 import {randomUUID} from 'node:crypto';
-import {bank,unpack,money,event,asOf,amounts} from './bank.mjs';
+import {bank,unpack,money,event,asOf,amounts,repeatableStatus} from './bank.mjs';
 import {validateView} from './workspace.mjs';
 import {FinancialError} from './src/analytics/index.mjs';
 import {explainAnalysis,projectAnalysis,runAnalysis} from './src/saldo-analysis.mjs';
@@ -103,6 +103,8 @@ function matchParty(text,parties) {
     return text.includes(norm(p.name)) || text.split(/[^а-яa-z0-9-]+/u).some(w=>w===word || (stem.length>=3&&w.startsWith(stem)&&w.length<=word.length+2)) || (p.unp&&text.includes(p.unp));
   });
 }
+// Card actions select an exact document and do not need a model-supplied recipient or period.
+const repeatByNumber=/^повтори(?: последний)? плат[её]ж(?: [^№#]+)?\s*[№#]\s*\d+[.!]?$/iu;
 const explicitPurpose=/(?:назначение(?: платежа)?|за что)\s*[:—-]?\s*(.+)$/iu;
 const shortPurpose=/\s(?:за\s+(?:товар|услуг|работ|аренд|поставк|сырь|материал|упаковк|закупк)\S*|по\s+(?:договор|счет)\S*)(.*)$/iu;
 const obviousTask=/^(?:найди|покажи|баланс|прогноз|почему|объясни|переведи|повтори|создай|сравни)(?:\s|[?.!]|$)/iu;
@@ -121,7 +123,7 @@ export async function interpretIntent(text,client,session,state,localModelTest=f
   text=stripModelCommand(text);
   const s=norm(text);
   const conversation=conversationIntent(s);
-  if(crmRequest.test(s)||businessCommand(text,state,session)||localReadPlan(s,conversation)||expensesFollowup(s,session)||
+  if(repeatByNumber.test(s)||crmRequest.test(s)||businessCommand(text,state,session)||localReadPlan(s,conversation)||expensesFollowup(s,session)||
       conversation&&conversation!=='greeting'&&conversation!=='evidence'||conversation==='evidence'&&!session?.financialScenario)return null;
   const previous=session?.financialScenario;
   if(previous){
@@ -528,7 +530,7 @@ export function runAgent(ctx,session,input,expected,model) {
   }
   if(intent!=='unknown'&&intent!=='why')session.analysisRequest=null;
   let slots=session.slots||{};
-  if(!history&&session.slots&&(intent==='unknown'||intent===slots.intent||(!explicitTask&&model?.intent==='followup')))intent=slots.intent;
+  if(!history&&!repeatByNumber.test(s)&&session.slots&&(intent==='unknown'||intent===slots.intent||(!explicitTask&&model?.intent==='followup')))intent=slots.intent;
   else slots={};
   if(intent==='why')return {role:'assistant',content:session.reason||'Сначала задайте вопрос о финансах или создайте представление.',
     trace:[...ctx.trace,...(session.messages.findLast(m=>m.role==='assistant'&&m.reason)?.trace??[]).filter(step=>!step.path.endsWith(' /chat/completions'))]};
@@ -629,7 +631,8 @@ export function runAgent(ctx,session,input,expected,model) {
   if(dates.dateFrom)params.set('dateFrom',dates.dateFrom);
   if(dates.dateTo)params.set('dateTo',dates.dateTo);
   if(party)params.set('unp',party.unp);
-  if(intent!=='search')params.set('statusId','17041');
+  if(intent==='pay'||(intent==='repeat'&&/исполненн/u.test(s)))params.set('statusId','17041');
+  else if(intent==='repeat'&&!selected)params.set('repeatable','true');
   const docs=get(root+'/documents?'+params).documents.map(unpack);
   const row=docs[0];
   if(intent==='search'||intent==='repeat'){
@@ -658,8 +661,14 @@ export function runAgent(ctx,session,input,expected,model) {
         'Итог включает только исполненные документы. В карточке показаны до 12 последних операций.',
          {kind:'analysis',title:'История операций',rows,explanation:'Суммы и статусы взяты из истории платежей. Отменённые и неисполненные платежи не вошли в итог.'});
     }
-    if(intent==='search')return answer('Найдена операция'+range+' — '+row.name+', '+moneyText(row.amount)+'.','В документах банка найдено '+docs.length+' совпадений. Выбран документ № '+row.id+' от '+row.date+'.',{kind:'found',row});
+    if(intent==='search')return answer('Найдена операция'+range+' — '+row.name+', '+moneyText(row.amount)+'.','В документах банка найдено '+docs.length+' совпадений. Выбран документ № '+row.id+' от '+row.date+'.',{kind:'found',row,canRepeat:repeatableStatus(row.status)});
+    if(!repeatableStatus(row.status))return answer('Документ № '+row.id+' имеет статус «'+row.status+'». Повтор доступен для принятых банком и исполненных платежей.','Новый черновик не создан.');
     party=parties.find(p=>p.unp===row.unp);
+    if(!party&&row.status==='Принят банком'){
+      const fields={source:row.from,recipientName:row.name,recipientUnp:row.unp,recipientAccount:row.to,
+        recipientBic:row.bic,amount:String(amount??row.amount),purpose:row.purpose};
+      return answer('Проверьте реквизиты получателя из документа № '+row.id+' в форме.','Получатель был введён вручную. Для нового платежа реквизиты будут проверены повторно.',showPaymentForm(session,fields));
+    }
   }
   if(!party)return ask('Не удалось сверить получателя со справочником. Уточните контрагента.','УНП операции отсутствует в справочнике.');
   const value=intent==='repeat'?(amount??row.amount):amount;

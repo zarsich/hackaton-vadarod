@@ -236,7 +236,7 @@ function card(c){
    const edit=c.kind==='payment'&&pending?`<details class="paymentEdit"><summary>Изменить реквизиты</summary>${renderPaymentForm(c.id,{
      source:r.from,recipientName:r.name,recipientUnp:r.unp,recipientAccount:r.to,recipientBic:r.bic,amount:r.amount,purpose:r.purpose,
    })}</details>`:'';
-   return `<div class="result"><div class="resultTitle">${badge(c.kind==='receipt'?'check':'doc',c.kind==='receipt'?'mint':'rose')}<div><small>${c.kind==='payment'?'Черновик платежа':e(r.status)}</small><b>${e(r.name)}</b></div></div><div class="bigNum">${money(r.amount)} <small>BYN</small></div><dl>${detailRow('Документ','№ '+r.id+' · '+date(r.date))}${detailRow('Назначение',r.purpose)}${detailRow('Счёт получателя',r.to)}${detailRow('БИК / УНП',r.bic+' / '+r.unp)}${detailRow('Счёт списания',r.from)}</dl>${c.kind==='payment'&&(risk||pending)?riskSummary(risk,r,pending):''}${edit}${c.kind==='payment'?decision(c,pending):c.kind==='found'?button('repeatFound','Повторить платёж','repeat','btn',r.name+' № '+r.id):''}</div>`;
+   return `<div class="result"><div class="resultTitle">${badge(c.kind==='receipt'?'check':'doc',c.kind==='receipt'?'mint':'rose')}<div><small>${c.kind==='payment'?'Черновик платежа':e(r.status)}</small><b>${e(r.name)}</b></div></div><div class="bigNum">${money(r.amount)} <small>BYN</small></div><dl>${detailRow('Документ','№ '+r.id+' · '+date(r.date))}${detailRow('Назначение',r.purpose)}${detailRow('Счёт получателя',r.to)}${detailRow('БИК / УНП',r.bic+' / '+r.unp)}${detailRow('Счёт списания',r.from)}</dl>${c.kind==='payment'&&(risk||pending)?riskSummary(risk,r,pending):''}${edit}${c.kind==='payment'?decision(c,pending):c.kind==='found'&&(c.canRepeat??['Исполнен','Принят банком'].includes(r.status))?button('repeatFound','Повторить платёж','repeat','btn',r.id):''}</div>`;
 }
 function renderPaymentForm(revision,fields){
   return paymentForm({revision,fields,accounts:ws.accounts,parties:ws.parties});
@@ -604,7 +604,7 @@ async function action(a,v,el){
   if(a==='prompt')await send(prompts()[Number(v)].text);
   if(a==='analyze')await send(v);
  if(a==='approve'||a==='cancel')await send(a==='approve'?'Подтверждаю':'Отмена',v);
- if(a==='repeatFound')await send('Повтори последний платёж '+v);
+ if(a==='repeatFound')await send('Повтори платёж № '+v);
  if(a==='company'){
    modal('Демо-компания',`<p>Чаты, платежи и представления сохраняются отдельно для каждой компании.</p><div class="choices">${ws.companies.map(c=>button('switch',cleanName(c.name),String(c.id)===client?'check':'building','choice',c.id)).join('')}</div>`);
  }
