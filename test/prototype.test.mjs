@@ -624,9 +624,10 @@ test('Model receives only allowlisted text and cannot turn a purchase question i
   const attached=await response.json();
   assert.equal(attached.pending.fields.purpose,marker);
   assert.equal(requests.length,1);
-  await chat('Почему?',attached.id);
-  assert.equal(requests.length,2);
-  assert.doesNotMatch(JSON.stringify(requests[1]),new RegExp(marker));
+  const explanation=await chat('Почему?',attached.id);
+  assert.deepEqual(last(explanation).trace,[]);
+  assert.equal(requests.length,1);
+  assert.doesNotMatch(JSON.stringify(requests),new RegExp(marker));
 });
 
 test('Show transfers is a read: empty day, date correction, recipient refinement and a fresh list',async t=>{
@@ -784,4 +785,63 @@ test('Latest repeat skips cancelled and draft records; explicit IDs never fall b
   assert.equal(latest.pending.row.amount,1);assert.match(last(latest).reason,new RegExp('№ '+accepted));
   const unknown=await chat('Повтори платёж № 99999999');assert.equal(unknown.pending,null);
   assert.equal((await api('workspace')).audit.filter(x=>x.path?.endsWith('/sign')).length,1);
+});
+
+test('Past spending reads executed documents; missing-data questions explain the same total locally',async t=>{
+  const {chat,api}=await setup(t);
+  let s=await chat('сколько я потратил');
+  assert.equal(last(s).card.title,'Фактические расходы');
+  assert.match(last(s).content,/18\D391,30 BYN/);
+  assert.match(last(s).content,/доступн.*истори/iu);
+  assert.ok(last(s).trace.every(step=>!step.path.endsWith('/balance')));
+  const before=(await api('workspace')).audit.length;
+  for(const prompt of ['каких данных не хватает','почему ты так решил?']){
+    s=await chat(prompt,s.id);assert.deepEqual(last(s).trace,[]);
+    assert.match(last(s).content,/исполненн/iu);
+  }
+  assert.equal((await api('workspace')).audit.length,before);
+  s=await chat('а за вчера?',s.id);assert.match(last(s).content,/2026-11-30/);
+});
+
+test('Explain the actual missing limit inputs even when balances were available',async t=>{
+  const {chat,api}=await setup(t);
+  let s=await chat('Сколько я могу потратить?');
+  assert.equal(last(s).card.title,'Безопасный лимит расходов');
+  const before=(await api('workspace')).audit.length;
+  s=await chat('каких данных не хватает',s.id);
+  assert.match(last(s).content,/истори.*14|14.*истори/iu);assert.match(last(s).content,/обязательств/iu);
+  assert.match(last(s).content,/остатк.*известн|остатк.*получен/iu);
+  assert.deepEqual(last(s).trace,[]);assert.equal((await api('workspace')).audit.length,before);
+});
+
+test('The latest empty lookup, incomplete request and bank outage get different explanations without a reread',async t=>{
+  const {chat,api}=await setup(t);
+  let s=await chat('Баланс');
+  for(const [text,pattern] of [['Найди платёж Бета за декабрь',/0 совпадений/iu],['Переведи денег',/сумм.*получател/iu]]){
+    s=await chat(text,s.id);const before=(await api('workspace')).audit.length;
+    s=await chat('Каких именно данных не хватает?',s.id);assert.match(last(s).content,pattern);assert.deepEqual(last(s).trace,[]);
+    assert.equal((await api('workspace')).audit.length,before);
+  }
+  await api('demo/failure',{enabled:true});
+  s=await chat('Баланс');
+  s=await chat('Почему?',s.id);assert.match(last(s).content,/500/);assert.deepEqual(last(s).trace,[]);
+});
+
+test('A missing-input follow-up never invokes the remote planner, including in an older saved limit conversation',async t=>{
+  const {chat,api}=await setup(t);
+  const old=await chat('Оцени безопасный лимит до конца месяца');
+  const before=(await api('workspace')).audit.length;
+  const call=globalThis.fetch;
+  let external=0;
+  for(const [key,value] of Object.entries({SALDO_ALLOW_REMOTE_MODEL:'1',SALDO_PROVIDER:'deepseek',DEEPSEEK_API_KEY:'synthetic-test'})){
+    const prior=process.env[key];process.env[key]=value;t.after(()=>{if(prior===undefined)delete process.env[key];else process.env[key]=prior;});
+  }
+  t.mock.method(globalThis,'fetch',(url,options)=>{
+    if(String(url).startsWith('http://127.0.0.1:'))return call(url,options);
+    external++;throw Error('Unexpected external request');
+  });
+  const result=await chat('Каких данных не хватает для расчёта?',old.id);
+  assert.match(last(result).content,/14 дней/);assert.deepEqual(last(result).trace,[]);
+  assert.equal((await api('workspace')).audit.length,before);
+  assert.equal(external,0);
 });

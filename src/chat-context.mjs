@@ -8,7 +8,7 @@ const search = /^(?:найди|поищи|ищи|покажи|поиск)(?!\p{L
 const cancel = /^(?:нет(?:,?\s+отмени)?|неа|no|отмени(?:ть| сценарий)?|отмена|забудь|проехали|не надо)[.!?]*$/u;
 const explain = /^(?:а\s+)?(?:почему|объясни|поясни|обоснуй)(?!\p{L})/u;
 const gap = /кассов\p{L}*\s+разрыв|дефицит\p{L}*|нехватк\p{L}*/u;
-const maximum = /безопасн\p{L}*\s+лимит|лимит\s+(?:расход|по счет|на расход)|(?:оцен|рассчит|посчит)\p{L}*.{0,14}\sлимит|сколько.{0,30}(?:потрат|трат)|сколько\s+максимум/u;
+const maximum = /безопасн\p{L}*\s+лимит|лимит\s+(?:расход|по счет|на расход)|(?:оцен|рассчит|посчит)\p{L}*.{0,14}\sлимит|сколько.{0,30}(?:потратить|тратить)(?!\p{L})|сколько\s+максимум/u;
 const liquidity = /хватит.{0,45}(?:конца\s+месяца|до\s+зарплат)|ликвидност.{0,20}до/u;
 const purchase = /(?:могу|можно|смогу|сможем|хочу|планирую|хватит|потяну|позвол\p{L}*).{0,35}(?:куп|покуп|приобрет|потра[тч]|оплат)|(?:если|смоделируй|сценарий).{0,35}(?:потра[тч]|расход|закуп|куп|покуп|оплат)|^(?:(?:я|мы)\s+)?(?:куплю|купим|потрачу|потратим)(?!\p{L})/u;
 const whatIf = /^(?:а[, ]*если|что будет[, ]*если|лучше|тогда)(?!\p{L})/u;
@@ -133,7 +133,7 @@ export function resolveFinancialTurn({ text, previous, patch, localIntent, model
   const modelPurchase = modelIntent === 'simulate_expense' && clean.amountMinor != null &&
     /(?:если|расход|покуп)/u.test(normalized);
   if (!isPurchase && !isLiquidity && !query && !modelPurchase && !baseline.test(normalized)) return null;
-  const goal = { goal: text.trim(), intent: isPurchase || modelPurchase ? 'purchase' : 'liquidity' };
+  const goal = { goal: text.trim(), intent: (isPurchase || modelPurchase) && query !== 'maximum' ? 'purchase' : 'liquidity' };
   const turn=completeTurn(runScenario(goal, clean, query, asOf), asOf);
   if(turn.action==='run'&&(futureBalance.test(normalized)||baseline.test(normalized)))
     return {action:'projection',scenario:turn.scenario,variant:'baseline'};

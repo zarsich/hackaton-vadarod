@@ -5,7 +5,7 @@ import { add, compareText, day, daysBetween, fail, key, monthEnd, ratio, record,
 const FACTORS = { base: [1, 1], optimistic: [4, 5], pessimistic: [5, 4] };
 const MAX_HORIZON = 366;
 const HISTORY_LIMIT = 30;
-const MIN_HISTORY = 14;
+export const MIN_HISTORY = 14;
 const MATCH_DAYS = 3;
 const orderOperations = (a, b) => compareText(a.date, b.date) || compareText(a.id, b.id);
 

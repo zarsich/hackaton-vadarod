@@ -4,7 +4,7 @@ import {randomUUID} from 'node:crypto';
 import {mkdirSync,readFileSync,existsSync,statSync} from 'node:fs';
 import {dirname,extname,resolve,sep} from 'node:path';
 import {fileURLToPath,pathToFileURL} from 'node:url';
-import {fixtures,bank,event,requireThat} from './bank.mjs';
+import {fixtures,bank,event,requireThat,failedBankStep} from './bank.mjs';
 import {runAgent,interpretIntent} from './agent.mjs';
 import {modelStatus} from './src/chat-model.mjs';
 import {localModelClient} from './src/local-model-fixtures.mjs';
@@ -194,7 +194,7 @@ export function makeServer(dbPath=process.env.SALDO_DB||resolve(base,'.runtime/s
             catch(e){
               if(e.status===500)session.slots=previousSlots;
               const reason=(e.status===500?'Банковский API вернул ошибку 500. ': '')+(e.status?e.message:'Сервис временно недоступен.');
-              session.reason=reason+' Шаг остановлен. Отправка не завершена.';
+              session.reason=failedBankStep(ctx.trace)||reason;
               reply={role:'assistant',content:reason+' '+(session.pending?.kind==='payment'?'Проверьте черновик и подтвердите ещё раз.':'Попробуйте повторить запрос или уточнить данные.'),reason:session.reason,trace:ctx.trace};
             }
             timing.agent=performance.now()-processing;

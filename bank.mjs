@@ -18,6 +18,17 @@ export function unpack(doc) {
     from:field('CUSTOMER_ACCOUNT'), bic:field('CONTRAGENT_BANK_BIC'), amount:Number(field('AMOUNT')),
     date:field('DOC_DATE')?.split('.').reverse().join('-'), purpose:values.PAYMENT_PURPOSE, status:doc.status.name};
 }
+export function failedBankStep(trace){
+  const failed=trace.findLast(s=>s.path?.startsWith('/api/v1/')&&s.status>=400);
+  if(!failed)return '';
+  const path=failed.path.split('?')[0];
+  const step=path.endsWith('/balance')?'получение остатка по счёту ••'+path.split('/').at(-2).slice(-4):
+    path.endsWith('/sign')?'подписание черновика':
+    path.endsWith('/counterparties')?'получение справочника контрагентов':
+    path.endsWith('/documents')?(failed.method==='GET'?'поиск банковских документов':'создание черновика'):
+    failed.method==='PATCH'?'сохранение реквизитов':'получение профиля компании';
+  return 'Шаг «'+step+'» не завершён: банковский API вернул '+failed.status+'.';
+}
 export function event(state, sid, kind, details) {
   state.audit.push({id:randomUUID(),time:new Date().toISOString(),session:sid,kind,...details});
 }
