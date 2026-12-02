@@ -454,6 +454,8 @@ function scrollChat(){requestAnimationFrame(()=>{
 function setChatBusy(value){
   busy=value;
   document.body.classList.toggle('sending',value);
+  const input=$('#ask');
+  if(input)input.readOnly=value;
   for(const button of document.querySelectorAll('.send,#voiceButton,#attachButton,[data-field-mic]'))button.disabled=value;
   if(!value)$('.thinking')?.remove();
 }
